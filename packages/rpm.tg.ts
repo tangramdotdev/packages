@@ -122,11 +122,8 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 	const output = await cmake.build({ ...arg, env });
 
-	// Wrap the compiled programs, so that they find their configuration through `RPM_CONFIGDIR` wherever the package is, and so that librpmbuild finds the magic database of libmagic.
-	const magic = await file
-		.build({ build: arg.build, host: arg.host })
-		.then((directory) => directory.get("share/misc/magic.mgc"))
-		.then(tg.File.expect);
+	// Wrap the compiled programs, so that they find their configuration through `RPM_CONFIGDIR` wherever the package is, and so that librpmbuild finds the magic database of libmagic. Name the database by its path in the package, which ends in `.mgc`, because libmagic reads a file as a compiled database only under that extension.
+	const magic = tg`${file.build({ build: arg.build, host: arg.host })}/share/misc/magic.mgc`;
 	const configDir = tg`${output}/lib/rpm`;
 	const libDir = await output.get("lib").then(tg.Directory.expect);
 	const bin = await output.get("bin").then(tg.Directory.expect);
@@ -140,7 +137,7 @@ export async function build(...args: tg.Args<Arg>) {
 		}
 		wrapped[`bin/${name}`] = std.wrap(artifact, {
 			env: {
-				MAGIC: tg.Mutation.setIfUnset(tg`${magic}`),
+				MAGIC: tg.Mutation.setIfUnset(magic),
 				RPM_CONFIGDIR: tg.Mutation.setIfUnset(configDir),
 			},
 			host: arg.host,
@@ -227,6 +224,14 @@ export async function test() {
 		files === "/etc/hello/hello.conf\n/usr/bin/hello\n",
 		`unexpected files: ${files}`,
 	);
+	const requires = await output
+		.get("requires")
+		.then(tg.File.expect)
+		.then((file) => file.text);
+	tg.assert(
+		/^\/bin\/sh$/m.test(requires),
+		`expected rpmbuild to classify the script and require its interpreter: ${requires}`,
+	);
 	const installed = await output
 		.get("installed")
 		.then(tg.File.expect)
@@ -281,6 +286,7 @@ install -Dm644 "%{SOURCE1}" "%{buildroot}%{_sysconfdir}/hello/hello.conf"
 		cp "$package" ${tg.output}/hello-1.0.0-1.x86_64.rpm
 		rpm -qp --info "$package" > ${tg.output}/info
 		rpm -qp --list "$package" | grep -v '^/etc/hello$' > ${tg.output}/files
+		rpm -qp --requires "$package" > ${tg.output}/requires
 		rpmdb --dbpath "$PWD/db" --initdb
 		rpm --dbpath "$PWD/db" --nodeps --nosignature --noscripts --justdb -i "$package"
 		rpm --dbpath "$PWD/db" -qa > ${tg.output}/installed
