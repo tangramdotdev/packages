@@ -210,7 +210,12 @@ export namespace sdk {
 		const compileArgs: Array<tg.Template> = [];
 		const libraryPaths: Array<tg.Directory> = [];
 		if (std.triple.os(target) === "linux") {
-			args.push(await tg`-Wl,--dynamic-linker,${libc.interpreterPath(target)}`);
+			// Request the system dynamic linker for a glibc target. A musl compiler already requests it for a dynamic executable and requests none for a static one, which the flag would give an interpreter, because it overrides the `--no-dynamic-linker` of a static position-independent link.
+			if (std.triple.environment(target) !== "musl") {
+				args.push(
+					await tg`-Wl,--dynamic-linker,${libc.interpreterPath(target)}`,
+				);
+			}
 			if (std.triple.environment(target) !== "musl" && arg.glibcVersion) {
 				// Build the deployment sysroot with its own native build tools.
 				const env = std.dependencies.buildTools({

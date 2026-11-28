@@ -91,6 +91,9 @@ export async function build(arg?: tg.Unresolved<Arg>) {
 		TANGRAM_LINKER_PASSTHROUGH: true,
 	});
 
+	// Compile the C library as position-independent code, so that musl's configure builds `libc.a` from the position-independent objects of `libc.so`, and a static position-independent executable can link it.
+	env.push({ CFLAGS: tg.Mutation.suffix("-fPIC", " ") });
+
 	return std.autotools.build({
 		build,
 		host,
