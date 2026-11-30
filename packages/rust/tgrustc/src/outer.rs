@@ -2,6 +2,7 @@ use crate::{args::Args, launcher, lock, sidecar, source};
 use futures::{FutureExt as _, future};
 use std::{
 	collections::{BTreeMap, BTreeSet},
+	ffi::OsStr,
 	path::{Path, PathBuf},
 	time::{Duration, Instant},
 };
@@ -739,6 +740,13 @@ async fn build_spawn_args(
 		tg::template::Component::Artifact(toolchain_artifact.clone()),
 		tg::template::Component::String("/bin/rustc".to_owned()),
 	]);
+	// Remove the arguments that select a linker that the sandbox may not have.
+	let sdk = std::env::var_os("TGRUSTC_SANDBOX_SDK");
+	let path = std::env::var_os("PATH").unwrap_or_default();
+	let sandbox_path = sandbox_path(sdk.as_deref(), &path);
+	let passthrough = remove_linker_selection(passthrough, |linker| {
+		sandbox_has_linker(linker, &sandbox_path)
+	});
 	// Rewrite the arguments concurrently, keeping their order.
 	let mut futures = Vec::with_capacity(passthrough.len());
 	let mut iter = passthrough.iter();
@@ -798,6 +806,100 @@ async fn build_spawn_args(
 	spawn_args.extend(values.into_iter().flatten());
 
 	Ok(spawn_args)
+}
+
+// Remove the arguments with which the host's Cargo configuration selects a linker that the sandbox may not have, so that the sandbox links with the linker of its SDK. Remove each `-fuse-ld=` argument that a `link-arg` or `link-args` codegen option passes to the linker, and each `linker` codegen option whose linker `has_linker` rejects. Rustc uses the last `linker` option, so the option before a removed one takes effect.
+fn remove_linker_selection(args: &[String], has_linker: impl Fn(&str) -> bool) -> Vec<String> {
+	let mut output = Vec::with_capacity(args.len());
+	let mut iter = args.iter();
+	while let Some(arg) = iter.next() {
+		if arg == "-C" || arg == "--codegen" {
+			let Some(option) = iter.next() else {
+				output.push(arg.clone());
+				continue;
+			};
+			if let Some(option) = remove_linker_selection_from_option(option, &has_linker) {
+				output.push(arg.clone());
+				output.push(option);
+			}
+			continue;
+		}
+		let option = ["-C", "--codegen="]
+			.into_iter()
+			.find_map(|prefix| Some((prefix, arg.strip_prefix(prefix)?)));
+		let Some((prefix, option)) = option else {
+			output.push(arg.clone());
+			continue;
+		};
+		if let Some(option) = remove_linker_selection_from_option(option, &has_linker) {
+			output.push(format!("{prefix}{option}"));
+		}
+	}
+
+	output
+}
+
+// Remove the linker selection from a codegen option, and return the option that remains, if any. Rustc treats `-` and `_` in an option's name alike, passes the value of `link-arg` as one argument, and splits the value of `link-args` at whitespace.
+fn remove_linker_selection_from_option(
+	option: &str,
+	has_linker: &impl Fn(&str) -> bool,
+) -> Option<String> {
+	let Some((name, value)) = option.split_once('=') else {
+		return Some(option.to_owned());
+	};
+	match name.replace('_', "-").as_str() {
+		"link-arg" if is_linker_selection(value) => None,
+		"link-args" if value.split_whitespace().any(is_linker_selection) => {
+			let link_args = value
+				.split_whitespace()
+				.filter(|link_arg| !is_linker_selection(link_arg))
+				.collect::<Vec<_>>();
+			if link_args.is_empty() {
+				return None;
+			}
+			let link_args = link_args.join(" ");
+			Some(format!("{name}={link_args}"))
+		},
+		"linker" if !has_linker(value) => None,
+		_ => Some(option.to_owned()),
+	}
+}
+
+fn is_linker_selection(link_arg: &str) -> bool {
+	link_arg.starts_with("-fuse-ld=")
+}
+
+// Get the host directories that the sandbox's `PATH` names: the `bin` directory of the SDK, which the sandbox prepends, and the entries of the host's `PATH` in a Tangram store, which are the only entries that the sandbox can read.
+fn sandbox_path(sdk: Option<&OsStr>, path: &OsStr) -> Vec<PathBuf> {
+	let sdk = sdk
+		.filter(|sdk| !sdk.is_empty())
+		.map(|sdk| Path::new(sdk).join("bin"));
+	let path = std::env::split_paths(path).filter(|dir| is_store_path(dir));
+	sdk.into_iter().chain(path).collect()
+}
+
+// Whether the sandbox can run a linker. Rustc runs a linker named by a path at that path, which the sandbox reads only in a Tangram store, and searches `PATH` for a linker named without one.
+fn sandbox_has_linker(linker: &str, sandbox_path: &[PathBuf]) -> bool {
+	if linker.contains('/') {
+		return is_store_path(Path::new(linker));
+	}
+	sandbox_path.iter().any(|dir| dir.join(linker).is_file())
+}
+
+// Whether a path is inside an artifact in a Tangram store or checkouts directory.
+fn is_store_path(path: &Path) -> bool {
+	path.is_absolute()
+		&& path.ancestors().any(|ancestor| {
+			let artifact = ancestor
+				.file_name()
+				.and_then(OsStr::to_str)
+				.is_some_and(|name| name.parse::<tg::artifact::Id>().is_ok());
+			let store = ancestor
+				.parent()
+				.and_then(Path::file_name)
+				.is_some_and(|name| name == "store" || name == "checkouts");
+			artifact && store
+		})
 }
 
 async fn extern_args(value: &str) -> tg::Result<Vec<tg::Value>> {
