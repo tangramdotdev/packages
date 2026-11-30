@@ -1,4 +1,4 @@
-use crate::{args::Args, launcher, lock, sidecar, source};
+use crate::{args::Args, launcher, lock, record, sidecar, source};
 use futures::{FutureExt as _, future};
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -454,6 +454,14 @@ async fn materialize_outputs(
 		})
 		.collect::<Vec<_>>();
 	rewrite_depfile_paths(out_dir, &depfiles, host_dirs, &store).await?;
+
+	// Record the artifact of each output file other than the depfiles, whose contents no longer match their artifacts.
+	for (name, artifact) in build.entries().await? {
+		if artifact.is_file() && !depfiles.contains(&name) {
+			record::write(&out_dir.join(name), &artifact)?;
+		}
+	}
+
 	let own_stems = sidecar::own_stems(args.crate_name.as_deref(), args.extra_filename.as_deref());
 	let direct_extern_stems = sidecar::direct_extern_stems(&args.passthrough);
 	sidecar::write_sidecars(out_dir, &own_stems, &direct_extern_stems)
@@ -961,7 +969,11 @@ async fn checkin_entries(
 	paths: Vec<(String, PathBuf)>,
 ) -> tg::Result<BTreeMap<String, tg::Artifact>> {
 	let entries = future::try_join_all(paths.into_iter().map(|(name, path)| async move {
-		let artifact = tg::Artifact::with_referent(checkin(&path).await?.artifact);
+		// Use the artifact that an earlier compilation recorded for the file, and check the file in otherwise.
+		let artifact = match record::read(&path) {
+			Some(artifact) => artifact,
+			None => tg::Artifact::with_referent(checkin(&path).await?.artifact),
+		};
 		Ok::<_, tg::Error>((name, artifact))
 	}))
 	.await?;
