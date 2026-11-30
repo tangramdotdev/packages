@@ -136,6 +136,7 @@ fn validate_template(template: &tg::Template) -> Result<()> {
 			tg::template::Component::Placeholder(_) => {
 				return Err("a template without unresolved placeholders");
 			},
+			tg::template::Component::Secret(_) => return Err("a template without secrets"),
 		}
 	}
 	Ok(())

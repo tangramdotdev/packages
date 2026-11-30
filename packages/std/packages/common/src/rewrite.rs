@@ -68,6 +68,9 @@ pub async fn wrapper(
 				tg::template::Component::Placeholder(_) => {
 					Err(tg::error!("cannot render an unresolved placeholder"))
 				},
+				tg::template::Component::Secret(_) => {
+					Err(tg::error!("cannot render a secret in the executable path"))
+				},
 			}
 		})
 		.await

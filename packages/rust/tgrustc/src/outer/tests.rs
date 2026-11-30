@@ -224,7 +224,9 @@ fn render(value: &tg::Value) -> String {
 		tg::Value::Template(template) => template
 			.try_render_sync(|component| match component {
 				tg::template::Component::Artifact(_) => Ok("/checked-in-out".into()),
-				tg::template::Component::Placeholder(_) => panic!("expected a literal or an artifact"),
+				tg::template::Component::Placeholder(_) | tg::template::Component::Secret(_) => {
+					panic!("expected a literal or an artifact")
+				},
 				tg::template::Component::String(string) => Ok(string.as_str().into()),
 			})
 			.unwrap(),

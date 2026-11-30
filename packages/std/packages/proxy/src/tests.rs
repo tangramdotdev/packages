@@ -218,7 +218,9 @@ fn render(template: &tg::Template) -> String {
 		.try_render_sync(|component| match component {
 			tg::template::Component::String(string) => Ok(string.as_str().into()),
 			tg::template::Component::Artifact(_) => Ok("".into()),
-			tg::template::Component::Placeholder(_) => panic!("unexpected placeholder"),
+			tg::template::Component::Placeholder(_) | tg::template::Component::Secret(_) => {
+				panic!("expected a literal or an artifact")
+			},
 		})
 		.unwrap()
 }

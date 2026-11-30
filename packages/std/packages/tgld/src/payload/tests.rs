@@ -141,6 +141,7 @@ fn complete_payloads_and_runtime_types() {
 		"[\"string\"]",
 		"[tg.template([1])]",
 		r#"[tg.template([tg.placeholder("unresolved")])]"#,
+		r#"[tg.template([tg.secret("group/secrets/key")])]"#,
 		"[tg.template([\"unterminated])]",
 	] {
 		assert!(args(text).is_err(), "{text}");
@@ -160,6 +161,8 @@ fn complete_payloads_and_runtime_types() {
 		"tg.mutation({\"kind\":\"append\",\"values\":[1]})",
 		"tg.mutation({\"kind\":\"set\",\"value\":[]})",
 		r#"tg.template([tg.placeholder("unresolved")])"#,
+		r#"tg.secret("group/secrets/key")"#,
+		r#"tg.template([tg.secret("group/secrets/key")])"#,
 		r#"tg.mutation({"kind":"suffix","template":tg.template([tg.placeholder("unresolved")])})"#,
 	] {
 		assert!(
