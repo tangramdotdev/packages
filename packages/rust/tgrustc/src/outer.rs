@@ -1,4 +1,5 @@
 use crate::{args::Args, launcher, lock, sidecar, source};
+use futures::{FutureExt as _, future};
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	path::{Path, PathBuf},
@@ -111,8 +112,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	// Scope the source to the crate's directory and the files that it includes from elsewhere in the Cargo source, so that a sibling crate's edits do not change this crate's key. Fall back to the current directory when Cargo is absent.
 	let source_dir =
 		std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| cwd.clone(), PathBuf::from);
-	let source = source::checkin(&source_dir).await?;
-	let executable = driver().await?;
+	let (source, executable) = future::try_join(source::checkin(&source_dir), driver()).await?;
 
 	let (mut env, toolchain_artifact, files) = build_env(&args.rustc, &source).await?;
 	let host_dirs = host_dirs(&env, &source, files);
@@ -284,23 +284,37 @@ async fn build_env(
 	env.remove("TGRUSTC_RUNNER_WORKSPACE");
 	// Remove the path of the proxy, which only a build script's launcher reads.
 	env.remove("TGRUSTC_PROXY_BUILD_SCRIPTS");
-	for (name, value) in &mut env {
-		if name == "OUT_DIR"
-			|| name.starts_with("CARGO_MANIFEST_")
-			|| matches!(
-				name.as_str(),
-				"TGRUSTC_SANDBOX_SDK" | "TGRUSTC_SANDBOX_TOOLCHAIN"
-			) {
-			continue;
-		}
-		if is_denied_host_env(name) && !matches!(value, tg::Value::Template(_)) {
-			continue;
-		}
-		if let Ok(raw) = std::env::var(name) {
-			*value = proxy::environment_value(name, &raw, template_from_path).await?;
-		}
+	let variables = env
+		.iter()
+		.filter(|(name, value)| {
+			let skipped = *name == "OUT_DIR"
+				|| name.starts_with("CARGO_MANIFEST_")
+				|| matches!(
+					name.as_str(),
+					"TGRUSTC_SANDBOX_SDK" | "TGRUSTC_SANDBOX_TOOLCHAIN"
+				);
+			let denied = is_denied_host_env(name) && !matches!(value, tg::Value::Template(_));
+			!skipped && !denied
+		})
+		.filter_map(|(name, _)| Some((name.clone(), std::env::var(name).ok()?)))
+		.collect::<Vec<_>>();
+	let values = future::try_join_all(variables.iter().map(|(name, raw)| async move {
+		let value = proxy::environment_value(name, raw, template_from_path).await?;
+		Ok::<_, tg::Error>((name.clone(), value))
+	}));
+
+	// Check in the artifacts that the variables name, `OUT_DIR`, the toolchain, and the SDK concurrently.
+	let (values, out_dir, toolchain_artifact, sdk) = future::try_join4(
+		values,
+		dir_env_value("OUT_DIR"),
+		resolve_toolchain(rustc),
+		checkin_env_artifact("TGRUSTC_SANDBOX_SDK"),
+	)
+	.await?;
+	env.extend(values);
+	if let Some(out_dir) = out_dir {
+		env.insert("OUT_DIR".to_owned(), out_dir);
 	}
-	rewrite_dir_env(&mut env, "OUT_DIR").await?;
 	if let Ok(out_dir) = std::env::var("OUT_DIR") {
 		rewrite_dir_references(&mut env, "OUT_DIR", &out_dir);
 	}
@@ -318,12 +332,11 @@ async fn build_env(
 	}
 	let files = checkin_source_files(&mut env).await?;
 
-	let toolchain_artifact = resolve_toolchain(&mut env, rustc).await?;
-
 	// `TGRUSTC_SANDBOX_SDK` provides a linker on PATH; final-binary crates
 	// shell out to `cc` which the bare host env does not resolve.
+	env.remove("TGRUSTC_SANDBOX_TOOLCHAIN");
 	env.remove("TGRUSTC_SANDBOX_SDK");
-	if let Some(sdk) = checkin_env_artifact("TGRUSTC_SANDBOX_SDK").await? {
+	if let Some(sdk) = sdk {
 		prepend_sdk_to_path(&mut env, sdk);
 	}
 
@@ -376,11 +389,10 @@ fn is_test_executable(name: &str) -> bool {
 	name.starts_with("CARGO_BIN_EXE_")
 }
 
-async fn resolve_toolchain(env: &mut tg::value::Map, rustc: &str) -> tg::Result<tg::Artifact> {
+async fn resolve_toolchain(rustc: &str) -> tg::Result<tg::Artifact> {
 	// `TGRUSTC_SANDBOX_TOOLCHAIN` is set by `cargo.run` to swap the host's
 	// rustup toolchain for a wrapped tangram-managed one. When unset (the
 	// `cargo.build` path), the host rustc is already wrapped.
-	env.remove("TGRUSTC_SANDBOX_TOOLCHAIN");
 	if let Some(artifact) = checkin_env_artifact("TGRUSTC_SANDBOX_TOOLCHAIN").await? {
 		return Ok(artifact);
 	}
@@ -629,23 +641,21 @@ fn override_manifest_env(env: &mut tg::value::Map, source: &source::Source) {
 	}
 }
 
-// If `env[key]` is a host-path string pointing at a directory, checkin the
-// directory and replace the value with an artifact template. This is how
-// build-script-generated content (cargo writes it to `OUT_DIR`) becomes
+// If the variable `key` is a host-path string pointing at a directory, checkin
+// the directory and return an artifact template in place of the value. This
+// is how build-script-generated content (cargo writes it to `OUT_DIR`) becomes
 // visible to the proxied rustc that consumes it via `env!("OUT_DIR")`.
-async fn rewrite_dir_env(env: &mut tg::value::Map, key: &str) -> tg::Result<()> {
+async fn dir_env_value(key: &str) -> tg::Result<Option<tg::Value>> {
 	let Ok(path_str) = std::env::var(key) else {
-		return Ok(());
+		return Ok(None);
 	};
 	let path = Path::new(&path_str);
 	if !path.is_absolute() || !path.is_dir() {
-		env.insert(key.to_owned(), path_str.into());
-		return Ok(());
+		return Ok(Some(path_str.into()));
 	}
 	let artifact = tg::Artifact::with_referent(checkin(path).await?.artifact);
 	let template = tg::Template::with_components([tg::template::Component::Artifact(artifact)]);
-	env.insert(key.to_owned(), tg::Value::Template(template));
-	Ok(())
+	Ok(Some(tg::Value::Template(template)))
 }
 
 // Replace a host directory inside the other variables with the template that `env[key]` holds for it, so that a path that a build script exports with `cargo:rustc-env` resolves in the sandbox.
@@ -729,38 +739,30 @@ async fn build_spawn_args(
 		tg::template::Component::Artifact(toolchain_artifact.clone()),
 		tg::template::Component::String("/bin/rustc".to_owned()),
 	]);
-	let mut spawn_args: tg::value::Array = Vec::with_capacity(passthrough.len() + 1);
-	spawn_args.push(tg::Value::Template(rustc_template));
+	// Rewrite the arguments concurrently, keeping their order.
+	let mut futures = Vec::with_capacity(passthrough.len());
 	let mut iter = passthrough.iter();
 	while let Some(arg) = iter.next() {
 		if arg == "--extern" {
 			let value = iter
 				.next()
 				.ok_or_else(|| tg::error!("--extern was the last argument; expected a value"))?;
-			spawn_args.push(tg::Value::String("--extern".to_owned()));
-			spawn_args.push(rewrite_extern(value).await?);
+			futures.push(extern_args(value).boxed_local());
 			continue;
 		}
 		if arg == "-L" {
 			let value = iter
 				.next()
 				.ok_or_else(|| tg::error!("-L was the last argument; expected a value"))?;
-			if let Some(value) = rewrite_search_path(value, closure).await? {
-				spawn_args.push(tg::Value::String("-L".to_owned()));
-				spawn_args.push(value);
-			}
+			futures.push(search_path_args(value, closure).boxed_local());
 			continue;
 		}
 		if let Some(value) = arg.strip_prefix("--extern=") {
-			spawn_args.push("--extern".to_owned().into());
-			spawn_args.push(rewrite_extern(value).await?);
+			futures.push(extern_args(value).boxed_local());
 			continue;
 		}
 		if let Some(value) = arg.strip_prefix("-L") {
-			if let Some(value) = rewrite_search_path(value, closure).await? {
-				spawn_args.push("-L".to_owned().into());
-				spawn_args.push(value);
-			}
+			futures.push(search_path_args(value, closure).boxed_local());
 			continue;
 		}
 		if arg == "--sysroot" || arg.starts_with("--sysroot=") {
@@ -770,21 +772,44 @@ async fn build_spawn_args(
 					.next()
 					.ok_or_else(|| tg::error!("expected a sysroot path"))?,
 			};
-			spawn_args.push("--sysroot".to_owned().into());
-			spawn_args.push(template_from_path(path).await?.into());
+			let future = async move {
+				let value = template_from_path(path).await?.into();
+				Ok(vec!["--sysroot".to_owned().into(), value])
+			};
+			futures.push(future.boxed_local());
 			continue;
 		}
-		let value = rewrite_arg(arg, source_artifact, source_dir, cwd);
-		let value = if let tg::Value::String(raw) = &value {
-			proxy::template_from_string(raw, template_from_path)
-				.await?
-				.into()
-		} else {
-			value
+		let future = async move {
+			let value = rewrite_arg(arg, source_artifact, source_dir, cwd);
+			let value = if let tg::Value::String(raw) = &value {
+				proxy::template_from_string(raw, template_from_path)
+					.await?
+					.into()
+			} else {
+				value
+			};
+			Ok(vec![value])
 		};
-		spawn_args.push(value);
+		futures.push(future.boxed_local());
 	}
+	let values = future::try_join_all(futures).await?;
+	let mut spawn_args: tg::value::Array = Vec::with_capacity(passthrough.len() + 1);
+	spawn_args.push(tg::Value::Template(rustc_template));
+	spawn_args.extend(values.into_iter().flatten());
+
 	Ok(spawn_args)
+}
+
+async fn extern_args(value: &str) -> tg::Result<Vec<tg::Value>> {
+	let value = rewrite_extern(value).await?;
+	Ok(vec!["--extern".to_owned().into(), value])
+}
+
+async fn search_path_args(value: &str, closure: &Closure) -> tg::Result<Vec<tg::Value>> {
+	let Some(value) = rewrite_search_path(value, closure).await? else {
+		return Ok(Vec::new());
+	};
+	Ok(vec!["-L".to_owned().into(), value])
 }
 
 // Cargo names every build script's compilation `build_script_build`; mirror
@@ -836,7 +861,7 @@ async fn checkin_loadable_search_path(
 	let mut dir = tokio::fs::read_dir(p)
 		.await
 		.map_err(|error| tg::error!("failed to read search-path dir {}: {error}", p.display()))?;
-	let mut entries: BTreeMap<String, tg::Artifact> = BTreeMap::new();
+	let mut paths: Vec<(String, PathBuf)> = Vec::new();
 	while let Some(entry) = dir
 		.next_entry()
 		.await
@@ -852,6 +877,7 @@ async fn checkin_loadable_search_path(
 		let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
 			continue;
 		};
+		let name = name.to_owned();
 		if let Some(closure) = dep_closure {
 			let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
 				continue;
@@ -865,9 +891,9 @@ async fn checkin_loadable_search_path(
 				continue;
 			}
 		}
-		let artifact = tg::Artifact::with_referent(checkin(&path).await?.artifact);
-		entries.insert(name.to_owned(), artifact);
+		paths.push((name, path));
 	}
+	let entries = checkin_entries(paths).await?;
 	let directory = tg::directory::Builder::with_entries(entries).build();
 	Ok(tg::Artifact::Directory(directory))
 }
@@ -896,7 +922,7 @@ async fn rewrite_extern(value: &str) -> tg::Result<tg::Value> {
 		.and_then(|s| s.to_str())
 		.ok_or_else(|| tg::error!("--extern path has no stem: {path}"))?;
 
-	let mut entries: BTreeMap<String, tg::Artifact> = BTreeMap::new();
+	let mut paths: Vec<(String, PathBuf)> = Vec::new();
 	let mut dir_iter = tokio::fs::read_dir(parent).await.map_err(|error| {
 		tg::error!("failed to scan extern parent {}: {error}", parent.display())
 	})?;
@@ -916,9 +942,9 @@ async fn rewrite_extern(value: &str) -> tg::Result<tg::Value> {
 		if sibling_stem != stem {
 			continue;
 		}
-		let artifact = tg::Artifact::with_referent(checkin(&entry.path()).await?.artifact);
-		entries.insert(sibling_str.to_owned(), artifact);
+		paths.push((sibling_str.to_owned(), entry.path()));
 	}
+	let entries = checkin_entries(paths).await?;
 
 	let wrapper = tg::Directory::with_entries(entries);
 	wrapper.store().await?;
@@ -928,6 +954,18 @@ async fn rewrite_extern(value: &str) -> tg::Result<tg::Value> {
 		tg::template::Component::String(format!("/{filename}")),
 	]);
 	Ok(tg::Value::Template(template))
+}
+
+// Check in each path concurrently, and return the artifacts by name.
+async fn checkin_entries(
+	paths: Vec<(String, PathBuf)>,
+) -> tg::Result<BTreeMap<String, tg::Artifact>> {
+	let entries = future::try_join_all(paths.into_iter().map(|(name, path)| async move {
+		let artifact = tg::Artifact::with_referent(checkin(&path).await?.artifact);
+		Ok::<_, tg::Error>((name, artifact))
+	}))
+	.await?;
+	Ok(entries.into_iter().collect())
 }
 
 fn resolve_rustc(rustc: &str) -> tg::Result<PathBuf> {

@@ -1,4 +1,5 @@
 use crate::{outer, source};
+use futures::future;
 use std::{
 	os::unix::process::CommandExt as _,
 	path::{Path, PathBuf},
@@ -236,32 +237,35 @@ async fn build_env(
 	source_template: tg::Template,
 	manifest_subpath: &str,
 ) -> tg::Result<(tg::value::Map, Vec<(String, PathBuf)>)> {
-	let toolchain_artifact = outer::checkin_env_artifact("TGRUSTC_SANDBOX_TOOLCHAIN").await?;
-	let sdk_artifact = outer::checkin_env_artifact("TGRUSTC_SANDBOX_SDK").await?;
-
-	let mut env: tg::value::Map = std::collections::BTreeMap::new();
-	for (name, raw) in std::env::vars() {
-		if name.starts_with(tg::process::env::PREFIX) {
-			continue;
-		}
-		// Driver re-sets these from sandbox-internal paths.
-		if matches!(
-			name.as_str(),
-			"OUT_DIR" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
-		) {
-			continue;
-		}
-		if outer::is_denied_host_env(&name) {
-			continue;
-		}
+	// Skip the variables that the driver sets again from the sandbox's paths.
+	let variables = std::env::vars()
+		.filter(|(name, _)| {
+			!name.starts_with(tg::process::env::PREFIX)
+				&& !matches!(
+					name.as_str(),
+					"OUT_DIR" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
+				)
+				&& !outer::is_denied_host_env(name)
+		})
+		.collect::<Vec<_>>();
+	let values = future::try_join_all(variables.into_iter().map(|(name, raw)| async move {
 		// Check in a path that a dependency's build script exported from outside of the store, such as an include directory in its `OUT_DIR`.
 		let value = if is_exported_path(&name, &raw) {
 			tg::Value::Template(outer::template_from_path(&raw).await?)
 		} else {
 			proxy::environment_value(&name, &raw, outer::template_from_path).await?
 		};
-		env.insert(name, value);
-	}
+		Ok::<_, tg::Error>((name, value))
+	}));
+
+	// Check in the artifacts that the variables name, the toolchain, and the SDK concurrently.
+	let (values, toolchain_artifact, sdk_artifact) = future::try_join3(
+		values,
+		outer::checkin_env_artifact("TGRUSTC_SANDBOX_TOOLCHAIN"),
+		outer::checkin_env_artifact("TGRUSTC_SANDBOX_SDK"),
+	)
+	.await?;
+	let mut env: tg::value::Map = values.into_iter().collect();
 
 	let files = outer::checkin_source_files(&mut env).await?;
 
