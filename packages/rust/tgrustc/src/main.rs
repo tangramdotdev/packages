@@ -7,6 +7,7 @@ mod launcher;
 mod lock;
 mod outer;
 mod passthrough;
+mod record;
 mod runner;
 mod sidecar;
 mod source;
