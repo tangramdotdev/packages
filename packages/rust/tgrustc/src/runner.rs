@@ -248,7 +248,7 @@ async fn build_env(
 				&& !outer::is_denied_host_env(name)
 		})
 		.collect::<Vec<_>>();
-	let values = future::try_join_all(variables.into_iter().map(async |(name, raw)| {
+	let values = future::try_join_all(variables.into_iter().map(|(name, raw)| async move {
 		// Check in a path that a dependency's build script exported from outside of the store, such as an include directory in its `OUT_DIR`.
 		let value = if is_exported_path(&name, &raw) {
 			tg::Value::Template(outer::template_from_path(&raw).await?)

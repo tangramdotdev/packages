@@ -1,13 +1,12 @@
 use crate::{args::Args, launcher, lock, sidecar, source};
-use futures::future;
+use futures::{FutureExt as _, future};
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	path::{Path, PathBuf},
-	sync::{Arc, Mutex},
 	time::{Duration, Instant},
 };
 use tangram_client::prelude::*;
-use tokio::{io::AsyncWriteExt, sync::OnceCell};
+use tokio::io::AsyncWriteExt;
 
 #[cfg(test)]
 mod tests;
@@ -15,10 +14,6 @@ mod tests;
 // Sandbox mount point for referenced artifacts; rustc bakes paths of the form
 // `/opt/tangram/store/<id>/...` into emitted `.d` depfiles.
 pub(crate) const SANDBOX_STORE_DIR: &str = "/opt/tangram/store";
-
-// The checkins of this invocation by path.
-static CHECKINS: Mutex<BTreeMap<PathBuf, Arc<OnceCell<tg::checkin::Output>>>> =
-	Mutex::new(BTreeMap::new());
 
 struct DepfilePaths {
 	directories: Vec<(String, PathBuf)>,
@@ -33,14 +28,6 @@ struct Timing {
 	materialize: Duration,
 	prepare: Duration,
 	spawn: Duration,
-}
-
-// An argument to rustc, with the value of its flag.
-enum SpawnArg<'a> {
-	Extern(&'a str),
-	Other(&'a str),
-	SearchPath(&'a str),
-	Sysroot(&'a str),
 }
 
 // How the `-L dependency=` snapshot was bounded. Sidecars name the exact stems
@@ -311,7 +298,7 @@ async fn build_env(
 		})
 		.filter_map(|(name, _)| Some((name.clone(), std::env::var(name).ok()?)))
 		.collect::<Vec<_>>();
-	let values = future::try_join_all(variables.iter().map(async |(name, raw)| {
+	let values = future::try_join_all(variables.iter().map(|(name, raw)| async move {
 		let value = proxy::environment_value(name, raw, template_from_path).await?;
 		Ok::<_, tg::Error>((name.clone(), value))
 	}));
@@ -752,71 +739,77 @@ async fn build_spawn_args(
 		tg::template::Component::Artifact(toolchain_artifact.clone()),
 		tg::template::Component::String("/bin/rustc".to_owned()),
 	]);
-	// Pair each flag with its value.
-	let mut pending = Vec::with_capacity(passthrough.len());
+	// Rewrite the arguments concurrently, keeping their order.
+	let mut futures = Vec::with_capacity(passthrough.len());
 	let mut iter = passthrough.iter();
 	while let Some(arg) = iter.next() {
-		let arg = if arg == "--extern" {
+		if arg == "--extern" {
 			let value = iter
 				.next()
 				.ok_or_else(|| tg::error!("--extern was the last argument; expected a value"))?;
-			SpawnArg::Extern(value)
-		} else if arg == "-L" {
+			futures.push(extern_args(value).boxed_local());
+			continue;
+		}
+		if arg == "-L" {
 			let value = iter
 				.next()
 				.ok_or_else(|| tg::error!("-L was the last argument; expected a value"))?;
-			SpawnArg::SearchPath(value)
-		} else if let Some(value) = arg.strip_prefix("--extern=") {
-			SpawnArg::Extern(value)
-		} else if let Some(value) = arg.strip_prefix("-L") {
-			SpawnArg::SearchPath(value)
-		} else if arg == "--sysroot" {
-			let path = iter
-				.next()
-				.ok_or_else(|| tg::error!("expected a sysroot path"))?;
-			SpawnArg::Sysroot(path)
-		} else if let Some(path) = arg.strip_prefix("--sysroot=") {
-			SpawnArg::Sysroot(path)
-		} else {
-			SpawnArg::Other(arg)
+			futures.push(search_path_args(value, closure).boxed_local());
+			continue;
+		}
+		if let Some(value) = arg.strip_prefix("--extern=") {
+			futures.push(extern_args(value).boxed_local());
+			continue;
+		}
+		if let Some(value) = arg.strip_prefix("-L") {
+			futures.push(search_path_args(value, closure).boxed_local());
+			continue;
+		}
+		if arg == "--sysroot" || arg.starts_with("--sysroot=") {
+			let path = match arg.strip_prefix("--sysroot=") {
+				Some(path) => path,
+				None => iter
+					.next()
+					.ok_or_else(|| tg::error!("expected a sysroot path"))?,
+			};
+			let future = async move {
+				let value = template_from_path(path).await?.into();
+				Ok(vec!["--sysroot".to_owned().into(), value])
+			};
+			futures.push(future.boxed_local());
+			continue;
+		}
+		let future = async move {
+			let value = rewrite_arg(arg, source_artifact, source_dir, cwd);
+			let value = if let tg::Value::String(raw) = &value {
+				proxy::template_from_string(raw, template_from_path)
+					.await?
+					.into()
+			} else {
+				value
+			};
+			Ok(vec![value])
 		};
-		pending.push(arg);
+		futures.push(future.boxed_local());
 	}
-
-	// Rewrite the arguments concurrently, keeping their order.
-	let rewritten = future::try_join_all(pending.into_iter().map(async |arg| {
-		let values = match arg {
-			SpawnArg::Extern(value) => {
-				vec!["--extern".to_owned().into(), rewrite_extern(value).await?]
-			},
-			SpawnArg::Other(arg) => {
-				let value = rewrite_arg(arg, source_artifact, source_dir, cwd);
-				let value = if let tg::Value::String(raw) = &value {
-					proxy::template_from_string(raw, template_from_path)
-						.await?
-						.into()
-				} else {
-					value
-				};
-				vec![value]
-			},
-			SpawnArg::SearchPath(value) => match rewrite_search_path(value, closure).await? {
-				Some(value) => vec!["-L".to_owned().into(), value],
-				None => Vec::new(),
-			},
-			SpawnArg::Sysroot(path) => vec![
-				"--sysroot".to_owned().into(),
-				template_from_path(path).await?.into(),
-			],
-		};
-		Ok::<_, tg::Error>(values)
-	}))
-	.await?;
+	let values = future::try_join_all(futures).await?;
 	let mut spawn_args: tg::value::Array = Vec::with_capacity(passthrough.len() + 1);
 	spawn_args.push(tg::Value::Template(rustc_template));
-	spawn_args.extend(rewritten.into_iter().flatten());
+	spawn_args.extend(values.into_iter().flatten());
 
 	Ok(spawn_args)
+}
+
+async fn extern_args(value: &str) -> tg::Result<Vec<tg::Value>> {
+	let value = rewrite_extern(value).await?;
+	Ok(vec!["--extern".to_owned().into(), value])
+}
+
+async fn search_path_args(value: &str, closure: &Closure) -> tg::Result<Vec<tg::Value>> {
+	let Some(value) = rewrite_search_path(value, closure).await? else {
+		return Ok(Vec::new());
+	};
+	Ok(vec!["-L".to_owned().into(), value])
 }
 
 // Cargo names every build script's compilation `build_script_build`; mirror
@@ -967,7 +960,7 @@ async fn rewrite_extern(value: &str) -> tg::Result<tg::Value> {
 async fn checkin_entries(
 	paths: Vec<(String, PathBuf)>,
 ) -> tg::Result<BTreeMap<String, tg::Artifact>> {
-	let entries = future::try_join_all(paths.into_iter().map(async |(name, path)| {
+	let entries = future::try_join_all(paths.into_iter().map(|(name, path)| async move {
 		let artifact = tg::Artifact::with_referent(checkin(&path).await?.artifact);
 		Ok::<_, tg::Error>((name, artifact))
 	}))
@@ -1014,21 +1007,7 @@ pub(crate) fn prepend_sdk_to_path(env: &mut tg::value::Map, sdk: tg::Artifact) {
 	);
 }
 
-// Check in a path once per invocation, because the arguments and the environment name the same paths many times, such as a dependency by both `--extern` and `-L`.
 pub(crate) async fn checkin(path: &Path) -> tg::Result<tg::checkin::Output> {
-	let path =
-		std::path::absolute(path).map_err(|error| tg::error!(!error, "invalid checkin path"))?;
-	let cell = CHECKINS
-		.lock()
-		.unwrap()
-		.entry(path.clone())
-		.or_default()
-		.clone();
-	let output = cell.get_or_try_init(|| checkin_inner(path)).await?;
-	Ok(output.clone())
-}
-
-async fn checkin_inner(path: PathBuf) -> tg::Result<tg::checkin::Output> {
 	tg::checkin(tg::checkin::Arg {
 		options: tg::checkin::Options {
 			deterministic: true,
@@ -1037,7 +1016,8 @@ async fn checkin_inner(path: PathBuf) -> tg::Result<tg::checkin::Output> {
 			watch: Some(false),
 			..Default::default()
 		},
-		path,
+		path: std::path::absolute(path)
+			.map_err(|error| tg::error!(!error, "invalid checkin path"))?,
 		updates: vec![],
 	})
 	.await
