@@ -3,6 +3,7 @@ import * as bzip2 from "bzip2" with { source: "./bzip2" };
 import * as cmake from "cmake" with { source: "./cmake" };
 import * as elfutils from "elfutils" with { source: "./elfutils.tg.ts" };
 import * as file from "file" with { source: "./file.tg.ts" };
+import * as gnupg from "gnupg" with { source: "./gnupg.tg.ts" };
 import * as libarchive from "libarchive" with { source: "./libarchive.tg.ts" };
 import * as libcap from "libcap" with { source: "./libcap.tg.ts" };
 import * as lua from "lua" with { source: "./lua.tg.ts" };
@@ -52,7 +53,23 @@ export async function source() {
 		})
 		.then(tg.Directory.expect)
 		.then(std.directory.unwrap);
-	return std.patch(source, optionalManpagesTranslations);
+	const patched = await std.patch(source, optionalManpagesTranslations);
+	return tg.directory(patched, { "rpmio/rpmpgp_legacy": legacyOpenpgp() });
+}
+
+/** Download the legacy OpenPGP parser, which RPM builds in place of Sequoia when it is checked out at `rpmio/rpmpgp_legacy`. Use a commit after the 1.1 tag, which has the fixes for RPM 6. */
+export async function legacyOpenpgp() {
+	const commit = "30699f403450a8f076da450abb8301960d0cb441";
+	const checksum =
+		"sha256:db6bbb7d8a5ee049b041c160e59326f4bf271aef31f0be4a91ae5ff844876476";
+	return await std
+		.download({
+			url: `https://github.com/rpm-software-management/rpmpgp_legacy/archive/${commit}.tar.gz`,
+			checksum,
+			mode: "extract",
+		})
+		.then(tg.Directory.expect)
+		.then(std.directory.unwrap);
 }
 
 export function deps() {
@@ -75,7 +92,7 @@ export function deps() {
 export type Arg = cmake.BuildArg & std.deps.Arg<typeof deps>;
 
 export async function build(...args: tg.Args<Arg>) {
-	// Use OpenSSL for digests and the dummy OpenPGP backend instead of Sequoia, so that the build needs neither Rust nor libgcrypt. Packages build, install, and query normally, but signatures cannot be created or verified. Leave out the manual pages, which need scdoc, the Python bindings, the plugins, OpenMP, the translations, and the integrations with SELinux, D-Bus, audit, fapolicyd, ACLs, and readline.
+	// Use OpenSSL for digests and signatures, and the legacy OpenPGP parser instead of Sequoia, so that the build needs neither Rust nor libgcrypt and `rpmsign` and `rpmkeys` can create and verify signatures with RSA, DSA, ECDSA, and Ed25519 keys. Leave out the manual pages, which need scdoc, the Python bindings, the plugins, OpenMP, the translations, and the integrations with SELinux, D-Bus, audit, fapolicyd, ACLs, and readline.
 	const arg = await cmake.arg(
 		{
 			deps,
@@ -93,6 +110,7 @@ export async function build(...args: tg.Args<Arg>) {
 						"-DWITH_AUDIT=OFF",
 						"-DWITH_DBUS=OFF",
 						"-DWITH_FAPOLICYD=OFF",
+						"-DWITH_LEGACY_OPENPGP=ON",
 						"-DWITH_OPENSSL=ON",
 						"-DWITH_READLINE=OFF",
 						"-DWITH_SELINUX=OFF",
@@ -240,10 +258,40 @@ export async function test() {
 		installed.trim() === "hello-1.0.0-1.x86_64",
 		`unexpected installed packages: ${installed}`,
 	);
+	await testSign();
 	return true;
 }
 
-/** Build a tiny package from a spec with prebuilt files, as the Tangram release does, read it back, and record it in a new database without verifying a signature, since the package is unsigned and this build has no OpenPGP backend. The output contains the package at `hello-1.0.0-1.x86_64.rpm`. */
+/** Sign the test package with an unprotected key that `gpg` generates, naming `gpg` by its path because `rpmsign` does not search the `PATH`, and verify the signature against the exported public key in a new database. */
+export async function testSign() {
+	const package_ = await testPackage();
+	const output = await $`
+		set -eu
+		export GNUPGHOME=$(mktemp -d)
+		echo "agent-program $(command -v gpg-agent)" > "$GNUPGHOME/gpg.conf"
+		gpg --batch --passphrase '' --quick-gen-key 'Test <test@example.com>' rsa3072 sign never
+		fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ { print $10; exit }')
+		gpg --batch --armor --export "$fingerprint" > key.asc
+		cp ${package_}/hello-1.0.0-1.x86_64.rpm hello.rpm
+		chmod u+w hello.rpm
+		rpmsign --define '_openpgp_sign gpg' --define "__gpg $(command -v gpg)" --define '_gpg_digest_algo sha256' --define "_openpgp_sign_id $fingerprint!" --addsign --rpmv4 hello.rpm
+		gpg-connect-agent --no-autostart killagent /bye
+		rpmkeys --dbpath "$PWD/db" --import key.asc
+		rpmkeys --dbpath "$PWD/db" --checksig -v hello.rpm > ${tg.output}
+	`
+		.env(build(), gnupg.build())
+		.then(tg.File.expect);
+	const text = await output.text;
+	tg.assert(
+		/Header OpenPGP V4 RSA\/SHA256 signature, key fingerprint: [0-9a-f]{40}: OK/.test(
+			text,
+		),
+		`unexpected signature check: ${text}`,
+	);
+	return true;
+}
+
+/** Build a tiny package from a spec with prebuilt files, as the Tangram release does, read it back, and record it in a new database without verifying a signature, since the package is unsigned. The output contains the package at `hello-1.0.0-1.x86_64.rpm`. */
 export async function testPackage() {
 	const specFile = tg.file(`%global _rpmformat 4
 %global _binary_payload w6.gzdio
