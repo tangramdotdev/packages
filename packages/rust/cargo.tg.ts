@@ -985,8 +985,9 @@ fi`
 				".tangram-source": null,
 			});
 			const changed = await changedSourcePaths(previousSource, source);
-			// Copy the extended attributes that record the dependencies of each file, which the BSD `cp` copies by default, and do not preserve hard links, because Cargo writes some files in place.
-			const copyFlags = os === "darwin" ? "-R" : "-a --no-preserve=links";
+			// Copy the extended attributes that record the dependencies of each file, which the BSD `cp` copies by default, and do not preserve hard links, because Cargo writes some files in place. Do not preserve ownership, which a sandbox on Linux cannot set.
+			const copyFlags =
+				os === "darwin" ? "-R" : "-a --no-preserve=links,ownership";
 			const touchChanged =
 				changed.length > 0
 					? tg`(cd "$TGRUSTC_SOURCE_DIR" && xargs -d '\\n' touch -h -d ${touchTime(warmChangedTime)} -- < ${tg.file(`${changed.join("\n")}\n`)})`
