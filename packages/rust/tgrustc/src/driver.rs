@@ -13,11 +13,6 @@ use tangram_client::prelude::*;
 // The name of the file in the output of a sandboxed process that holds the path at which the process saw the store.
 const STORE: &str = "store";
 
-pub(crate) struct Stores {
-	pub consumer: PathBuf,
-	pub producer: PathBuf,
-}
-
 pub fn run() -> tg::Result<()> {
 	let output =
 		std::env::var("TANGRAM_OUTPUT").map_err(|_| tg::error!("TANGRAM_OUTPUT is not set"))?;
@@ -67,33 +62,22 @@ pub fn run() -> tg::Result<()> {
 
 // Write the path at which this sandboxed process sees the store to its output, so that the outer process can replace it in the paths that the output names. The server runs the driver from the path of its artifact in the store.
 pub(crate) fn write_store(output: &Path) -> tg::Result<()> {
-	let executable = std::env::current_exe()
-		.map_err(|error| tg::error!(!error, "failed to get the path of the driver"))?;
-	let store = crate::checkout::store(&executable).ok_or_else(
-		|| tg::error!(path = %executable.display(), "expected the driver to be in the store"),
-	)?;
+	let store = crate::checkout::executable_store()?;
 	fs::write(output.join(STORE), store.as_os_str().as_bytes())
 		.map_err(|error| tg::error!(!error, "failed to write the path of the store"))?;
 	Ok(())
 }
 
-// The file contains the producer's store path. Checking it out by itself puts it directly in the consumer's store, even when each sandbox has its own mount.
-pub(crate) async fn stores(output: &tg::Directory) -> tg::Result<Stores> {
+// Read the path at which the sandboxed process that produced an output saw the store. Read the file through the client, so that the read does not depend on the files that this process can see.
+pub(crate) async fn store(output: &tg::Directory) -> tg::Result<PathBuf> {
 	let file = output
 		.get(STORE)
 		.await?
 		.try_unwrap_file()
 		.map_err(|_| tg::error!("expected the path of the store to be a file"))?;
-	let path = crate::checkout::in_store(&file.into()).await?;
-	let consumer = path
-		.parent()
-		.ok_or_else(|| tg::error!("expected the store file to have a parent"))?
-		.to_owned();
-	let bytes = tokio::fs::read(&path).await.map_err(
-		|error| tg::error!(!error, path = %path.display(), "failed to read the producer's store path"),
-	)?;
-	let producer = PathBuf::from(OsString::from_vec(bytes));
-	Ok(Stores { consumer, producer })
+	let bytes = file.bytes().await?;
+	let store = PathBuf::from(OsString::from_vec(bytes));
+	Ok(store)
 }
 
 fn rewrite_depfiles(build: &Path) -> tg::Result<()> {

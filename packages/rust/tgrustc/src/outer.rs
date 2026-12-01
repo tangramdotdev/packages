@@ -475,8 +475,8 @@ async fn materialize_outputs(
 		.await?
 		.try_unwrap_directory()
 		.map_err(|_| tg::error!("expected build/ to be a directory"))?;
-	let (stores, ()) = future::try_join(
-		driver::stores(output_dir),
+	let (producer_store, consumer_store) = future::try_join(
+		driver::store(output_dir),
 		checkout::entries(&build, out_dir, false),
 	)
 	.await?;
@@ -497,8 +497,8 @@ async fn materialize_outputs(
 		out_dir,
 		&depfiles,
 		host_dirs,
-		&stores.producer,
-		&stores.consumer,
+		&producer_store,
+		&consumer_store,
 	)
 	.await?;
 

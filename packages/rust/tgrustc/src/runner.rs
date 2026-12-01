@@ -117,8 +117,8 @@ pub async fn run() -> tg::Result<()> {
 				"expected '{OUT_DIR_PLACEHOLDER}' directory in runner output (id {process_id})"
 			)
 		})?;
-	let (stores, ()) = future::try_join(
-		driver::stores(&output_dir),
+	let (producer_store, consumer_store) = future::try_join(
+		driver::store(&output_dir),
 		checkout::entries(&build_dir, Path::new(&cargo_out_dir), true),
 	)
 	.await?;
@@ -128,8 +128,8 @@ pub async fn run() -> tg::Result<()> {
 		&manifest_dir,
 		&cargo_out_dir,
 		&source_dir,
-		&stores.producer,
-		&stores.consumer,
+		&producer_store,
+		&consumer_store,
 		&files,
 	);
 	outer::forward_logs(&output_dir, &substitutions).await?;
