@@ -112,7 +112,13 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	// Scope the source to the crate's directory and the files that it includes from elsewhere in the Cargo source, so that a sibling crate's edits do not change this crate's key. Fall back to the current directory when Cargo is absent.
 	let source_dir =
 		std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| cwd.clone(), PathBuf::from);
-	let (source, executable) = future::try_join(source::checkin(&source_dir), driver()).await?;
+	// Scope a build script's source further, to the files that rustc reads to compile it, so that an edit to another file in the crate's directory does not change its key.
+	let source = if args.is_build_script() {
+		source::checkin_build_script(&source_dir, &args, &cwd).left_future()
+	} else {
+		source::checkin(&source_dir).right_future()
+	};
+	let (source, executable) = future::try_join(source, driver()).await?;
 
 	let (mut env, toolchain_artifact, files) = build_env(&args.rustc, &source).await?;
 	let host_dirs = host_dirs(&env, &source, files);
@@ -534,7 +540,7 @@ fn rewrite_depfile_contents(contents: &str, host_dirs: &DepfilePaths, store: &Pa
 	output
 }
 
-fn escape_depfile_env_value(value: &str) -> String {
+pub(crate) fn escape_depfile_env_value(value: &str) -> String {
 	let mut escaped = String::with_capacity(value.len());
 	for c in value.chars() {
 		match c {
