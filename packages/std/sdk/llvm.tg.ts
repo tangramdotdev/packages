@@ -209,7 +209,7 @@ export async function toolchain(...args: tg.Args<LLVMArg>) {
 	// Add the cmake cache file last.
 	configure.args.push(tg`-C${cmakeCacheDir}/Distribution.cmake`);
 
-	const buildPhase = "cd build && ninja stage2-distribution";
+	const buildPhase = "cd build && ninja -j4 stage2-distribution";
 	const install = "ninja stage2-install-distribution";
 	const phases = { prepare, configure, build: buildPhase, install };
 
