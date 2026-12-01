@@ -856,9 +856,9 @@ fn host_codegen_option(option: &str) -> tg::Result<Option<Cow<'_, str>>> {
 			let mut removed = false;
 			for arg in value.split_whitespace() {
 				if host_link_arg(arg)? {
-						removed = true;
+					removed = true;
 				} else {
-						kept.push(arg);
+					kept.push(arg);
 				}
 			}
 			if removed {
