@@ -2503,6 +2503,8 @@ async function manifestTemplateFromArg(
 				return { kind: "string", value: component };
 			} else if (component instanceof tg.Placeholder) {
 				return { kind: "placeholder", value: component.name };
+			} else if (component instanceof tg.Secret) {
+				throw new Error("a wrapper manifest cannot contain a secret");
 			} else {
 				if (references !== undefined) {
 					await addManifestReference(references, component);

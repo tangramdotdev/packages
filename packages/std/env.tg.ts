@@ -341,7 +341,8 @@ export namespace env {
 				if (
 					artifact &&
 					typeof artifact !== "string" &&
-					!(artifact instanceof tg.Placeholder)
+					!(artifact instanceof tg.Placeholder) &&
+					!(artifact instanceof tg.Secret)
 				) {
 					return artifact;
 				}
@@ -384,7 +385,8 @@ export namespace env {
 				if (
 					artifact &&
 					typeof artifact !== "string" &&
-					!(artifact instanceof tg.Placeholder)
+					!(artifact instanceof tg.Placeholder) &&
+					!(artifact instanceof tg.Secret)
 				) {
 					return artifact;
 				}
