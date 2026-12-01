@@ -20,6 +20,14 @@ struct DepfilePaths {
 	relative_out_dir: Option<(String, String)>,
 }
 
+// A process that the proxy spawned, with the ID of its command and its outcome.
+pub(crate) struct Spawned {
+	pub(crate) cached: bool,
+	pub(crate) command_id: tg::command::Id,
+	pub(crate) outcome: tg::process::Outcome,
+	pub(crate) process_id: tg::process::Id,
+}
+
 // The phases of one wrapper invocation. `prepare` is the check-ins and the arg
 // and env rewriting before the spawn; `materialize` is the checkout and sidecar
 // write after it.
@@ -176,16 +184,13 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	};
 
 	let spawn_start = Instant::now();
-	let process: tg::Process =
-		tg::Process::spawn(process_arg, tg::process::spawn::Options::default()).await?;
-	let process_id = process.id().unwrap_right().clone();
+	let Spawned {
+		cached,
+		command_id,
+		outcome,
+		process_id,
+	} = spawn(process_arg).boxed().await?;
 	append_spawn_log(&process_id);
-	let cached = process.cached().unwrap_or(false);
-	let command_id = match process.command().await? {
-		tg::Either::Left(command) => command.id()?,
-		tg::Either::Right(command) => command.id(),
-	};
-	let outcome = process.wait(tg::process::wait::Options::default()).await?;
 	timing.spawn = spawn_start.elapsed();
 	let display_name = display_crate_name(args.crate_name.as_deref());
 
@@ -229,6 +234,30 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	forward_logs(&output_dir, &[]).await?;
 
 	Ok(())
+}
+
+// Spawn a process and wait for it, getting its command while it runs.
+pub(crate) async fn spawn(arg: tg::process::Arg) -> tg::Result<Spawned> {
+	let process: tg::Process =
+		tg::Process::spawn(arg, tg::process::spawn::Options::default()).await?;
+	let process_id = process.id().unwrap_right().clone();
+	let cached = process.cached().unwrap_or(false);
+	let (command, outcome) = future::try_join(
+		process.command(),
+		process.wait(tg::process::wait::Options::default()),
+	)
+	.await?;
+	let command_id = match command {
+		tg::Either::Left(command) => command.id()?,
+		tg::Either::Right(command) => command.id(),
+	};
+	let spawned = Spawned {
+		cached,
+		command_id,
+		outcome,
+		process_id,
+	};
+	Ok(spawned)
 }
 
 pub(crate) async fn driver() -> tg::Result<tg::command::Executable> {
