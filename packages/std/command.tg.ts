@@ -36,6 +36,9 @@ const envObject = (arg: std.env.ArgObject): tg.Command.Arg.Env =>
 		}),
 	);
 
+/** The value of `SOURCE_DATE_EPOCH` in every std shell: midnight UTC on January 1, 2000, in seconds. The Unix epoch itself is not usable, because formats such as zip cannot represent a date before 1980. */
+export const sourceDateEpoch = 946684800;
+
 /** The shared std utils env, identical to the env `std.env.arg` appends and to the one used elsewhere in the codebase, so it is never rebuilt. */
 export const stdEnv = async (): Promise<std.env.EnvObject> =>
 	await std.env.defaultUtils();
@@ -139,7 +142,7 @@ const shArg = async (
 	}
 	return {
 		args: [...flags, "-c", template],
-		env,
+		env: { SOURCE_DATE_EPOCH: `${sourceDateEpoch}`, ...env },
 		executable: bootstrap ? "/bin/sh" : await defaultBash(),
 		host,
 	};
@@ -148,7 +151,7 @@ const shArg = async (
 /** std's bootstrap shell: raw `/bin/sh` with the bootstrap utils and no pipefail. */
 export const shBootstrap = sh({ bootstrap: true });
 
-/** Run the tagged-template form under std's shell, which carries the std env. Every other form passes through to tg untouched, so a bootstrap build never evaluates `stdEnv`. */
+/** Run the tagged-template form under std's shell, which carries the std env and `SOURCE_DATE_EPOCH`. Every other form passes through to tg untouched, so a bootstrap build never evaluates `stdEnv`. */
 export const stdArgs = (args: Array<any>): Array<any> =>
 	isTemplate(args[0]) ? [sh(args[0], ...args.slice(1))] : args;
 
@@ -227,5 +230,23 @@ export async function testCommandWorkDirectory() {
 		first === second,
 		`expected the same work directory but got ${first} and ${second}`,
 	);
+	return true;
+}
+
+/** Test that every std shell sets `SOURCE_DATE_EPOCH`, and that a later env overrides it. */
+export async function testSourceDateEpoch() {
+	const script = shBootstrap`echo "$SOURCE_DATE_EPOCH" > ${tg.output}`;
+	const actual = await tg
+		.build(script)
+		.then(tg.File.expect)
+		.then((file) => file.text);
+	const expected = `${sourceDateEpoch}\n`;
+	tg.assert(actual === expected, `expected ${expected} but got ${actual}`);
+	const overridden = await tg
+		.build(script)
+		.env({ SOURCE_DATE_EPOCH: "1" })
+		.then(tg.File.expect)
+		.then((file) => file.text);
+	tg.assert(overridden === "1\n", `expected 1 but got ${overridden}`);
 	return true;
 }
