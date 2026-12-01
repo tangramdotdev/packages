@@ -12,6 +12,29 @@ pub struct Args {
 	pub passthrough: Vec<String>,
 }
 
+// Remove the codegen option that names the incremental compilation directory from rustc's arguments, in each form that rustc accepts, keeping the other arguments in order.
+pub fn without_incremental(args: &[String]) -> Vec<String> {
+	let prefixes = ["--codegen=incremental=", "-Cincremental="];
+	let mut kept = Vec::with_capacity(args.len());
+	let mut iter = args.iter();
+	while let Some(arg) = iter.next() {
+		if matches!(arg.as_str(), "-C" | "--codegen")
+			&& let Some(option) = iter.next()
+		{
+			if !option.starts_with("incremental=") {
+				kept.push(arg.clone());
+				kept.push(option.clone());
+			}
+			continue;
+		}
+		if prefixes.iter().any(|prefix| arg.starts_with(prefix)) {
+			continue;
+		}
+		kept.push(arg.clone());
+	}
+	kept
+}
+
 impl Args {
 	pub fn parse() -> tg::Result<Self> {
 		let mut all = std::env::args().skip(1);

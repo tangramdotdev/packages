@@ -1,4 +1,7 @@
-use crate::{args::Args, launcher, lock, record, sidecar, source};
+use crate::{
+	args::{self, Args},
+	launcher, lock, record, sidecar, source,
+};
 use futures::{FutureExt as _, future};
 use std::{
 	borrow::Cow,
@@ -756,6 +759,8 @@ async fn build_spawn_args(
 		tg::template::Component::Artifact(toolchain_artifact.clone()),
 		tg::template::Component::String("/bin/rustc".to_owned()),
 	]);
+	// Remove the incremental compilation directory, which is a host path that the sandbox cannot create and that would vary the key with the target directory.
+	let passthrough = args::without_incremental(passthrough);
 	// Rewrite the arguments concurrently, keeping their order.
 	let mut futures = Vec::with_capacity(passthrough.len());
 	let mut iter = passthrough.iter();

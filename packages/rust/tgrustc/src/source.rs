@@ -1,4 +1,7 @@
-use crate::{args::Args, outer};
+use crate::{
+	args::{self, Args},
+	outer,
+};
 use futures::future;
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -370,16 +373,9 @@ async fn dep_info(args: &Args, cwd: &Path) -> Option<DepInfo> {
 
 // Get the arguments that make rustc write only the dependency information of a compilation to `path`, by removing the options that select its outputs, its output directory, its incremental directory, and the format of its diagnostics. Return nothing if an argument names a file of more arguments, which cannot be rewritten.
 fn dep_info_args(passthrough: &[String], path: &Path) -> Option<Vec<String>> {
-	let prefixes = [
-		"--codegen=incremental=",
-		"--emit=",
-		"--error-format=",
-		"--json=",
-		"--out-dir=",
-		"-Cincremental=",
-	];
+	let prefixes = ["--emit=", "--error-format=", "--json=", "--out-dir="];
 	let mut arguments = Vec::with_capacity(passthrough.len() + 1);
-	let mut iter = passthrough.iter();
+	let mut iter = args::without_incremental(passthrough).into_iter();
 	while let Some(arg) = iter.next() {
 		if arg.starts_with('@') {
 			return None;
@@ -394,15 +390,7 @@ fn dep_info_args(passthrough: &[String], path: &Path) -> Option<Vec<String>> {
 		if prefixes.iter().any(|prefix| arg.starts_with(prefix)) {
 			continue;
 		}
-		if matches!(arg.as_str(), "-C" | "--codegen") {
-			let value = iter.next()?;
-			if !value.starts_with("incremental=") {
-				arguments.push(arg.clone());
-				arguments.push(value.clone());
-			}
-			continue;
-		}
-		arguments.push(arg.clone());
+		arguments.push(arg);
 	}
 	arguments.push(format!("--emit=dep-info={}", path.display()));
 	Some(arguments)

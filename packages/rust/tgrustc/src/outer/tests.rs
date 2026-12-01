@@ -250,6 +250,56 @@ async fn host_linker_options_in_spawn_args() {
 	}
 }
 
+#[tokio::test]
+async fn spawn_args_omit_the_incremental_directory() {
+	let artifact = tg::Directory::with_entries(BTreeMap::new()).into();
+	let path = Path::new("/workspace");
+	let input = [
+		"--crate-name",
+		"probe",
+		"-C",
+		"incremental=/target/debug/incremental",
+		"-C",
+		"opt-level=0",
+		"-Cincremental=/target/debug/incremental",
+		"-Cdebuginfo=2",
+		"--codegen",
+		"incremental=/target/debug/incremental",
+		"--codegen",
+		"metadata=0123456789abcdef",
+		"--codegen=incremental=/target/debug/incremental",
+		"--codegen=strip=none",
+		"--edition=2021",
+	]
+	.map(ToOwned::to_owned);
+	let expected = [
+		"--crate-name",
+		"probe",
+		"-C",
+		"opt-level=0",
+		"-Cdebuginfo=2",
+		"--codegen",
+		"metadata=0123456789abcdef",
+		"--codegen=strip=none",
+		"--edition=2021",
+	];
+	for host_cargo in [false, true] {
+		let spawn = build_spawn_args(
+			&input,
+			&artifact,
+			&artifact,
+			path,
+			path,
+			&Closure::All,
+			host_cargo,
+		)
+		.await
+		.unwrap();
+		let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
+		assert_eq!(actual, expected, "host_cargo={host_cargo}");
+	}
+}
+
 #[test]
 fn host_linker_options_preserve_artifact_references() {
 	let id = tg::File::with_contents("linker").id();
