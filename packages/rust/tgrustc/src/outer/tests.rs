@@ -1,7 +1,7 @@
 use {
 	super::{
-		Closure, DepfilePaths, build_spawn_args, host_codegen_option, rewrite_depfile_contents,
-		rewrite_depfile_paths, rewrite_dir_references,
+		Closure, DepfilePaths, build_spawn_args, host_codegen_option, remove_denied_strings,
+		rewrite_depfile_contents, rewrite_depfile_paths, rewrite_dir_references,
 	},
 	std::{
 		collections::BTreeMap,
@@ -218,6 +218,34 @@ fn test_executables_keep_their_host_paths() {
 	assert!(
 		matches!(&env["CARGO_BIN_EXE_my-app"], tg::Value::String(path) if path == "/crate/target/debug/my-app")
 	);
+	assert_eq!(render(&env["OTHER"]), "/checked-in-out/other");
+}
+
+#[test]
+fn denied_strings_are_removed_before_the_rewrites() {
+	let artifact = tg::Directory::with_entries(BTreeMap::new()).into();
+	let template = tg::Template::with_components([tg::template::Component::Artifact(artifact)]);
+	let typed = tg::Template::builder()
+		.components(template.components.clone())
+		.string("/lib")
+		.build();
+	let mut env = tg::value::Map::from([
+		("CARGO_MANIFEST_DIR".to_owned(), template.into()),
+		("LD_LIBRARY_PATH".to_owned(), typed.into()),
+		("OTHER".to_owned(), "/workspace/other".to_owned().into()),
+		("PWD".to_owned(), "/workspace".to_owned().into()),
+		(
+			"TGRUSTC_SOURCE_DIR".to_owned(),
+			"/workspace".to_owned().into(),
+		),
+	]);
+	remove_denied_strings(&mut env);
+	rewrite_dir_references(&mut env, "CARGO_MANIFEST_DIR", "/workspace");
+	assert_eq!(
+		env.keys().collect::<Vec<_>>(),
+		["CARGO_MANIFEST_DIR", "LD_LIBRARY_PATH", "OTHER"],
+	);
+	assert_eq!(render(&env["LD_LIBRARY_PATH"]), "/checked-in-out/lib");
 	assert_eq!(render(&env["OTHER"]), "/checked-in-out/other");
 }
 

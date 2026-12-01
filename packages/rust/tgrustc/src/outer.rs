@@ -320,6 +320,8 @@ async fn build_env(
 	env.remove("TGRUSTC_RUNNER_WORKSPACE");
 	// Remove the path of the proxy, which only a build script's launcher reads.
 	env.remove("TGRUSTC_PROXY_BUILD_SCRIPTS");
+	// Remove the denied variables that hold host strings before the rewrites below.
+	remove_denied_strings(&mut env);
 	let variables = env
 		.iter()
 		.filter(|(name, value)| {
@@ -635,6 +637,11 @@ pub(crate) async fn process_output_or_exit(
 		.try_unwrap_directory()
 		.map_err(|_| tg::error!("expected a directory output (id {process_id})"))?;
 	Ok(output_dir)
+}
+
+// Remove each denied variable that holds a host string, before a rewrite can turn a host directory in its value into a template, such as the `PWD` of a root package into the template of its source. Keep a denied variable that already holds a template, which the process received with its type.
+fn remove_denied_strings(env: &mut tg::value::Map) {
+	env.retain(|key, value| !is_denied_host_env(key) || !matches!(value, tg::Value::String(_)));
 }
 
 fn is_allowed_sandbox_env(key: &str, value: &tg::Value) -> bool {
