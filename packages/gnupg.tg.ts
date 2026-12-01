@@ -11,12 +11,8 @@ import { $ } from "std" with { source: "./std" };
 import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export const metadata = {
-	builds: {
-		exports: ["default", "build"],
-		hosts: ["aarch64-linux", "x86_64-linux"],
-	},
+	builds: { exports: ["default", "build"] },
 	homepage: "https://www.gnupg.org",
-	hostPlatforms: ["aarch64-linux", "x86_64-linux"],
 	license: "GPL-3.0-or-later",
 	name: "gnupg",
 	repository: "https://dev.gnupg.org/source/gnupg",
@@ -89,9 +85,11 @@ export async function build(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
-	std.assert.supportedHost(arg.host, metadata);
+	if (std.triple.os(arg.host) === "darwin") {
+		return std.autotools.build(arg);
+	}
 
-	// The linker needs rpath-link to find the libraries that the GnuPG libraries link when it links the programs.
+	// On Linux, the linker needs rpath-link to find the libraries that the GnuPG libraries link when it links the programs.
 	const artifacts = await std.deps.artifacts(deps, {
 		build: arg.build,
 		host: arg.host,
