@@ -1,5 +1,5 @@
 use crate::{checkout, driver, outer, source};
-use futures::future;
+use futures::{FutureExt as _, future};
 use std::{
 	os::unix::process::CommandExt as _,
 	path::{Path, PathBuf},
@@ -92,15 +92,12 @@ pub async fn run() -> tg::Result<()> {
 		..Default::default()
 	};
 
-	let process: tg::Process =
-		tg::Process::spawn(process_arg, tg::process::spawn::Options::default()).await?;
-	let process_id = process.id().unwrap_right().clone();
-	let cached = process.cached().unwrap_or(false);
-	let command_id = match process.command().await? {
-		tg::Either::Left(command) => command.id()?,
-		tg::Either::Right(command) => command.id(),
-	};
-	let outcome = process.wait(tg::process::wait::Options::default()).await?;
+	let outer::Spawned {
+		cached,
+		command_id,
+		outcome,
+		process_id,
+	} = outer::spawn(process_arg).boxed().await?;
 	let elapsed_ms = start.elapsed().as_millis();
 	eprintln!(
 		"runner_complete crate_name={crate_name} cached={cached} elapsed_ms={elapsed_ms} process_id={process_id} command_id={command_id}"
