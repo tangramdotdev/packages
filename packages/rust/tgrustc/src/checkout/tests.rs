@@ -104,3 +104,21 @@ fn only_the_outputs_of_a_compilation_link_the_store() {
 	assert!(target.join("generated").is_file());
 	assert!(source.join("generated").is_file());
 }
+
+#[test]
+fn the_store_contains_the_artifact_at_the_start_of_a_path() {
+	let id = tg::File::with_contents("driver").id();
+	for directory in ["/opt/tangram/store", "/Users/user name/.tangram/store"] {
+		for path in [
+			format!("{directory}/{id}"),
+			format!("{directory}/{id}/bin/tgrustc"),
+		] {
+			assert_eq!(
+				store(Path::new(&path)),
+				Some(Path::new(directory)),
+				"{path}"
+			);
+		}
+	}
+	assert_eq!(store(Path::new("/target/debug/tgrustc")), None);
+}

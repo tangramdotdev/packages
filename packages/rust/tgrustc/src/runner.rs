@@ -1,4 +1,4 @@
-use crate::{outer, source};
+use crate::{checkout, driver, outer, source};
 use futures::future;
 use std::{
 	os::unix::process::CommandExt as _,
@@ -120,55 +120,55 @@ pub async fn run() -> tg::Result<()> {
 				"expected '{OUT_DIR_PLACEHOLDER}' directory in runner output (id {process_id})"
 			)
 		})?;
-	let store = crate::checkout::entries(&build_dir, Path::new(&cargo_out_dir), true).await?;
+	let (stores, ()) = future::try_join(
+		driver::stores(&output_dir),
+		checkout::entries(&build_dir, Path::new(&cargo_out_dir), true),
+	)
+	.await?;
 
-	forward_logs(
-		&output_dir,
+	// Forward the build script's logs with Cargo's paths in place of the placeholders, and the host's store in place of the sandbox's.
+	let substitutions = substitutions(
 		&manifest_dir,
 		&cargo_out_dir,
 		&source_dir,
-		&store,
+		&stores.producer,
+		&stores.consumer,
 		&files,
-	)
-	.await?;
+	);
+	outer::forward_logs(&output_dir, &substitutions).await?;
 
 	Ok(())
 }
 
-// Forward the build script's logs with Cargo's paths in place of the placeholders, and the host's store in place of the sandbox's.
-async fn forward_logs(
-	output_dir: &tg::Directory,
+// Get the replacements for the paths in the build script's logs. Name each file of the Cargo source by its host path before the store, so that Cargo watches the caller's file.
+fn substitutions(
 	manifest_dir: &str,
 	out_dir: &str,
 	source_dir: &Path,
+	sandbox_store: &Path,
 	store: &Path,
 	files: &[(String, PathBuf)],
-) -> tg::Result<()> {
-	let relative_out_dir = source::relative_path(Path::new(manifest_dir), Path::new(out_dir))
-		.display()
-		.to_string();
-	let source_dir = source_dir.display().to_string();
-	let store = store.display().to_string();
-	// Name each file of the Cargo source by its host path before the store, so that Cargo watches the caller's file.
-	let files = files
-		.iter()
-		.map(|(sandbox, path)| {
-			let sandbox = format!("{}/{sandbox}", outer::SANDBOX_STORE_DIR);
-			(sandbox, path.display().to_string())
-		})
-		.collect::<Vec<_>>();
-	let mut substitutions = files
-		.iter()
-		.map(|(sandbox, host)| (sandbox.as_str(), host.as_str()))
-		.collect::<Vec<_>>();
-	substitutions.extend([
-		(outer::SANDBOX_STORE_DIR, store.as_str()),
-		(RELATIVE_OUT_DIR_PLACEHOLDER, relative_out_dir.as_str()),
-		(OUT_DIR_PLACEHOLDER, out_dir),
-		(SOURCE_PLACEHOLDER, source_dir.as_str()),
-	]);
-	outer::forward_logs(output_dir, &substitutions).await?;
-	Ok(())
+) -> Vec<(String, String)> {
+	let relative_out_dir = source::relative_path(Path::new(manifest_dir), Path::new(out_dir));
+	let sandbox_store = sandbox_store.display().to_string();
+	let files = files.iter().map(|(sandbox, path)| {
+		let sandbox = format!("{sandbox_store}/{sandbox}");
+		(sandbox, path.display().to_string())
+	});
+	files
+		.chain([
+			(sandbox_store.clone(), store.display().to_string()),
+			(
+				RELATIVE_OUT_DIR_PLACEHOLDER.to_owned(),
+				relative_out_dir.display().to_string(),
+			),
+			(OUT_DIR_PLACEHOLDER.to_owned(), out_dir.to_owned()),
+			(
+				SOURCE_PLACEHOLDER.to_owned(),
+				source_dir.display().to_string(),
+			),
+		])
+		.collect()
 }
 
 // The source a build script runs against, with the host directory that it stands for. A crate inside the Cargo source gets the workspace from `TGRUSTC_RUNNER_WORKSPACE` with its own crate grafted in. A sandboxed build filters that workspace, so editing another crate's Rust code does not change the inputs. Any other crate gets only its own directory, because a package from a registry or a vendor directory cannot rely on files outside of it.
@@ -250,7 +250,7 @@ async fn build_env(
 		.collect::<Vec<_>>();
 	let values = future::try_join_all(variables.into_iter().map(|(name, raw)| async move {
 		// Check in a path that a dependency's build script exported from outside of the store, such as an include directory in its `OUT_DIR`.
-		let value = if is_exported_path(&name, &raw) {
+		let value = if is_exported_path(&name, &raw)? {
 			tg::Value::Template(outer::template_from_path(&raw).await?)
 		} else {
 			proxy::environment_value(&name, &raw, outer::template_from_path).await?
@@ -325,6 +325,7 @@ pub fn run_driver() -> tg::Result<()> {
 		std::fs::create_dir_all(dir)
 			.map_err(|error| tg::error!("failed to create {dir}: {error}"))?;
 	}
+	driver::write_store(Path::new(&tangram_output))?;
 
 	let script_binary = std::env::args()
 		.nth(1)
@@ -401,12 +402,12 @@ fn passthrough(crate_name: &str) -> bool {
 }
 
 // Whether a variable holds a path that a dependency's build script exported from outside of the store. Cargo passes a dependency's `cargo::metadata` values in `DEP_` variables.
-fn is_exported_path(name: &str, raw: &str) -> bool {
+fn is_exported_path(name: &str, raw: &str) -> tg::Result<bool> {
 	let path = Path::new(raw);
-	name.starts_with("DEP_")
-		&& path.is_absolute()
-		&& !path.starts_with(outer::SANDBOX_STORE_DIR)
-		&& path.exists()
+	if !name.starts_with("DEP_") || !path.is_absolute() || !path.exists() {
+		return Ok(false);
+	}
+	Ok(!proxy::is_artifact_path(path)?)
 }
 
 fn toolchain_subpath(toolchain: &tg::Artifact, suffix: &str) -> tg::Value {
