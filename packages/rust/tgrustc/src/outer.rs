@@ -446,12 +446,11 @@ async fn materialize_outputs(
 		.await?
 		.try_unwrap_directory()
 		.map_err(|_| tg::error!("expected build/ to be a directory"))?;
-	let (sandbox_store, store) = future::try_join(
-		driver::sandbox_store(output_dir),
+	let (stores, ()) = future::try_join(
+		driver::stores(output_dir),
 		checkout::entries(&build, out_dir, false),
 	)
 	.await?;
-	let store = store.unwrap_or_else(|| sandbox_store.clone());
 	// Cargo's incremental fingerprint check `stat`s each depfile entry; the
 	// sandbox-internal paths do not exist on the host, so without this rewrite
 	// every rebuild reads as "stale: missing X".
@@ -465,7 +464,14 @@ async fn materialize_outputs(
 				.is_some_and(|extension| extension == "d")
 		})
 		.collect::<Vec<_>>();
-	rewrite_depfile_paths(out_dir, &depfiles, host_dirs, &sandbox_store, &store).await?;
+	rewrite_depfile_paths(
+		out_dir,
+		&depfiles,
+		host_dirs,
+		&stores.producer,
+		&stores.consumer,
+	)
+	.await?;
 
 	// Record the artifact of each output file other than the depfiles, whose contents no longer match their artifacts.
 	for (name, artifact) in build.entries().await? {

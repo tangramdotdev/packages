@@ -120,20 +120,19 @@ pub async fn run() -> tg::Result<()> {
 				"expected '{OUT_DIR_PLACEHOLDER}' directory in runner output (id {process_id})"
 			)
 		})?;
-	let (sandbox_store, store) = future::try_join(
-		driver::sandbox_store(&output_dir),
+	let (stores, ()) = future::try_join(
+		driver::stores(&output_dir),
 		checkout::entries(&build_dir, Path::new(&cargo_out_dir), true),
 	)
 	.await?;
-	let store = store.unwrap_or_else(|| sandbox_store.clone());
 
 	// Forward the build script's logs with Cargo's paths in place of the placeholders, and the host's store in place of the sandbox's.
 	let substitutions = substitutions(
 		&manifest_dir,
 		&cargo_out_dir,
 		&source_dir,
-		&sandbox_store,
-		&store,
+		&stores.producer,
+		&stores.consumer,
 		&files,
 	);
 	outer::forward_logs(&output_dir, &substitutions).await?;

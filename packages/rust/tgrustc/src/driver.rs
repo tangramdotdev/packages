@@ -13,6 +13,11 @@ use tangram_client::prelude::*;
 // The name of the file in the output of a sandboxed process that holds the path at which the process saw the store.
 const STORE: &str = "store";
 
+pub(crate) struct Stores {
+	pub consumer: PathBuf,
+	pub producer: PathBuf,
+}
+
 pub fn run() -> tg::Result<()> {
 	let output =
 		std::env::var("TANGRAM_OUTPUT").map_err(|_| tg::error!("TANGRAM_OUTPUT is not set"))?;
@@ -72,16 +77,23 @@ pub(crate) fn write_store(output: &Path) -> tg::Result<()> {
 	Ok(())
 }
 
-// Read the path at which a sandboxed process saw the store from its output.
-pub(crate) async fn sandbox_store(output: &tg::Directory) -> tg::Result<PathBuf> {
+// The file contains the producer's store path. Checking it out by itself puts it directly in the consumer's store, even when each sandbox has its own mount.
+pub(crate) async fn stores(output: &tg::Directory) -> tg::Result<Stores> {
 	let file = output
 		.get(STORE)
 		.await?
 		.try_unwrap_file()
 		.map_err(|_| tg::error!("expected the path of the store to be a file"))?;
-	let bytes = file.bytes().await?;
-	let store = PathBuf::from(OsString::from_vec(bytes));
-	Ok(store)
+	let path = crate::checkout::in_store(&file.into()).await?;
+	let consumer = path
+		.parent()
+		.ok_or_else(|| tg::error!("expected the store file to have a parent"))?
+		.to_owned();
+	let bytes = tokio::fs::read(&path).await.map_err(
+		|error| tg::error!(!error, path = %path.display(), "failed to read the producer's store path"),
+	)?;
+	let producer = PathBuf::from(OsString::from_vec(bytes));
+	Ok(Stores { consumer, producer })
 }
 
 fn rewrite_depfiles(build: &Path) -> tg::Result<()> {

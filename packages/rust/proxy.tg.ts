@@ -1068,6 +1068,22 @@ export async function testRunnerBuildScript() {
 	tg.assert((await output.text).includes("Built at:"));
 }
 
+/** A sandboxed runner translates a cached link search path to the store that Cargo can read. */
+export async function testRunnerStorePath() {
+	const library = await tg.directory({ "library.txt": "cached library" });
+	// Reproduce the output of a build script cached in a sandbox with a different store mount.
+	const script = std.wrap(`printf %s /producer/store > "$TANGRAM_OUTPUT/store"
+echo "cargo:rustc-link-search=native=/producer/store/${library.id}"`);
+	const output = await std.build`
+		export CARGO_MANIFEST_DIR="${library}"
+		export OUT_DIR="$PWD/out"
+		mkdir "$OUT_DIR"
+		directive=$("${proxy()}/bin/tgrustc" runner "${script}")
+		cat "\${directive#cargo:rustc-link-search=native=}/library.txt" > "${tg.output}"
+	`.then(tg.File.expect);
+	tg.assert((await output.text) === "cached library");
+}
+
 /** Regression: NODE_PATH must reach build scripts unmangled. */
 export async function testRunnerEnvPassthrough() {
 	// Unique source per invocation — a cached result would be a false negative.
@@ -1458,6 +1474,7 @@ export async function test() {
 		testIncludeOutsideCrate(),
 		testRunnerRelativeOutDir(),
 		testRunnerBuildScript(),
+		testRunnerStorePath(),
 		testRunnerCfgProbe(),
 		testRunnerEnvPassthrough(),
 		testRunnerPathTools(),
