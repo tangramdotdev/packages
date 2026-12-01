@@ -1,6 +1,10 @@
-use crate::{args::Args, launcher, lock, sidecar, source};
+use crate::{
+	args::{self, Args},
+	launcher, lock, record, sidecar, source,
+};
 use futures::{FutureExt as _, future};
 use std::{
+	borrow::Cow,
 	collections::{BTreeMap, BTreeSet},
 	path::{Path, PathBuf},
 	time::{Duration, Instant},
@@ -112,7 +116,13 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	// Scope the source to the crate's directory and the files that it includes from elsewhere in the Cargo source, so that a sibling crate's edits do not change this crate's key. Fall back to the current directory when Cargo is absent.
 	let source_dir =
 		std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| cwd.clone(), PathBuf::from);
-	let (source, executable) = future::try_join(source::checkin(&source_dir), driver()).await?;
+	// Scope a build script's source further, to the files that rustc reads to compile it, so that an edit to another file in the crate's directory does not change its key.
+	let source = if args.is_build_script() {
+		source::checkin_build_script(&source_dir, &args, &cwd).left_future()
+	} else {
+		source::checkin(&source_dir).right_future()
+	};
+	let (source, executable) = future::try_join(source, driver()).await?;
 
 	let (mut env, toolchain_artifact, files) = build_env(&args.rustc, &source).await?;
 	let host_dirs = host_dirs(&env, &source, files);
@@ -140,6 +150,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		&source.directory,
 		&cwd,
 		&closure,
+		std::env::var_os("TGRUSTC_HOST_CARGO").is_some(),
 	)
 	.await?;
 
@@ -454,6 +465,14 @@ async fn materialize_outputs(
 		})
 		.collect::<Vec<_>>();
 	rewrite_depfile_paths(out_dir, &depfiles, host_dirs, &store).await?;
+
+	// Record the artifact of each output file other than the depfiles, whose contents no longer match their artifacts.
+	for (name, artifact) in build.entries().await? {
+		if artifact.is_file() && !depfiles.contains(&name) {
+			record::write(&out_dir.join(name), &artifact)?;
+		}
+	}
+
 	let own_stems = sidecar::own_stems(args.crate_name.as_deref(), args.extra_filename.as_deref());
 	let direct_extern_stems = sidecar::direct_extern_stems(&args.passthrough);
 	sidecar::write_sidecars(out_dir, &own_stems, &direct_extern_stems)
@@ -534,7 +553,7 @@ fn rewrite_depfile_contents(contents: &str, host_dirs: &DepfilePaths, store: &Pa
 	output
 }
 
-fn escape_depfile_env_value(value: &str) -> String {
+pub(crate) fn escape_depfile_env_value(value: &str) -> String {
 	let mut escaped = String::with_capacity(value.len());
 	for c in value.chars() {
 		match c {
@@ -734,11 +753,14 @@ async fn build_spawn_args(
 	source_dir: &Path,
 	cwd: &Path,
 	closure: &Closure,
+	host_cargo: bool,
 ) -> tg::Result<tg::value::Array> {
 	let rustc_template = tg::Template::with_components([
 		tg::template::Component::Artifact(toolchain_artifact.clone()),
 		tg::template::Component::String("/bin/rustc".to_owned()),
 	]);
+	// Remove the incremental compilation directory, which is a host path that the sandbox cannot create and that would vary the key with the target directory.
+	let passthrough = args::without_incremental(passthrough);
 	// Rewrite the arguments concurrently, keeping their order.
 	let mut futures = Vec::with_capacity(passthrough.len());
 	let mut iter = passthrough.iter();
@@ -779,8 +801,28 @@ async fn build_spawn_args(
 			futures.push(future.boxed_local());
 			continue;
 		}
+		let mut raw = Cow::Borrowed(arg.as_str());
+		if host_cargo {
+			let codegen = match arg.as_str() {
+				"-C" | "--codegen" => iter.next().map(|option| ("", option.as_str())),
+				_ => ["-C", "--codegen="]
+					.into_iter()
+					.find_map(|prefix| Some((prefix, arg.strip_prefix(prefix)?))),
+			};
+			if let Some((prefix, option)) = codegen {
+				let Some(value) = host_codegen_option(option)? else {
+					continue;
+				};
+				if prefix.is_empty() {
+					futures.push(future::ok(vec![arg.clone().into()]).boxed_local());
+					raw = value;
+				} else if let Cow::Owned(value) = value {
+					raw = Cow::Owned(format!("{prefix}{value}"));
+				}
+			}
+		}
 		let future = async move {
-			let value = rewrite_arg(arg, source_artifact, source_dir, cwd);
+			let value = rewrite_arg(&raw, source_artifact, source_dir, cwd);
 			let value = if let tg::Value::String(raw) = &value {
 				proxy::template_from_string(raw, template_from_path)
 					.await?
@@ -798,6 +840,60 @@ async fn build_spawn_args(
 	spawn_args.extend(values.into_iter().flatten());
 
 	Ok(spawn_args)
+}
+
+// Let the SDK select the linker when Cargo passes a host linker to a sandboxed compilation.
+fn host_codegen_option(option: &str) -> tg::Result<Option<Cow<'_, str>>> {
+	let Some((name, value)) = option.split_once('=') else {
+		return Ok(Some(option.into()));
+	};
+	let host_link_arg = |arg: &str| -> tg::Result<bool> {
+		let Some(linker) = arg.strip_prefix("-fuse-ld=") else {
+			return Ok(false);
+		};
+		Ok(!proxy::is_artifact_path(Path::new(linker))?)
+	};
+	match name {
+		"linker" if !sandbox_has_linker(value)? => return Ok(None),
+		"link-arg" | "link_arg" if host_link_arg(value)? => return Ok(None),
+		"link-args" | "link_args" => {
+			let mut kept = Vec::new();
+			let mut removed = false;
+			for arg in value.split_whitespace() {
+				if host_link_arg(arg)? {
+					removed = true;
+				} else {
+					kept.push(arg);
+				}
+			}
+			if removed {
+				return Ok((!kept.is_empty()).then(|| format!("{name}={}", kept.join(" ")).into()));
+			}
+		},
+		_ => {},
+	}
+
+	Ok(Some(option.into()))
+}
+
+fn sandbox_has_linker(linker: &str) -> tg::Result<bool> {
+	if linker.contains('/') {
+		return proxy::is_artifact_path(Path::new(linker));
+	}
+	if let Some(sdk) = std::env::var_os("TGRUSTC_SANDBOX_SDK").filter(|sdk| !sdk.is_empty())
+		&& which::which(Path::new(&sdk).join("bin").join(linker)).is_ok()
+	{
+		return Ok(true);
+	}
+	if let Ok(executables) = which::which_all_global(linker) {
+		for path in executables {
+			if proxy::is_artifact_path(&path)? {
+				return Ok(true);
+			}
+		}
+	}
+
+	Ok(false)
 }
 
 async fn extern_args(value: &str) -> tg::Result<Vec<tg::Value>> {
@@ -961,7 +1057,11 @@ async fn checkin_entries(
 	paths: Vec<(String, PathBuf)>,
 ) -> tg::Result<BTreeMap<String, tg::Artifact>> {
 	let entries = future::try_join_all(paths.into_iter().map(|(name, path)| async move {
-		let artifact = tg::Artifact::with_referent(checkin(&path).await?.artifact);
+		// Use the artifact that an earlier compilation recorded for the file, and check the file in otherwise.
+		let artifact = match record::read(&path) {
+			Some(artifact) => artifact,
+			None => tg::Artifact::with_referent(checkin(&path).await?.artifact),
+		};
 		Ok::<_, tg::Error>((name, artifact))
 	}))
 	.await?;

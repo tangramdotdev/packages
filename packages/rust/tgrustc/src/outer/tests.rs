@@ -1,7 +1,7 @@
 use {
 	super::{
-		DepfilePaths, SANDBOX_STORE_DIR, rewrite_depfile_contents, rewrite_depfile_paths,
-		rewrite_dir_references,
+		Closure, DepfilePaths, SANDBOX_STORE_DIR, build_spawn_args, host_codegen_option,
+		rewrite_depfile_contents, rewrite_depfile_paths, rewrite_dir_references,
 	},
 	std::{
 		collections::BTreeMap,
@@ -216,6 +216,107 @@ fn out_dir_references_preserve_existing_artifacts() {
 		render(&env["GENERATED_PATH"]),
 		"/checked-in-out/tmp/build/out/file.rs:/checked-in-out/generated.rs",
 	);
+}
+
+#[tokio::test]
+async fn host_linker_options_in_spawn_args() {
+	let artifact = tg::Directory::with_entries(BTreeMap::new()).into();
+	let path = Path::new("/workspace");
+	for (args, expected) in [
+		(&["-C", "link-arg=-fuse-ld=mold"][..], &[][..]),
+		(&["-Clink_arg=-fuse-ld=mold"], &[]),
+		(&["--codegen", "linker=/usr/bin/gcc"], &[]),
+		(
+			&["--codegen=link_args=-fuse-ld=lld -s"],
+			&["--codegen=link_args=-s"],
+		),
+		(
+			&["-C", "link-args=-s -fuse-ld=lld"],
+			&["-C", "link-args=-s"],
+		),
+		(&["-C", "opt-level=3"], &["-C", "opt-level=3"]),
+		(&["-C"], &["-C"]),
+	] {
+		let input = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+		for (host_cargo, expected) in [(true, expected), (false, args)] {
+			let spawn = build_spawn_args(
+				&input, &artifact, &artifact, path, path, &Closure::All, host_cargo,
+			)
+			.await
+			.unwrap();
+			let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
+			assert_eq!(actual, expected, "{args:?}");
+		}
+	}
+}
+
+#[tokio::test]
+async fn spawn_args_omit_the_incremental_directory() {
+	let artifact = tg::Directory::with_entries(BTreeMap::new()).into();
+	let path = Path::new("/workspace");
+	let input = [
+		"--crate-name",
+		"probe",
+		"-C",
+		"incremental=/target/debug/incremental",
+		"-C",
+		"opt-level=0",
+		"-Cincremental=/target/debug/incremental",
+		"-Cdebuginfo=2",
+		"--codegen",
+		"incremental=/target/debug/incremental",
+		"--codegen",
+		"metadata=0123456789abcdef",
+		"--codegen=incremental=/target/debug/incremental",
+		"--codegen=strip=none",
+		"--edition=2021",
+	]
+	.map(ToOwned::to_owned);
+	let expected = [
+		"--crate-name",
+		"probe",
+		"-C",
+		"opt-level=0",
+		"-Cdebuginfo=2",
+		"--codegen",
+		"metadata=0123456789abcdef",
+		"--codegen=strip=none",
+		"--edition=2021",
+	];
+	for host_cargo in [false, true] {
+		let spawn = build_spawn_args(
+			&input,
+			&artifact,
+			&artifact,
+			path,
+			path,
+			&Closure::All,
+			host_cargo,
+		)
+		.await
+		.unwrap();
+		let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
+		assert_eq!(actual, expected, "host_cargo={host_cargo}");
+	}
+}
+
+#[test]
+fn host_linker_options_preserve_artifact_references() {
+	let id = tg::File::with_contents("linker").id();
+	let linker = format!("{SANDBOX_STORE_DIR}/{id}");
+	for option in [
+		format!("linker={linker}"),
+		format!("link-arg=-fuse-ld={linker}"),
+	] {
+		let actual = host_codegen_option(&option).unwrap();
+		assert_eq!(actual.as_deref(), Some(option.as_str()));
+	}
+	let kept = format!("link_args=-s -fuse-ld={linker}");
+	let mixed = format!("{kept} -fuse-ld=missing");
+	let actual = host_codegen_option(&mixed).unwrap();
+	assert_eq!(actual.as_deref(), Some(kept.as_str()));
+	let unrelated = format!("linker=/unrelated/store/{id}");
+	assert_eq!(host_codegen_option(&unrelated).unwrap(), None);
 }
 
 fn render(value: &tg::Value) -> String {

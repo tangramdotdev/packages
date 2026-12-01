@@ -1,7 +1,12 @@
-use crate::outer;
+use crate::{
+	args::{self, Args},
+	outer,
+};
+use futures::future;
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	path::{Component, Path, PathBuf},
+	process::Stdio,
 };
 use tangram_client::prelude::*;
 
@@ -14,7 +19,7 @@ const INCLUDE_MACROS: [&str; 3] = ["include!", "include_bytes!", "include_str!"]
 // The name of `OUT_DIR` in a source that holds it beside the crate's directory.
 pub const OUT_DIR_NAME: &str = ".tgrustc-out-dir";
 
-// The source that a compilation reads. It is the crate's directory, unless the crate includes files from outside of its directory or a variable holds a path into `OUT_DIR` relative to the crate's directory, in which case it is a skeleton that holds the crate's directory, only those files, and `OUT_DIR`.
+// The source that a compilation reads. It is the crate's directory, unless the crate includes files from outside of its directory or a variable holds a path into `OUT_DIR` relative to the crate's directory, in which case it is a skeleton that holds the crate's directory, only those files, and `OUT_DIR`. A build script's source can instead hold only the files in the crate's directory that rustc reads to compile it.
 pub struct Source {
 	pub artifact: tg::Artifact,
 	pub directory: PathBuf,
@@ -26,6 +31,13 @@ pub struct Source {
 enum Node {
 	Artifact(tg::Artifact),
 	Directory(BTreeMap<String, Node>),
+}
+
+// The dependency information that rustc writes for a compilation: the files that it reads, and each environment variable that the code reads at compile time, with its value as rustc escapes it if the variable is set.
+#[derive(Debug, PartialEq)]
+struct DepInfo {
+	env: Vec<(String, Option<String>)>,
+	files: Vec<PathBuf>,
 }
 
 // Check in the source of the crate in `crate_directory`.
@@ -83,6 +95,47 @@ pub async fn checkin(crate_directory: &Path) -> tg::Result<Source> {
 		directory,
 		path: Some(crate_path),
 		relative_out_dir,
+	};
+
+	Ok(source)
+}
+
+// Check in the source of a build script in `crate_directory`. When rustc's dependency information names every file that the compilation reads, the source holds only those files at their paths in the crate's directory, so that an edit to another file in the crate's directory does not change the compilation's key. Otherwise, it is the source that `checkin` returns.
+pub async fn checkin_build_script(
+	crate_directory: &Path,
+	args: &Args,
+	cwd: &Path,
+) -> tg::Result<Source> {
+	// Find the files that rustc reads to compile the build script, unless a variable holds a path into `OUT_DIR` that the source must hold.
+	let files = if relative_out_dir(crate_directory).is_none() {
+		dep_info(args, cwd)
+			.await
+			.and_then(|dep_info| build_script_files(&dep_info, crate_directory, cwd))
+	} else {
+		None
+	};
+	let Some(files) = files else {
+		return checkin(crate_directory).await;
+	};
+
+	// Place each file at its path in the crate's directory.
+	let artifacts = future::try_join_all(files.into_iter().map(|(path, file)| async move {
+		let artifact = tg::Artifact::with_referent(outer::checkin(&file).await?.artifact);
+		Ok::<_, tg::Error>((path, artifact))
+	}))
+	.await?;
+	let mut root = BTreeMap::new();
+	for (path, artifact) in artifacts {
+		insert(&mut root, &path, artifact)?;
+	}
+	let artifact = build(root);
+	artifact.store().await?;
+
+	let source = Source {
+		artifact,
+		directory: crate_directory.to_owned(),
+		path: None,
+		relative_out_dir: None,
 	};
 
 	Ok(source)
@@ -288,6 +341,140 @@ fn string_literal(text: &str) -> Option<String> {
 		return None;
 	}
 	Some(literal.to_owned())
+}
+
+// Run rustc on the host in `cwd` to write only the dependency information of a compilation, discarding its diagnostics, and parse it. Return nothing if rustc fails.
+async fn dep_info(args: &Args, cwd: &Path) -> Option<DepInfo> {
+	let rustc = args.rustc.clone();
+	let passthrough = args.passthrough.clone();
+	let cwd = cwd.to_owned();
+	tokio::task::spawn_blocking(move || {
+		let directory = tempfile::tempdir().ok()?;
+		let path = directory.path().join("dep-info.d");
+		let arguments = dep_info_args(&passthrough, &path)?;
+		let status = std::process::Command::new(&rustc)
+			.args(&arguments)
+			.current_dir(&cwd)
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.status()
+			.ok()?;
+		if !status.success() {
+			return None;
+		}
+		let text = std::fs::read_to_string(&path).ok()?;
+		parse_dep_info(&text)
+	})
+	.await
+	.ok()
+	.flatten()
+}
+
+// Get the arguments that make rustc write only the dependency information of a compilation to `path`, by removing the options that select its outputs, its output directory, its incremental directory, and the format of its diagnostics. Return nothing if an argument names a file of more arguments, which cannot be rewritten.
+fn dep_info_args(passthrough: &[String], path: &Path) -> Option<Vec<String>> {
+	let prefixes = ["--emit=", "--error-format=", "--json=", "--out-dir="];
+	let mut arguments = Vec::with_capacity(passthrough.len() + 1);
+	let mut iter = args::without_incremental(passthrough).into_iter();
+	while let Some(arg) = iter.next() {
+		if arg.starts_with('@') {
+			return None;
+		}
+		if matches!(
+			arg.as_str(),
+			"--emit" | "--error-format" | "--json" | "--out-dir" | "-o"
+		) {
+			iter.next();
+			continue;
+		}
+		if prefixes.iter().any(|prefix| arg.starts_with(prefix)) {
+			continue;
+		}
+		arguments.push(arg);
+	}
+	arguments.push(format!("--emit=dep-info={}", path.display()));
+	Some(arguments)
+}
+
+// Parse the dependency information that rustc writes: the prerequisites of its first rule, whose paths escape spaces with a backslash, and its `# env-dep:` lines.
+fn parse_dep_info(text: &str) -> Option<DepInfo> {
+	// Split the prerequisites of the first rule at the spaces that are not escaped.
+	let rule = text
+		.lines()
+		.find(|line| !line.is_empty() && !line.starts_with('#'))?;
+	let (_, prerequisites) = rule.split_once(": ")?;
+	let mut files = Vec::new();
+	let mut file = String::new();
+	let mut chars = prerequisites.chars().peekable();
+	while let Some(c) = chars.next() {
+		if c == '\\' && chars.peek() == Some(&' ') {
+			file.push(' ');
+			chars.next();
+		} else if c == ' ' {
+			if !file.is_empty() {
+				files.push(PathBuf::from(std::mem::take(&mut file)));
+			}
+		} else {
+			file.push(c);
+		}
+	}
+	if !file.is_empty() {
+		files.push(PathBuf::from(file));
+	}
+
+	// Read each variable and its value, if it is set.
+	let env = text
+		.lines()
+		.filter_map(|line| {
+			let variable = line.strip_prefix("# env-dep:")?;
+			let entry = match variable.split_once('=') {
+				Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
+				None => (variable.to_owned(), None),
+			};
+			Some(entry)
+		})
+		.collect();
+
+	let dep_info = DepInfo { env, files };
+	Some(dep_info)
+}
+
+// Get the files of a build script's source from rustc's dependency information, each by its path in the crate's directory and the host file that it names. Return nothing if a file is outside of the crate's directory or missing, or if the build script reads a variable at compile time whose value names the crate's directory, because that value would name the narrowed source in the sandbox and the build script runs against another source.
+fn build_script_files(
+	dep_info: &DepInfo,
+	crate_directory: &Path,
+	cwd: &Path,
+) -> Option<BTreeMap<PathBuf, PathBuf>> {
+	// Check the variables that the build script reads.
+	let directory = outer::escape_depfile_env_value(&crate_directory.display().to_string());
+	let reads_directory = dep_info.env.iter().any(|(name, value)| {
+		matches!(name.as_str(), "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH")
+			|| value
+				.as_ref()
+				.is_some_and(|value| value.contains(&directory))
+	});
+	if reads_directory || dep_info.files.is_empty() {
+		return None;
+	}
+
+	// Find each file's path in the crate's directory, without a `..` component, and the regular file that it names, following symbolic links.
+	let mut files = BTreeMap::new();
+	for path in &dep_info.files {
+		let path = cwd.join(path);
+		let subpath = path.strip_prefix(crate_directory).ok()?;
+		let normal = subpath
+			.components()
+			.all(|component| matches!(component, Component::Normal(_)));
+		if !normal {
+			return None;
+		}
+		let file = std::fs::canonicalize(&path)
+			.ok()
+			.filter(|file| file.is_file())?;
+		files.insert(subpath.to_owned(), file);
+	}
+
+	Some(files)
 }
 
 // Resolve the `.` and `..` components of an absolute path without reading the file system.

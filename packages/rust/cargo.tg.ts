@@ -292,6 +292,7 @@ VENDORCFG`;
 	}
 
 	const exports: Array<string> = [
+		"export TGRUSTC_HOST_CARGO=1",
 		`export RUST_TARGET="${target}"`,
 		`export CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse"`,
 	];
@@ -593,7 +594,11 @@ directory = "${vendoredDir}"`;
 
 	// In a proxied host build, copy cached outputs so that the user owns them, and turn off incremental compilation, because a compilation in a sandbox cannot use the incremental directory, whose path in the target directory would vary its key.
 	if (proxy && runOnHost) {
-		envs.push({ CARGO_INCREMENTAL: "0", TGRUSTC_COPY_OUTPUTS: "1" });
+		envs.push({
+			CARGO_INCREMENTAL: "0",
+			TGRUSTC_COPY_OUTPUTS: "1",
+			TGRUSTC_HOST_CARGO: "1",
+		});
 	}
 
 	// Keep host builds in Cargo's chosen target directory and preserve the user's Cargo configuration.

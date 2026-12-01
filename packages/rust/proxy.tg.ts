@@ -236,6 +236,57 @@ export async function testProbe() {
 	return result;
 }
 
+/** A host Cargo configuration can name an unavailable linker. A sandboxed Cargo build can supply its own linker and flags. */
+export async function testLinkerSelection() {
+	const target = rustTriple(std.triple.host());
+	const command = await cargo.run({ source: probeFixture, passthrough: false });
+	const script = tg.Template.expect((await command.args)[1]?.value);
+	const host = await std.build`
+		cp -R ${probeFixture} work
+		chmod -R u+w work
+		cd work
+		export CARGO_HOME="$PWD/.cargo"
+		mkdir -p "$CARGO_HOME"
+		cat > "$CARGO_HOME/config.toml" <<'EOF'
+[target.${target}]
+linker = "/missing/host-cc"
+rustflags = ["-C", "link-arg=-fuse-ld=missing"]
+EOF
+		bash -c "$HOST_CARGO" -- build --offline
+		target/debug/probe > "${tg.output}"
+	`
+		.env(self(), { HOST_CARGO: script })
+		.then(tg.File.expect);
+	tg.assert((await host.text).trim() === "hi from tgrustc");
+
+	const targetLinker = `CARGO_TARGET_${target.replaceAll("-", "_").toUpperCase()}_LINKER`;
+	const linker = tg.file(
+		`#!/bin/sh
+selected=false
+for arg do
+	shift
+	case "$arg" in
+		-fuse-ld=project) selected=true ;;
+		--project-linker) ;;
+		*) set -- "$@" "$arg" ;;
+	esac
+done
+"$selected" || exit 1
+exec "$${targetLinker}" "$@"
+`,
+		{ executable: true },
+	);
+	const build = await cargo.build({
+		source: probeFixture,
+		proxy: true,
+		env: {
+			RUSTFLAGS: tg`-Clinker=${linker} -Clink-arg=-fuse-ld=project -Clink-arg=--project-linker`,
+		},
+	});
+	const output = await $`probe > ${tg.output}`.env(build).then(tg.File.expect);
+	tg.assert((await output.text).trim() === "hi from tgrustc");
+}
+
 /** Legacy fixture: hello-world with build.rs, OUT_DIR, include_bytes!, itoa vendored. */
 export async function testHello() {
 	const result = await cargo.build({
@@ -1253,6 +1304,39 @@ export async function testIncludeOutsideCrate() {
 	return result;
 }
 
+/** The build script of a workspace's root package compiles from only the files that rustc reads for it, although the root package's directory holds the whole workspace. Changing the root package's own source or a member's source recompiles that crate, and keeps the build script's compilation a cache hit. */
+export async function testRootBuildScriptCacheHit() {
+	const source = await tests
+		.get("workspace-root-build-script")
+		.then(tg.Directory.expect);
+	const results = await assertCacheHit({
+		source,
+		modifyPath: "src/main.rs",
+		expectations: {
+			app: false,
+			"build_script_build(app)": true,
+		},
+	});
+	for (const { secondResult } of results) {
+		const output = await $`app | tee ${tg.output}`
+			.env(secondResult)
+			.then(tg.File.expect);
+		const text = await output.text;
+		tg.assert(
+			text.trim() === "hello from the root build script!",
+			`unexpected output: ${text}`,
+		);
+	}
+	await assertCacheHit({
+		source,
+		modifyPath: "packages/greeting/src/lib.rs",
+		expectations: {
+			greeting: false,
+			"build_script_build(app)": true,
+		},
+	});
+}
+
 /** Stable: build scripts run through the runner on the stable toolchain. */
 export async function testStableRunner() {
 	const result = await cargo.build({
@@ -1344,6 +1428,7 @@ export async function testRunnerPassthrough() {
 export async function test() {
 	await Promise.all([
 		testProbe(),
+		testLinkerSelection(),
 		testWorkspace(),
 		testCodegen(),
 		testCodegenEnv(),
@@ -1390,6 +1475,7 @@ export async function test() {
 		testCacheHitWithDepVars(),
 		testCacheHitWithPreScript(),
 		testSysLinkCache(),
+		testRootBuildScriptCacheHit(),
 	]);
 	return true;
 }

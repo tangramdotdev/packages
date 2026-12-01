@@ -6,7 +6,7 @@ mod interpreter;
 mod string;
 pub use env::environment_value;
 pub use interpreter::interpreter_args;
-pub use string::template_from_string;
+pub use string::{is_artifact_path, template_from_string};
 
 pub mod options;
 
