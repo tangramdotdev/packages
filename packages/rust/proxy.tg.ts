@@ -1304,6 +1304,39 @@ export async function testIncludeOutsideCrate() {
 	return result;
 }
 
+/** The build script of a workspace's root package compiles from only the files that rustc reads for it, although the root package's directory holds the whole workspace. Changing the root package's own source or a member's source recompiles that crate, and keeps the build script's compilation a cache hit. */
+export async function testRootBuildScriptCacheHit() {
+	const source = await tests
+		.get("workspace-root-build-script")
+		.then(tg.Directory.expect);
+	const results = await assertCacheHit({
+		source,
+		modifyPath: "src/main.rs",
+		expectations: {
+			app: false,
+			"build_script_build(app)": true,
+		},
+	});
+	for (const { secondResult } of results) {
+		const output = await $`app | tee ${tg.output}`
+			.env(secondResult)
+			.then(tg.File.expect);
+		const text = await output.text;
+		tg.assert(
+			text.trim() === "hello from the root build script!",
+			`unexpected output: ${text}`,
+		);
+	}
+	await assertCacheHit({
+		source,
+		modifyPath: "packages/greeting/src/lib.rs",
+		expectations: {
+			greeting: false,
+			"build_script_build(app)": true,
+		},
+	});
+}
+
 /** Stable: build scripts run through the runner on the stable toolchain. */
 export async function testStableRunner() {
 	const result = await cargo.build({
@@ -1442,6 +1475,7 @@ export async function test() {
 		testCacheHitWithDepVars(),
 		testCacheHitWithPreScript(),
 		testSysLinkCache(),
+		testRootBuildScriptCacheHit(),
 	]);
 	return true;
 }
