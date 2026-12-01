@@ -10,32 +10,33 @@ use {
 #[cfg(test)]
 mod tests;
 
-// Materialize the entries of a cached output in Cargo's directory.
-pub async fn entries(directory: &tg::Directory, target: &Path, replace: bool) -> tg::Result<()> {
+// Materialize the entries of a cached output in Cargo's directory, and return the path of the store in which this process sees the artifacts that the output names.
+pub async fn entries(
+	directory: &tg::Directory,
+	target: &Path,
+	replace: bool,
+) -> tg::Result<PathBuf> {
 	// Copy the outputs only when Cargo runs on the host, where another user can run the server.
 	if std::env::var_os("TGRUSTC_COPY_OUTPUTS").is_some() {
-		copy_entries(directory, target, replace).await?;
-	} else {
-		check_out_entries(directory, target, replace).await?;
+		let store = copy_entries(directory, target, replace).await?;
+		return Ok(store);
 	}
 
-	Ok(())
+	// Check out the outputs in Cargo's sandbox, whose store holds the executable of this process.
+	let store = executable_store()?;
+	check_out_entries(directory, target, replace).await?;
+
+	Ok(store)
 }
 
-// Check out an artifact at its path in the caller's store.
-pub(crate) async fn in_store(artifact: &tg::Artifact) -> tg::Result<PathBuf> {
-	let arg = tg::checkout::Arg {
-		dependencies: true,
-		extension: None,
-		force: false,
-		lock: None,
-		nodes: vec![artifact.to_referent().map(Into::into)],
-		path: None,
-	};
-	tg::checkout(arg)
-		.await?
-		.pop()
-		.ok_or_else(|| tg::error!("expected a checkout path"))
+// Get the path of the store that contains the executable of this process.
+pub(crate) fn executable_store() -> tg::Result<PathBuf> {
+	let executable = std::env::current_exe()
+		.map_err(|error| tg::error!(!error, "failed to get the path of the executable"))?;
+	let store = store(&executable).ok_or_else(
+		|| tg::error!(path = %executable.display(), "expected the executable to be in the store"),
+	)?;
+	Ok(store.to_owned())
 }
 
 // Get the path of the store that contains the artifact at the start of a path, which the server names by its ID.
@@ -88,21 +89,44 @@ async fn check_out_entries(
 	Ok(())
 }
 
-async fn copy_entries(directory: &tg::Directory, target: &Path, replace: bool) -> tg::Result<()> {
+// Copy the entries of a cached output to a directory, and return the path of the store that holds the cached output.
+async fn copy_entries(
+	directory: &tg::Directory,
+	target: &Path,
+	replace: bool,
+) -> tg::Result<PathBuf> {
 	// Materialize the cached output and its dependencies without changing Cargo's files.
 	let source = in_store(&directory.clone().into()).await?;
+	let store = store(&source)
+		.ok_or_else(|| tg::error!("expected an artifact in the checkout path"))?
+		.to_owned();
 
 	// Copy the outputs as the invoking user while retaining their dependency metadata.
 	let target = target.to_owned();
-	tokio::task::spawn_blocking(move || {
-		let store = store(&source)
-			.ok_or_else(|| tg::error!("expected an artifact in the checkout path"))?;
-		install(&source, &target, store, replace)
+	let store = tokio::task::spawn_blocking(move || {
+		install(&source, &target, &store, replace)?;
+		Ok::<_, tg::Error>(store)
 	})
 	.await
 	.map_err(|error| tg::error!(!error, "the output copy task panicked"))??;
 
-	Ok(())
+	Ok(store)
+}
+
+// Check out an artifact at its path in the caller's store.
+async fn in_store(artifact: &tg::Artifact) -> tg::Result<PathBuf> {
+	let arg = tg::checkout::Arg {
+		dependencies: true,
+		extension: None,
+		force: false,
+		lock: None,
+		nodes: vec![artifact.to_referent().map(Into::into)],
+		path: None,
+	};
+	tg::checkout(arg)
+		.await?
+		.pop()
+		.ok_or_else(|| tg::error!("expected a checkout path"))
 }
 
 // Copy a cached output to a directory, and replace the directory if it is an `OUT_DIR`.
