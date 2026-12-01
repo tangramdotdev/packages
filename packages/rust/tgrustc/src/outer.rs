@@ -1,11 +1,11 @@
 use crate::{
 	args::{self, Args},
-	checkout, driver, launcher, record, source,
+	caller, checkout, driver, launcher, record, source,
 };
 use futures::{FutureExt as _, future};
 use std::{
 	borrow::Cow,
-	collections::BTreeMap,
+	collections::{BTreeMap, BTreeSet},
 	path::{Path, PathBuf},
 	time::{Duration, Instant},
 };
@@ -86,6 +86,8 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	)
 	.await?;
 
+	let excluded = exclude_caller_env(&args, &mut env)?;
+
 	let name = args
 		.crate_name
 		.as_deref()
@@ -117,8 +119,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		command_id,
 		outcome,
 		process_id,
-	} = spawn(process_arg).boxed().await?;
-	append_spawn_log(&process_id);
+	} = spawn_compilation(process_arg, excluded).await?;
 	timing.spawn = spawn_start.elapsed();
 	let display_name = display_crate_name(args.crate_name.as_deref());
 
@@ -148,6 +149,50 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	forward_logs(&output_dir, &[]).await?;
 
 	Ok(())
+}
+
+// Leave the caller's variables out of a host build's compilation, and return the values that it held for them. Leave them out only of a compilation that writes its dependency information to its output directory, because the proxy reads there which of the variables the compilation reads, so that it can give them back.
+fn exclude_caller_env(args: &Args, env: &mut tg::value::Map) -> tg::Result<tg::value::Map> {
+	let Some(mut caller) = caller::read().filter(|_| args.emits_dep_info()) else {
+		return Ok(tg::value::Map::new());
+	};
+
+	// Keep the variables that the package's build script sets for the compilation, because their values can be the caller's.
+	if let Some(out_dir) = std::env::var_os("OUT_DIR") {
+		for name in caller::build_script_env(Path::new(&out_dir)) {
+			caller.remove(&name);
+		}
+	}
+
+	caller::exclude(env, &caller, |name| std::env::var_os(name))
+}
+
+// Spawn a compilation without the excluded variables, then again with the ones that its dependency information names, which rustc also writes when the compilation fails, or with all of them if it wrote none or failed without naming one. Return the last spawn, whose output the compilation uses, as a cache hit only if every spawn was one.
+async fn spawn_compilation(
+	mut arg: tg::process::Arg,
+	mut excluded: tg::value::Map,
+) -> tg::Result<Spawned> {
+	let mut cached = true;
+	loop {
+		let mut spawned = spawn(arg.clone()).boxed().await?;
+		append_spawn_log(&spawned.process_id);
+		cached &= spawned.cached;
+		spawned.cached = cached;
+		if excluded.is_empty() {
+			return Ok(spawned);
+		}
+		let read = env_deps(&spawned.outcome).await?;
+		let failed = spawned.outcome.exit != 0;
+		let names = caller::needed(&excluded, read.as_ref(), failed);
+		if names.is_empty() {
+			return Ok(spawned);
+		}
+		for name in names {
+			if let Some(value) = excluded.remove(&name) {
+				arg.env.insert(name, value);
+			}
+		}
+	}
 }
 
 // Spawn a process and wait for it, getting its command while it runs.
@@ -380,6 +425,44 @@ fn append_spawn_log(process_id: &tg::process::Id) {
 	}
 }
 
+// Read the names of the variables that a compilation reads from the dependency information in its output, whether or not it succeeded, or return nothing if the output holds none.
+async fn env_deps(outcome: &tg::process::Outcome) -> tg::Result<Option<BTreeSet<String>>> {
+	let Some(output) = outcome
+		.output
+		.clone()
+		.and_then(|output| output.try_unwrap_object().ok())
+		.and_then(|object| object.try_unwrap_directory().ok())
+	else {
+		return Ok(None);
+	};
+	let Some(build) = output
+		.try_get("build")
+		.await?
+		.and_then(|artifact| artifact.try_unwrap_directory().ok())
+	else {
+		return Ok(None);
+	};
+	let mut names = None;
+	for (name, artifact) in build.entries().await? {
+		if Path::new(&name)
+			.extension()
+			.is_none_or(|extension| extension != "d")
+		{
+			continue;
+		}
+		let Ok(file) = artifact.try_unwrap_file() else {
+			continue;
+		};
+		let Some(dep_info) = source::parse_dep_info(&file.text().await?) else {
+			return Ok(None);
+		};
+		names
+			.get_or_insert_with(BTreeSet::new)
+			.extend(dep_info.env.into_iter().map(|(name, _)| name));
+	}
+	Ok(names)
+}
+
 async fn materialize_outputs(
 	output_dir: &tg::Directory,
 	out_dir: &Path,
@@ -509,7 +592,8 @@ fn rewrite_depfile_contents(
 	output
 }
 
-pub(crate) fn escape_depfile_env_value(value: &str) -> String {
+// Escape the name or the value of a variable as rustc escapes it on an `# env-dep:` line.
+fn escape_depfile_env_value(value: &str) -> String {
 	let mut escaped = String::with_capacity(value.len());
 	for c in value.chars() {
 		match c {
@@ -520,6 +604,25 @@ pub(crate) fn escape_depfile_env_value(value: &str) -> String {
 		}
 	}
 	escaped
+}
+
+// Undo the escapes of the name or the value of a variable on an `# env-dep:` line, as Cargo does, or return nothing for an escape that rustc does not write.
+pub(crate) fn unescape_depfile_env_value(escaped: &str) -> Option<String> {
+	let mut value = String::with_capacity(escaped.len());
+	let mut chars = escaped.chars();
+	while let Some(c) = chars.next() {
+		if c != '\\' {
+			value.push(c);
+			continue;
+		}
+		match chars.next()? {
+			'n' => value.push('\n'),
+			'r' => value.push('\r'),
+			'\\' => value.push('\\'),
+			_ => return None,
+		}
+	}
+	Some(value)
 }
 
 pub(crate) async fn process_output_or_exit(

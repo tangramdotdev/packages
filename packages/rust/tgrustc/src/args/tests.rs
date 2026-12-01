@@ -23,3 +23,24 @@ fn is_build_script_requires_an_executable() {
 		);
 	}
 }
+
+#[test]
+fn emits_dep_info_requires_the_output_directory() {
+	for (passthrough, expected) in [
+		(&["--emit=dep-info,metadata,link"][..], true),
+		(&["--emit", "metadata,dep-info"], true),
+		(&["--emit=dep-info=/tmp/crate.d,link"], false),
+		(&["--emit=metadata,link"], false),
+		(&["-", "--print=file-names"], false),
+		(&["--emit"], false),
+	] {
+		let args = Args {
+			crate_name: None,
+			extra_filename: None,
+			out_dir: None,
+			passthrough: passthrough.iter().map(|arg| (*arg).to_owned()).collect(),
+			rustc: "rustc".to_owned(),
+		};
+		assert_eq!(args.emits_dep_info(), expected, "{passthrough:?}");
+	}
+}

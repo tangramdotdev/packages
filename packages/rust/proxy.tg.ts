@@ -287,6 +287,256 @@ exec "$${targetLinker}" "$@"
 	tg.assert((await output.text).trim() === "hi from tgrustc");
 }
 
+/** A crate of a host build that reads a variable of the caller's shell with `option_env!` sees the caller's value, also when rustc escapes the variable's name in its dependency information, and a change to the value compiles only that crate again. */
+export async function testHostCallerVariable() {
+	const fixture = await tests
+		.get("indirect-workspace-dependency")
+		.then(tg.Directory.expect);
+	const source = await tg.directory(fixture, {
+		"top/src/main.rs": tg.file`
+			fn main() {
+				println!("{}: {} {}", middle::middle_value(), option_env!("CALLER_VARIABLE").unwrap_or("unset"), option_env!(r"ESCAPED\\NAME").unwrap_or("unset"));
+			}
+		`,
+	});
+	// Use a new value in each run of the test, so that the compilation that reads it cannot be cached.
+	const value = `second-${Date.now()}`;
+	const output = await hostBuilds({
+		caller: { "ESCAPED\\NAME": "escaped" },
+		executable: "top",
+		first: "CALLER_VARIABLE=first",
+		second: `CALLER_VARIABLE=${value}`,
+		source,
+	});
+	for (const [name, expected] of [
+		["first", "first"],
+		["second", value],
+	] as const) {
+		const stdout = await output.get(`${name}/stdout`).then(tg.File.expect);
+		const text = (await stdout.text).trim();
+		tg.assert(text === `43: ${expected} escaped`, `unexpected output: ${text}`);
+	}
+	const second = await output.get("second").then(tg.Directory.expect);
+	await assertCached(second, { leaf: true, middle: true, top: false });
+}
+
+/** A crate of a host build that requires a variable of the caller's shell with `env!` fails to compile without it, and compiles again with only the variables that its dependency information names. It sees the caller's value, and every crate is a cache hit after the caller's other variables and the host entries of its `PATH` change. */
+export async function testHostCallerRequiredVariable() {
+	const fixture = await tests
+		.get("indirect-workspace-dependency")
+		.then(tg.Directory.expect);
+	const source = await tg.directory(fixture, {
+		"top/src/main.rs": tg.file`
+			fn main() {
+				println!("{}: {}", middle::middle_value(), env!("CALLER_VARIABLE"));
+			}
+		`,
+	});
+	const output = await hostBuilds({
+		executable: "top",
+		first: "CALLER_VARIABLE=value UNRELATED=first",
+		second: 'CALLER_VARIABLE=value UNRELATED=second PATH="$PATH:/changed"',
+		source,
+	});
+	for (const name of ["first", "second"]) {
+		const stdout = await output.get(`${name}/stdout`).then(tg.File.expect);
+		const text = (await stdout.text).trim();
+		tg.assert(text === "43: value", `unexpected output: ${text}`);
+	}
+	const second = await output.get("second").then(tg.Directory.expect);
+	await assertCached(second, { leaf: true, middle: true, top: true });
+}
+
+/** A compilation whose arguments name a file of more arguments, which the proxy does not read, leaves the caller's variables out like every other compilation. `RUSTFLAGS` gives every compilation the file, which sets a configuration that the executable reports, so that the test shows that rustc read the file in the sandbox. Every crate is a cache hit after the caller's variables and the host entries of its `PATH` change. */
+export async function testHostCallerArgumentFile() {
+	const fixture = await tests
+		.get("indirect-workspace-dependency")
+		.then(tg.Directory.expect);
+	const source = await tg.directory(fixture, {
+		"top/src/main.rs": tg.file`
+			fn main() {
+				let source = if cfg!(argument_file) { "the argument file" } else { "no argument file" };
+				println!("{}: {}", middle::middle_value(), source);
+			}
+		`,
+	});
+	const env = {
+		RUSTFLAGS: await tg`@${tg.file("--cfg=argument_file\n")}`,
+	};
+	// Use a new value in each run of the test, so that a compilation that keeps the caller's variables cannot be a cache hit of an earlier run.
+	const unrelated = `second-${Date.now()}`;
+	const output = await hostBuilds({
+		env,
+		executable: "top",
+		first: "UNRELATED=first",
+		second: `UNRELATED=${unrelated} PATH="$PATH:/changed"`,
+		source,
+	});
+	for (const name of ["first", "second"]) {
+		const stdout = await output.get(`${name}/stdout`).then(tg.File.expect);
+		const text = (await stdout.text).trim();
+		tg.assert(text === "43: the argument file", `unexpected output: ${text}`);
+	}
+	const second = await output.get("second").then(tg.Directory.expect);
+	await assertCached(second, { leaf: true, middle: true, top: true });
+}
+
+/** A compilation of a host build links the library that the linker finds through `LIBRARY_PATH` in the caller's shell, which rustc does not report reading. The library stands in for zlib, which the SDK also provides on macOS, so that the linker would select the SDK's zlib without the variable. */
+export async function testHostCallerLibraryPath() {
+	const fixture = await tests
+		.get("indirect-workspace-dependency")
+		.then(tg.Directory.expect);
+	const source = await tg.directory(fixture, {
+		"top/src/main.rs": tg.file`
+			#[link(name = "z")]
+			extern "C" {
+				fn zlibVersion() -> *const std::ffi::c_char;
+			}
+
+			fn main() {
+				let version = unsafe { std::ffi::CStr::from_ptr(zlibVersion()) };
+				println!("{}: {}", middle::middle_value(), version.to_str().unwrap());
+			}
+		`,
+	});
+	const library = await std.build`
+		echo 'const char *zlibVersion(void) { return "the caller library"; }' > z.c
+		cc -c z.c -o z.o
+		mkdir -p ${tg.output}
+		ar rcs ${tg.output}/libz.a z.o
+	`
+		.env(std.sdk())
+		.then(tg.Directory.expect);
+	const assignment = await tg`LIBRARY_PATH=${library}`;
+	const output = await hostBuilds({
+		executable: "top",
+		first: assignment,
+		second: assignment,
+		source,
+	});
+	for (const name of ["first", "second"]) {
+		const stdout = await output.get(`${name}/stdout`).then(tg.File.expect);
+		const text = (await stdout.text).trim();
+		tg.assert(text === "43: the caller library", `unexpected output: ${text}`);
+	}
+}
+
+/** A procedural macro of a host build reads with `std::env::var`, which rustc does not report, the variables that Cargo sets from the `[env]` table of its configuration and from a build script's `cargo::rustc-env`, also when the caller's shell holds the same values. */
+export async function testHostCargoVariables() {
+	const fixture = await tests.get("hello-proc-macro").then(tg.Directory.expect);
+	const source = await tg.directory(fixture, {
+		".cargo/config.toml": tg.file`
+			[env]
+			FROM_CONFIG = { value = "declared", force = true }
+		`,
+		"app/build.rs": tg.file`
+			fn main() {
+				println!("cargo::rustc-env=FROM_SCRIPT=declared");
+			}
+		`,
+		"app/src/main.rs": tg.file`
+			fn main() {
+				println!("{}", derive_hello::declared!());
+			}
+		`,
+		"derive-hello/src/lib.rs": tg.file`
+			use proc_macro::TokenStream;
+
+			#[proc_macro]
+			pub fn declared(_: TokenStream) -> TokenStream {
+				let read = |name: &str| std::env::var(name).unwrap_or_else(|_| "unset".to_owned());
+				let text = format!("{} {}", read("FROM_CONFIG"), read("FROM_SCRIPT"));
+				format!("{text:?}").parse().unwrap()
+			}
+		`,
+	});
+	const output = await hostBuilds({
+		executable: "app",
+		first: "FROM_CONFIG=declared FROM_SCRIPT=declared",
+		second: "FROM_CONFIG=caller FROM_SCRIPT=caller",
+		source,
+	});
+	for (const name of ["first", "second"]) {
+		const stdout = await output.get(`${name}/stdout`).then(tg.File.expect);
+		const text = (await stdout.text).trim();
+		tg.assert(text === "declared declared", `unexpected output: ${text}`);
+	}
+}
+
+type HostBuildsArg = {
+	/** The variables of the caller's environment in both builds, whose names the shell need not be able to assign. */
+	caller?: Record<string, string>;
+
+	/** The variables that the host build sets. */
+	env?: std.env.Arg;
+
+	/** The executable to run after each build. */
+	executable: string;
+
+	/** The variable assignments of the first build. */
+	first: string | tg.Template;
+
+	/** The variable assignments of the second build, which runs in a new target directory. */
+	second: string | tg.Template;
+
+	/** The source to build. */
+	source: tg.Directory;
+};
+
+/** Build a source twice with the command that `cargo.run` creates, on a host that a sandbox stands for, each time with the given variable assignments, the second time in a new target directory. Write each build's Cargo stderr and the output of its executable to a directory named for the build. Each crate compiles through the proxy. */
+async function hostBuilds(arg: HostBuildsArg) {
+	const { caller, env, executable, first, second, source } = arg;
+	const command = await cargo.run({
+		...std.args.optional("env", env),
+		passthrough: false,
+		source,
+	});
+	const script = tg.Template.expect((await command.args)[1]?.value);
+	return await std.build`
+		cp -R ${source} work
+		chmod -R u+w work
+		cd work
+		export HOME="$PWD"
+
+		build() {
+			log="${tg.output}/$1"
+			mkdir -p "$log"
+			if ! bash -c "$HOST_CARGO" -- build --offline -v 2> "$log/cargo-stderr.log"; then
+				cat "$log/cargo-stderr.log" >&2
+				exit 1
+			fi
+			"\${CARGO_TARGET_DIR:-target}/debug/${executable}" > "$log/stdout"
+		}
+
+		${first} build first
+		${second} CARGO_TARGET_DIR="$PWD/target/new" build second
+	`
+		.env(self(), { HOST_CARGO: script }, caller ?? {})
+		.then(tg.Directory.expect);
+}
+
+/** Assert whether each named crate's compilation in a build's statistics is a cache hit. */
+async function assertCached(
+	result: tg.Directory,
+	expectations: Record<string, boolean>,
+) {
+	const stats = crateStats((await parseStats(result)) ?? []);
+	for (const [name, cached] of Object.entries(expectations)) {
+		const status = getCrateStatus(stats, name);
+		tg.assert(
+			status?.cached === cached,
+			`expected ${name} to report cached=${cached}, got cached=${status?.cached}`,
+		);
+	}
+}
+
+/** The statistics of the compilations of crates, without Cargo's probes of the compiler, which name no crate or the crate `___`. */
+function crateStats(stats: Array<RustcStats>) {
+	return stats.filter(
+		(s) => s.crate_name !== "___" && s.crate_name !== "unknown",
+	);
+}
+
 /** Legacy fixture: hello-world with build.rs, OUT_DIR, include_bytes!, itoa vendored. */
 export async function testHello() {
 	const result = await cargo.build({
@@ -1398,6 +1648,11 @@ export async function test() {
 	await Promise.all([
 		testProbe(),
 		testLinkerSelection(),
+		testHostCallerVariable(),
+		testHostCallerRequiredVariable(),
+		testHostCallerArgumentFile(),
+		testHostCallerLibraryPath(),
+		testHostCargoVariables(),
 		testWorkspace(),
 		testCodegen(),
 		testCodegenEnv(),

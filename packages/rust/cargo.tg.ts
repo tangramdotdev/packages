@@ -19,7 +19,7 @@ type CommonArg = {
 	/** Dependency argument overrides. Keys must match deps config keys. */
 	dependencies?: std.packages.ResolvedDependencyArgs;
 
-	/** Environment variables to set during the build. */
+	/** Environment variables to set during the build. In a host build through the proxy, a compilation receives a variable of the caller's shell only if rustc reports that the compilation reads it, the linker reads it, such as `LIBRARY_PATH`, or Cargo sets it from the `[env]` table of its configuration or a build script's `cargo::rustc-env`, so a procedural macro that reads another with `std::env::var` sees it as unset unless it is declared here. Declare a variable here to give it to every compilation, as in a sandboxed build. `PATH` is the exception: a compilation keeps only the entries of `PATH` in Tangram. */
 	env?: std.env.Arg;
 
 	/** Machine that will run the compilation. */
@@ -254,6 +254,9 @@ async function runCommand(resolved: ResolvedRunArg): Promise<tg.Command> {
 		: undefined;
 	const effectiveChannel = channel_ ?? detectedChannel ?? "stable";
 
+	// Collect the name of each variable that the script exports, so that the record of the caller's environment leaves it out.
+	const exported: Array<string> = [];
+
 	let vendorSetup: string | tg.Template = "";
 	if (cargoLock || useCargoVendor) {
 		let cargoConfig: tg.Template;
@@ -289,42 +292,46 @@ mkdir -p "$CARGO_HOME"
 cat > "$CARGO_HOME/config.toml" << 'VENDORCFG'
 ${cargoConfig}
 VENDORCFG`;
+		exported.push("CARGO_HOME");
 	}
 
-	const exports: Array<string> = [
-		"export TGRUSTC_HOST_CARGO=1",
-		`export RUST_TARGET="${target}"`,
-		`export CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse"`,
-	];
+	const exports: Record<string, string> = {
+		TGRUSTC_HOST_CARGO: "1",
+		RUST_TARGET: target,
+		CARGO_REGISTRIES_CRATES_IO_PROTOCOL: "sparse",
+	};
 
 	// Use the environment rather than `--target-dir` because the trailing arguments can select a subcommand that rejects the flag.
 	if (typeof targetDir === "string") {
-		exports.push(`export CARGO_TARGET_DIR=${shellQuote(targetDir)}`);
+		exports["CARGO_TARGET_DIR"] = targetDir;
 	}
 
 	if (crossCompiling) {
-		exports.push(`export CARGO_BUILD_TARGET="${target}"`);
-
-		const envVar = tripleToEnvVar(target, true);
-		exports.push(`export CARGO_TARGET_${envVar}_LINKER="${target}-cc"`);
-		exports.push(`export AR_${tripleToEnvVar(target)}="${target}-ar"`);
-		exports.push(`export CC_${tripleToEnvVar(target)}="${target}-cc"`);
-		exports.push(`export CXX_${tripleToEnvVar(target)}="${target}-c++"`);
+		exports["CARGO_BUILD_TARGET"] = target;
+		exports[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`] =
+			`${target}-cc`;
+		exports[`AR_${tripleToEnvVar(target)}`] = `${target}-ar`;
+		exports[`CC_${tripleToEnvVar(target)}`] = `${target}-cc`;
+		exports[`CXX_${tripleToEnvVar(target)}`] = `${target}-c++`;
 	}
 
 	if (parallelJobs !== undefined) {
-		exports.push(`export CARGO_BUILD_JOBS="${parallelJobs}"`);
+		exports["CARGO_BUILD_JOBS"] = `${parallelJobs}`;
 	}
+
+	exported.push(...Object.keys(exports));
 
 	// Lets the proxy detect workspace members and route them to passthrough;
 	// cargo sets cwd per-crate so current_dir alone is insufficient.
-	const passthroughSetup =
-		proxy && passthrough ? 'export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$PWD"' : "";
+	let passthroughSetup = "";
+	if (proxy && passthrough) {
+		passthroughSetup = 'export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$PWD"';
+		exported.push("TGRUSTC_PASSTHROUGH_PROJECT_DIR");
+	}
 
+	const proxyDir = proxy ? proxy_.proxy() : undefined;
 	let proxySetup: string | tg.Template = "";
-	if (proxy) {
-		const proxyDir = proxy_.proxy();
-
+	if (proxyDir !== undefined) {
 		const sdkArgs: Array<std.sdk.ArgObject> = [
 			{ host: rustHost, target: rustHost },
 		];
@@ -350,6 +357,13 @@ export TGRUSTC_SANDBOX_TOOLCHAIN="${toolchainDir}"
 export TGRUSTC_SANDBOX_SDK="${sandboxSdk}"
 export TGRUSTC_COPY_OUTPUTS=1
 export TGRUSTC_SOURCE_DIR="$PWD"`;
+		exported.push(
+			"RUSTC_WRAPPER",
+			"TGRUSTC_SANDBOX_TOOLCHAIN",
+			"TGRUSTC_SANDBOX_SDK",
+			"TGRUSTC_COPY_OUTPUTS",
+			"TGRUSTC_SOURCE_DIR",
+		);
 	}
 
 	const featureFlags: Array<string> = [];
@@ -381,14 +395,18 @@ export TGRUSTC_SOURCE_DIR="$PWD"`;
 			} else {
 				commandEnv[key] = val.inner.value;
 			}
+			exported.push(key);
 		}
 		if (lines.length > 0) {
 			envSetup = tg.Template.join("\n", ...lines);
 		}
 	}
 
+	// Leave out of `exported` the variables that `pre` exports, because `pre` is arbitrary shell. The proxy takes a variable that `pre` exports with the caller's value for the caller's, and leaves it out of each compilation that does not name it in its dependency information.
 	const preSetup = pre ? await tg`${pre}` : "";
-	const exportsBlock = exports.join("\n");
+	const exportsBlock = Object.entries(exports)
+		.map(([name, value]) => `export ${name}=${shellQuote(value)}`)
+		.join("\n");
 	// When TGRUSTC_CARGO_RUN_ENV_LOG is set, dump the post-setup environment
 	// to that path. Set the variable to the same value across two `tg run`
 	// invocations to capture both for diffing — each run uses a suffix of
@@ -416,6 +434,7 @@ fi
 `;
 	const script = tg`#!/usr/bin/env bash
 set -euo pipefail
+${proxyDir !== undefined ? await callerEnvScript(proxyDir, exported) : ""}
 ${exportsBlock}
 ${envSetup}
 ${vendorSetup}
@@ -910,8 +929,12 @@ fi`
 		if (typeof targetDir === "string") {
 			env = await std.env.arg(env, { CARGO_TARGET_DIR: targetDir });
 		}
+		const callerEnv =
+			proxyDir !== undefined
+				? await callerEnvScript(proxyDir, Object.keys(env), manifestSubdir)
+				: "";
 		return tg.command({
-			args: ["-c", tg`set -euo pipefail\n${buildScript}`, "--"],
+			args: ["-c", tg`set -euo pipefail\n${callerEnv}\n${buildScript}`, "--"],
 			env,
 			executable: { path: "/bin/bash" },
 		});
@@ -1248,6 +1271,22 @@ async function readToolchainChannel(
 	return toml.toolchain?.channel;
 }
 
+/** A script that exports the record of the caller's environment in `TGRUSTC_CALLER_ENV` before a host build's script sets any variable or runs `pre`. The proxy prints the record, which holds the name and a digest of the value of each variable, other than the named variables, which the build sets, the variables in the `[env]` tables of the Cargo configuration that Cargo reads in the directory where it runs, which is `directory` relative to the caller's when it is given, and the record of an enclosing build. The proxy leaves the variables that keep the caller's values out of each compilation. When the proxy prints no record, because it fails or the record is too long, the script exports none, and each compilation keeps every variable. The script assigns the record to `TGRUSTC_CALLER_ENV` directly, so that it changes no other variable of the caller's. */
+function callerEnvScript(
+	proxyDir: tg.Unresolved<tg.Directory>,
+	names: Array<string>,
+	directory?: string,
+) {
+	const args = names.map((name) => ` ${shellQuote(name)}`).join("");
+	const enter =
+		directory === undefined ? "" : `cd ${shellQuote(`./${directory}`)} && `;
+	return tg`if TGRUSTC_CALLER_ENV="$(${enter}"${proxyDir}/bin/tgrustc" caller-env${args} 2>/dev/null)" && [ -n "$TGRUSTC_CALLER_ENV" ]; then
+	export TGRUSTC_CALLER_ENV
+else
+	unset TGRUSTC_CALLER_ENV
+fi`;
+}
+
 /** Quote a string as one word of a shell script. */
 function shellQuote(value: string) {
 	return `'${value.replaceAll("'", "'\\''")}'`;
@@ -1364,7 +1403,7 @@ export async function standaloneHostCommand(
 	return tg.Command.expect(command);
 }
 
-/** A standalone host build reuses its target directory. Cargo considers every unit fresh when nothing changed, rebuilds what a change affects, and compiles nothing new in another target directory. A test runs the current build of an executable. */
+/** A standalone host build reuses its target directory. Cargo considers every unit fresh when nothing changed, rebuilds what a change affects, and compiles nothing new in another target directory, also when the caller's variables and the host entries of its `PATH` change. A test runs the current build of an executable. */
 export async function testStandaloneHost() {
 	const command = await standaloneHostCommand();
 	const args = await command.args;
@@ -1384,6 +1423,7 @@ export async function testStandaloneHost() {
 		chmod -R u+w work
 		cd work
 		export HOME="$PWD"
+		export CALLER_VARIABLE=original
 
 		build() {
 			log="${tg.output}/$1"
@@ -1404,6 +1444,17 @@ export async function testStandaloneHost() {
 
 		mkdir -p "${tg.output}"
 		build initial
+
+		# Build again in a new target directory from a shell whose variable and PATH changed, and require every compilation of a crate to be cached before any later step. A probe of the compiler writes no dependency information, so it keeps the caller's variables.
+		CALLER_VARIABLE=changed PATH="$PATH:/changed" CARGO_TARGET_DIR="$PWD/target/caller" build caller
+		compilations="$(grep 'proxy_complete' "${tg.output}/caller" | grep -Ev ' crate_name=(___|unknown) ' || true)"
+		if [ -z "$compilations" ] || printf '%s\n' "$compilations" | grep -q 'cached=false'; then
+			echo "expected every compilation of a crate to be cached after the caller's environment changed" >&2
+			cat "${tg.output}/caller" >&2
+			exit 1
+		fi
+		echo "every compilation of a crate was cached after the caller's environment changed" >&2
+
 		build unchanged
 		echo resame > shared/same.txt
 		build same
@@ -1433,6 +1484,7 @@ export async function testStandaloneHost() {
 			.then((file) => file.text);
 	for (const [name, message] of [
 		["initial", "original, generated read read linked, included"],
+		["caller", "original, generated read read linked, included"],
 		["same", "original, generated read resame linked, included"],
 		["linked", "original, generated read resame relinked, included"],
 		["read", "original, generated reread resame relinked, included"],
@@ -1469,7 +1521,7 @@ export async function testStandaloneHost() {
 	return output;
 }
 
-/** The scripts of host builds stay valid shell when a declared variable's name is not a shell variable's, such as a name with a hyphen or a single quote, which a shell cannot export. Each declared variable reaches Cargo with its declared value over a conflicting value in the caller's environment, when the caller's environment and then the command's are given to the script, as `tg run` gives them. */
+/** The scripts of host builds stay valid shell when a declared variable's name is not a shell variable's, such as a name with a hyphen or a single quote, which a shell cannot export. Each declared variable reaches Cargo with its declared value over a conflicting value in the caller's environment, when the caller's environment and then the command's are given to the script, as `tg run` gives them, and the record of the caller's environment leaves the declared variables out. */
 export async function testHostScriptQuoting() {
 	const source = tests.get("standalone-host").then(tg.Directory.expect);
 	const env = {
@@ -1527,7 +1579,8 @@ export async function testHostScriptQuoting() {
 		bash -n "${tg.output}/standalone.sh"
 
 		# Replace Cargo with a program that reports the declared variables, and run each script from a caller whose environment holds a conflicting value of each one.
-		printf '#!%s\n%s | grep -E "^(CC_aarch64-unknown-linux-gnu|OWNER.S_SETTING|OTHER_SETTING)=" | sort\n' "$(command -v bash)" "${printer}" > ../bin/cargo
+		declared='^(CC_aarch64-unknown-linux-gnu|OWNER.S_SETTING|OTHER_SETTING)='
+		printf '%s\n' "#!$(command -v bash)" "${printer} | grep -E '$declared' | sort" 'echo "record=\${TGRUSTC_CALLER_ENV:+set}"' 'printf "%s\\n" "\${TGRUSTC_CALLER_ENV:-}" | tr " " "\\n" | grep -cE "^(CC_aarch64-unknown-linux-gnu|OWNER.S_SETTING|OTHER_SETTING)=" | sed "s/^/declared in the record=/"' > ../bin/cargo
 		chmod +x ../bin/cargo
 		set -- "CC_aarch64-unknown-linux-gnu=caller" "OWNER'S_SETTING=caller" OTHER_SETTING=caller
 		env "$@" ${runInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" bash -c "$RUN_SCRIPT" -- build > "${tg.output}/run.txt"
@@ -1542,6 +1595,8 @@ export async function testHostScriptQuoting() {
 		"CC_aarch64-unknown-linux-gnu=declared",
 		"OTHER_SETTING=declared",
 		...(darwin ? ["OWNER'S_SETTING=declared"] : []),
+		"record=set",
+		"declared in the record=0",
 		"",
 	].join("\n");
 	for (const name of ["run.txt", "standalone.txt"]) {

@@ -1,7 +1,8 @@
 use {
 	super::{
-		DepfilePaths, build_spawn_args, host_codegen_option, remove_denied_strings,
-		rewrite_depfile_contents, rewrite_depfile_paths, rewrite_dir_references,
+		DepfilePaths, build_spawn_args, escape_depfile_env_value, host_codegen_option,
+		remove_denied_strings, rewrite_depfile_contents, rewrite_depfile_paths,
+		rewrite_dir_references, unescape_depfile_env_value,
 	},
 	std::{
 		collections::BTreeMap,
@@ -90,6 +91,22 @@ fn depfile_paths_escape_host_dirs() {
 			"/build/lib.rmeta: /target\\ dir/out/private.rs\n\n# env-dep:OUT_DIR=/target dir/out\n",
 			"{store}",
 		);
+	}
+}
+
+#[test]
+fn depfile_env_values_unescape_what_rustc_escapes() {
+	for (value, escaped) in [
+		("plain", "plain"),
+		("a\\b", "a\\\\b"),
+		("a\nb\rc", "a\\nb\\rc"),
+		("\\n", "\\\\n"),
+	] {
+		assert_eq!(escape_depfile_env_value(value), escaped);
+		assert_eq!(unescape_depfile_env_value(escaped).as_deref(), Some(value));
+	}
+	for escaped in ["a\\tb", "trailing\\"] {
+		assert_eq!(unescape_depfile_env_value(escaped), None, "{escaped:?}");
 	}
 }
 
