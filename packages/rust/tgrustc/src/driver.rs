@@ -1,10 +1,17 @@
 use std::{
+	ffi::OsString,
 	fs::{self, File},
-	os::unix::process::ExitStatusExt as _,
+	os::unix::{
+		ffi::{OsStrExt as _, OsStringExt as _},
+		process::ExitStatusExt as _,
+	},
 	path::{Path, PathBuf},
 	process::Command,
 };
 use tangram_client::prelude::*;
+
+// The name of the file in the output of a sandboxed process that holds the path at which the process saw the store.
+const STORE: &str = "store";
 
 pub fn run() -> tg::Result<()> {
 	let output =
@@ -16,6 +23,7 @@ pub fn run() -> tg::Result<()> {
 	fs::create_dir_all(&build)
 		.map_err(|error| tg::error!("failed to create build dir: {error}"))?;
 	fs::create_dir_all(&log).map_err(|error| tg::error!("failed to create log dir: {error}"))?;
+	write_store(&output)?;
 
 	let stdout_file = File::create(log.join("stdout"))
 		.map_err(|error| tg::error!("failed to create stdout log: {error}"))?;
@@ -50,6 +58,30 @@ pub fn run() -> tg::Result<()> {
 		.code()
 		.unwrap_or_else(|| status.signal().map_or(1, |s| 128 + s));
 	std::process::exit(code);
+}
+
+// Write the path at which this sandboxed process sees the store to its output, so that the outer process can replace it in the paths that the output names. The server runs the driver from the path of its artifact in the store.
+pub(crate) fn write_store(output: &Path) -> tg::Result<()> {
+	let executable = std::env::current_exe()
+		.map_err(|error| tg::error!(!error, "failed to get the path of the driver"))?;
+	let store = crate::checkout::store(&executable).ok_or_else(
+		|| tg::error!(path = %executable.display(), "expected the driver to be in the store"),
+	)?;
+	fs::write(output.join(STORE), store.as_os_str().as_bytes())
+		.map_err(|error| tg::error!(!error, "failed to write the path of the store"))?;
+	Ok(())
+}
+
+// Read the path at which a sandboxed process saw the store from its output.
+pub(crate) async fn sandbox_store(output: &tg::Directory) -> tg::Result<PathBuf> {
+	let file = output
+		.get(STORE)
+		.await?
+		.try_unwrap_file()
+		.map_err(|_| tg::error!("expected the path of the store to be a file"))?;
+	let bytes = file.bytes().await?;
+	let store = PathBuf::from(OsString::from_vec(bytes));
+	Ok(store)
 }
 
 fn rewrite_depfiles(build: &Path) -> tg::Result<()> {

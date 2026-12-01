@@ -1,6 +1,6 @@
 use crate::{
 	args::{self, Args},
-	launcher, lock, record, sidecar, source,
+	checkout, driver, launcher, lock, record, sidecar, source,
 };
 use futures::{FutureExt as _, future};
 use std::{
@@ -14,10 +14,6 @@ use tokio::io::AsyncWriteExt;
 
 #[cfg(test)]
 mod tests;
-
-// Sandbox mount point for referenced artifacts; rustc bakes paths of the form
-// `/opt/tangram/store/<id>/...` into emitted `.d` depfiles.
-pub(crate) const SANDBOX_STORE_DIR: &str = "/opt/tangram/store";
 
 struct DepfilePaths {
 	directories: Vec<(String, PathBuf)>,
@@ -450,7 +446,12 @@ async fn materialize_outputs(
 		.await?
 		.try_unwrap_directory()
 		.map_err(|_| tg::error!("expected build/ to be a directory"))?;
-	let store = crate::checkout::entries(&build, out_dir, false).await?;
+	let (sandbox_store, store) = future::try_join(
+		driver::sandbox_store(output_dir),
+		checkout::entries(&build, out_dir, false),
+	)
+	.await?;
+	let store = store.unwrap_or_else(|| sandbox_store.clone());
 	// Cargo's incremental fingerprint check `stat`s each depfile entry; the
 	// sandbox-internal paths do not exist on the host, so without this rewrite
 	// every rebuild reads as "stale: missing X".
@@ -464,7 +465,7 @@ async fn materialize_outputs(
 				.is_some_and(|extension| extension == "d")
 		})
 		.collect::<Vec<_>>();
-	rewrite_depfile_paths(out_dir, &depfiles, host_dirs, &store).await?;
+	rewrite_depfile_paths(out_dir, &depfiles, host_dirs, &sandbox_store, &store).await?;
 
 	// Record the artifact of each output file other than the depfiles, whose contents no longer match their artifacts.
 	for (name, artifact) in build.entries().await? {
@@ -483,6 +484,7 @@ async fn rewrite_depfile_paths(
 	out_dir: &Path,
 	depfiles: &[String],
 	host_dirs: &DepfilePaths,
+	sandbox_store: &Path,
 	store: &Path,
 ) -> tg::Result<()> {
 	for depfile in depfiles {
@@ -493,7 +495,7 @@ async fn rewrite_depfile_paths(
 				path.display()
 			)
 		})?;
-		let rewritten = rewrite_depfile_contents(&contents, host_dirs, store);
+		let rewritten = rewrite_depfile_contents(&contents, host_dirs, sandbox_store, store);
 		if rewritten != contents {
 			tokio::fs::write(&path, rewritten).await.map_err(|error| {
 				tg::error!(
@@ -507,12 +509,18 @@ async fn rewrite_depfile_paths(
 }
 
 // Escape each host directory as rustc escapes the paths of files in a depfile, or as it escapes the values of environment variables on its `# env-dep:` lines. Replace the sandbox's store last, so that the other artifacts are named by their paths in the host's store.
-fn rewrite_depfile_contents(contents: &str, host_dirs: &DepfilePaths, store: &Path) -> String {
+fn rewrite_depfile_contents(
+	contents: &str,
+	host_dirs: &DepfilePaths,
+	sandbox_store: &Path,
+	store: &Path,
+) -> String {
+	let sandbox_store = sandbox_store.display().to_string();
 	let replacements = host_dirs
 		.directories
 		.iter()
-		.map(|(id, host_dir)| (format!("{SANDBOX_STORE_DIR}/{id}"), host_dir.as_path()))
-		.chain([(SANDBOX_STORE_DIR.to_owned(), store)])
+		.map(|(id, host_dir)| (format!("{sandbox_store}/{id}"), host_dir.as_path()))
+		.chain([(sandbox_store.clone(), store)])
 		.map(|(sandbox_dir, host_dir)| {
 			let host_dir = host_dir.display().to_string();
 			let path = host_dir.replace(' ', "\\ ");
@@ -1154,7 +1162,7 @@ fn rewrite_arg(
 // Each `(from, to)` in `substitutions` rewrites every occurrence of `from` to `to`, in order, in stdout before forwarding, which the runner uses to swap the sandbox's `OUT_DIR` placeholders for Cargo's host paths. Stderr is forwarded verbatim.
 pub(crate) async fn forward_logs(
 	output_dir: &tg::Directory,
-	substitutions: &[(&str, &str)],
+	substitutions: &[(String, String)],
 ) -> tg::Result<()> {
 	if let Ok(artifact) = output_dir.get("log/stdout").await
 		&& let Ok(file) = artifact.try_unwrap_file()

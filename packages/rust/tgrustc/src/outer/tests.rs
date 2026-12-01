@@ -1,7 +1,7 @@
 use {
 	super::{
-		Closure, DepfilePaths, SANDBOX_STORE_DIR, build_spawn_args, host_codegen_option,
-		rewrite_depfile_contents, rewrite_depfile_paths, rewrite_dir_references,
+		Closure, DepfilePaths, build_spawn_args, host_codegen_option, rewrite_depfile_contents,
+		rewrite_depfile_paths, rewrite_dir_references,
 	},
 	std::{
 		collections::BTreeMap,
@@ -9,6 +9,9 @@ use {
 	},
 	tangram_client::prelude::*,
 };
+
+// The paths at which a sandbox sees the store on Linux and on macOS, where the server's directory can contain a space.
+const SANDBOX_STORES: [&str; 2] = ["/opt/tangram/store", "/Users/user name/.tangram/store"];
 
 #[test]
 fn out_dir_references_respect_path_boundaries() {
@@ -53,42 +56,49 @@ fn out_dir_references_respect_path_boundaries() {
 fn depfile_paths_use_host_dirs() {
 	let artifact: tg::Artifact = tg::Directory::with_entries(BTreeMap::new()).into();
 	let id = artifact.id();
-	let sandbox_dir = format!("{SANDBOX_STORE_DIR}/{id}");
-	let contents = format!(
-		"/build/lib.rmeta: {sandbox_dir}/private.rs\n\n{sandbox_dir}/private.rs:\n\n# env-dep:OUT_DIR={sandbox_dir}\n"
-	);
 	let host_dirs = DepfilePaths {
 		directories: vec![(id.to_string(), PathBuf::from("/target/build/out"))],
 		relative_out_dir: None,
 	};
-	assert_eq!(
-		rewrite_depfile_contents(&contents, &host_dirs, Path::new(SANDBOX_STORE_DIR)),
-		"/build/lib.rmeta: /target/build/out/private.rs\n\n/target/build/out/private.rs:\n\n# env-dep:OUT_DIR=/target/build/out\n",
-	);
+	for store in SANDBOX_STORES {
+		let path = store.replace(' ', "\\ ");
+		let contents = format!(
+			"/build/lib.rmeta: {path}/{id}/private.rs\n\n{path}/{id}/private.rs:\n\n# env-dep:OUT_DIR={store}/{id}\n"
+		);
+		assert_eq!(
+			rewrite_depfile_contents(&contents, &host_dirs, Path::new(store), Path::new(store)),
+			"/build/lib.rmeta: /target/build/out/private.rs\n\n/target/build/out/private.rs:\n\n# env-dep:OUT_DIR=/target/build/out\n",
+			"{store}",
+		);
+	}
 }
 
 #[test]
 fn depfile_paths_escape_host_dirs() {
 	let artifact: tg::Artifact = tg::Directory::with_entries(BTreeMap::new()).into();
 	let id = artifact.id();
-	let sandbox_dir = format!("{SANDBOX_STORE_DIR}/{id}");
-	let contents =
-		format!("/build/lib.rmeta: {sandbox_dir}/private.rs\n\n# env-dep:OUT_DIR={sandbox_dir}\n");
 	let host_dirs = DepfilePaths {
 		directories: vec![(id.to_string(), PathBuf::from("/target dir/out"))],
 		relative_out_dir: None,
 	};
-	assert_eq!(
-		rewrite_depfile_contents(&contents, &host_dirs, Path::new(SANDBOX_STORE_DIR)),
-		"/build/lib.rmeta: /target\\ dir/out/private.rs\n\n# env-dep:OUT_DIR=/target dir/out\n",
-	);
+	for store in SANDBOX_STORES {
+		let path = store.replace(' ', "\\ ");
+		let contents =
+			format!("/build/lib.rmeta: {path}/{id}/private.rs\n\n# env-dep:OUT_DIR={store}/{id}\n");
+		assert_eq!(
+			rewrite_depfile_contents(&contents, &host_dirs, Path::new(store), Path::new(store)),
+			"/build/lib.rmeta: /target\\ dir/out/private.rs\n\n# env-dep:OUT_DIR=/target dir/out\n",
+			"{store}",
+		);
+	}
 }
 
 #[test]
 fn depfile_paths_restore_grafted_outputs_and_relative_environment() {
 	let artifact: tg::Artifact = tg::Directory::with_entries(BTreeMap::new()).into();
 	let id = artifact.id();
-	let root = format!("{SANDBOX_STORE_DIR}/{id}");
+	let store = SANDBOX_STORES[0];
+	let root = format!("{store}/{id}");
 	let contents = format!(
 		"/build/lib.rmeta: {root}/.tgrustc-out-dir/generated.rs {root}/app/../.tgrustc-out-dir/generated.rs {root}/app/src/lib.rs\n# env-dep:GENERATED_PATH=../.tgrustc-out-dir/generated.rs\n# env-dep:OTHER=../.tgrustc-out-dir-other/file\n"
 	);
@@ -110,7 +120,7 @@ fn depfile_paths_restore_grafted_outputs_and_relative_environment() {
 		)),
 	};
 	assert_eq!(
-		rewrite_depfile_contents(&contents, &host_dirs, Path::new(SANDBOX_STORE_DIR)),
+		rewrite_depfile_contents(&contents, &host_dirs, Path::new(store), Path::new(store)),
 		"/build/lib.rmeta: /target\\ dir/out/generated.rs /target\\ dir/out/generated.rs /project/app/src/lib.rs\n# env-dep:GENERATED_PATH=../../target dir/out/generated.rs\n# env-dep:OTHER=../.tgrustc-out-dir-other/file\n",
 	);
 }
@@ -121,20 +131,31 @@ fn depfile_paths_use_the_host_store() {
 		directories: Vec::new(),
 		relative_out_dir: None,
 	};
-	let contents = format!(
-		"/build/lib.rmeta: {SANDBOX_STORE_DIR}/fil_0\n\n# env-dep:FILE={SANDBOX_STORE_DIR}/fil_0\n"
-	);
-	assert_eq!(
-		rewrite_depfile_contents(&contents, &host_dirs, Path::new("/host data/store")),
-		"/build/lib.rmeta: /host\\ data/store/fil_0\n\n# env-dep:FILE=/host data/store/fil_0\n",
-	);
+	for store in SANDBOX_STORES {
+		let path = store.replace(' ', "\\ ");
+		let contents = format!("/build/lib.rmeta: {path}/fil_0\n\n# env-dep:FILE={store}/fil_0\n");
+		assert_eq!(
+			rewrite_depfile_contents(
+				&contents,
+				&host_dirs,
+				Path::new(store),
+				Path::new("/host data/store")
+			),
+			"/build/lib.rmeta: /host\\ data/store/fil_0\n\n# env-dep:FILE=/host data/store/fil_0\n",
+			"{store}",
+		);
+	}
 }
 
 #[test]
 fn depfile_rewrite_skips_other_compilations() {
 	let artifact: tg::Artifact = tg::Directory::with_entries(BTreeMap::new()).into();
 	let id = artifact.id();
-	let contents = format!("/build/lib.rmeta: {SANDBOX_STORE_DIR}/{id}/private.rs\n");
+	let store = SANDBOX_STORES[1];
+	let contents = format!(
+		"/build/lib.rmeta: {}/{id}/private.rs\n",
+		store.replace(' ', "\\ ")
+	);
 	let out_dir = tempfile::tempdir().unwrap();
 	std::fs::write(out_dir.path().join("this.d"), &contents).unwrap();
 	std::fs::write(out_dir.path().join("other.d"), &contents).unwrap();
@@ -149,7 +170,8 @@ fn depfile_rewrite_skips_other_compilations() {
 			out_dir.path(),
 			&depfiles,
 			&host_dirs,
-			Path::new(SANDBOX_STORE_DIR),
+			Path::new(store),
+			Path::new(store),
 		))
 		.unwrap();
 	assert_eq!(
@@ -303,7 +325,7 @@ async fn spawn_args_omit_the_incremental_directory() {
 #[test]
 fn host_linker_options_preserve_artifact_references() {
 	let id = tg::File::with_contents("linker").id();
-	let linker = format!("{SANDBOX_STORE_DIR}/{id}");
+	let linker = format!("/opt/tangram/store/{id}");
 	for option in [
 		format!("linker={linker}"),
 		format!("link-arg=-fuse-ld={linker}"),

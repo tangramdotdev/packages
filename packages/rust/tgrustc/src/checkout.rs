@@ -1,5 +1,4 @@
 use {
-	crate::outer::SANDBOX_STORE_DIR,
 	std::{
 		fs,
 		os::unix::fs::PermissionsExt as _,
@@ -11,19 +10,31 @@ use {
 #[cfg(test)]
 mod tests;
 
-// Materialize the entries of a cached output in a directory, and return the path of the store for this process.
+// Materialize the entries of a cached output in a directory, and return the path of the store for this process. Return `None` when Cargo runs in a sandbox, where this process sees the store at the same path as the sandboxed process that produced the output.
 pub async fn entries(
 	directory: &tg::Directory,
 	target: &Path,
 	replace: bool,
-) -> tg::Result<PathBuf> {
+) -> tg::Result<Option<PathBuf>> {
 	// Copy the outputs only when Cargo runs on the host, where another user can run the server.
 	if std::env::var_os("TGRUSTC_COPY_OUTPUTS").is_some() {
-		return copy_entries(directory, target, replace).await;
+		let store = copy_entries(directory, target, replace).await?;
+		return Ok(Some(store));
 	}
 	check_out_entries(directory, target, replace).await?;
 
-	Ok(PathBuf::from(SANDBOX_STORE_DIR))
+	Ok(None)
+}
+
+// Get the path of the store that contains the artifact at the start of a path, which the server names by its ID.
+pub(crate) fn store(path: &Path) -> Option<&Path> {
+	path.ancestors().find_map(|path| {
+		path.file_name()?
+			.to_str()?
+			.parse::<tg::artifact::Id>()
+			.ok()?;
+		path.parent()
+	})
 }
 
 // Check out the entries of a cached output to a directory through the server.
@@ -84,16 +95,9 @@ async fn copy_entries(
 		.into_iter()
 		.next()
 		.ok_or_else(|| tg::error!("expected a checkout path"))?;
-	let store = source
-		.ancestors()
-		.find_map(|path| {
-			path.file_name()?
-				.to_str()?
-				.parse::<tg::artifact::Id>()
-				.ok()?;
-			path.parent().map(Path::to_owned)
-		})
-		.ok_or_else(|| tg::error!("expected an artifact in the checkout path"))?;
+	let store = store(&source)
+		.ok_or_else(|| tg::error!("expected an artifact in the checkout path"))?
+		.to_owned();
 
 	// Copy the outputs as the invoking user while retaining their dependency metadata.
 	let target = target.to_owned();
