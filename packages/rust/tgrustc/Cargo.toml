@@ -23,6 +23,7 @@ result_large_err = "allow"
 [dependencies]
 futures = { version = "0.3", default-features = false, features = ["alloc"] }
 proxy = { path = "../../std/packages/proxy" }
+reflink-copy = "0.1"
 rustix = { version = "1", features = ["stdio"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "1d8e7db158bd9398604989df51d894abcd53140b" }

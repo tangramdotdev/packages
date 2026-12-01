@@ -1,4 +1,10 @@
-use super::*;
+use {
+	super::*,
+	std::{
+		os::unix::fs::MetadataExt as _,
+		time::{Duration, SystemTime},
+	},
+};
 
 #[test]
 fn writable_outputs_preserve_cached_files_and_dependencies() {
@@ -30,6 +36,82 @@ fn writable_outputs_preserve_cached_files_and_dependencies() {
 	fs::write(&output, "edited contents").unwrap();
 	fs::write(target.join("nested/new.rs"), "new contents").unwrap();
 	assert_eq!(fs::read_to_string(&file).unwrap(), "cached contents");
+}
+
+#[test]
+fn output_files_are_new_writable_files_with_the_current_modification_time() {
+	// Create a read-only cached file with dependency metadata and an old modification time.
+	let directory = tempfile::tempdir().unwrap();
+	let source = directory.path().join("cached");
+	fs::write(&source, "cached contents").unwrap();
+	let reference = tg::File::with_contents("dependency")
+		.id()
+		.to_string()
+		.parse()
+		.unwrap();
+	let references = [reference];
+	let body = tg::authorization::token::Body {
+		expires_at: 0,
+		permissions: vec![tg::authorization::Permission::Object(
+			tg::authorization::permission::object::Permission::Subtree,
+		)],
+		resource: tg::File::with_contents("cached contents").id().into(),
+	};
+	let secret = tg::authorization::Secret::generate(0, tg::authorization::Algorithm::Blake3);
+	let token = tg::authorization::Token::sign(body, &secret).unwrap();
+	let module = tg::module::Kind::TypeScript.to_string();
+	let required = [tg::file::xattrs::Required::Module(Some(module.as_bytes()))];
+	let arg = tg::file::xattrs::Arg {
+		dependencies: Some(&references),
+		required: &required,
+		token: Some(&token),
+	};
+	tg::file::xattrs::write(&source, arg, tg::file::xattrs::Options::default()).unwrap();
+	let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+	fs::File::open(&source)
+		.unwrap()
+		.set_modified(modified)
+		.unwrap();
+	fs::set_permissions(&source, fs::Permissions::from_mode(0o444)).unwrap();
+
+	// Install the file over a target that is a hard link to another compilation's output.
+	let other = directory.path().join("other");
+	let target = directory.path().join("output");
+	fs::write(&other, "other contents").unwrap();
+	fs::hard_link(&other, &target).unwrap();
+	copy(&source, &target, &source, directory.path()).unwrap();
+
+	// Verify the installed file.
+	let metadata = fs::metadata(&target).unwrap();
+	let age = SystemTime::now()
+		.duration_since(metadata.modified().unwrap())
+		.unwrap_or_default();
+	assert_eq!(fs::read_to_string(&target).unwrap(), "cached contents");
+	assert_ne!(metadata.ino(), fs::metadata(&source).unwrap().ino());
+	assert_eq!(metadata.permissions().mode() & 0o777, 0o644);
+	assert_ne!(metadata.modified().unwrap(), modified);
+	assert!(age < Duration::from_secs(60));
+	let attributes = tg::file::xattrs::read(&target).unwrap();
+	assert_eq!(attributes.dependencies, Some(references.to_vec()));
+	assert_eq!(attributes.token, Some(token.clone()));
+	assert_eq!(
+		tg::file::xattrs::read_module(&target).unwrap(),
+		Some(tg::module::Kind::TypeScript)
+	);
+	assert_eq!(fs::read_to_string(&other).unwrap(), "other contents");
+
+	// Verify that the cached file is unchanged.
+	let metadata = fs::metadata(&source).unwrap();
+	assert_eq!(fs::read_to_string(&source).unwrap(), "cached contents");
+	assert_eq!(metadata.permissions().mode() & 0o7777, 0o444);
+	assert_eq!(metadata.modified().unwrap(), modified);
+	assert_eq!(
+		tg::file::xattrs::read(&source).unwrap(),
+		tg::file::xattrs::Output {
+			dependencies: Some(references.to_vec()),
+			token: Some(token),
+		}
+	);
 }
 
 #[test]

@@ -163,26 +163,47 @@ fn copy(source: &Path, target: &Path, root: &Path, store: &Path) -> tg::Result<(
 		return Ok(());
 	}
 
-	// Replace each file atomically without modifying a cached inode or another compilation's output. Copy only the contents, because Cargo compares the modification times of its outputs, and `fs::copy` preserves the cached file's on macOS.
-	let mut temporary = tempfile::NamedTempFile::new_in(parent(target)?)
-		.map_err(|error| tg::error!(!error, "failed to create the output temporary file"))?;
-	fs::File::open(source)
-		.and_then(|mut source| std::io::copy(&mut source, temporary.as_file_mut()))
-		.map_err(|error| tg::error!(!error, "failed to copy the output file"))?;
+	// Replace each file atomically without modifying a cached inode or another compilation's output. Clone the file where the filesystem supports it and copy it otherwise, and remove a partial copy, but not a file that another process created at the temporary path.
+	let temporary = tempfile::Builder::new()
+		.make_in(parent(target)?, |temporary| {
+			reflink_copy::reflink_or_copy(source, temporary).inspect_err(|error| {
+				if error.kind() != std::io::ErrorKind::AlreadyExists {
+					let _ = fs::remove_file(temporary);
+				}
+			})
+		})
+		.map_err(|error| tg::error!(!error, "failed to copy the output file"))?
+		.into_temp_path();
+
+	// Make the file writable.
+	let file = fs::File::open(&temporary)
+		.map_err(|error| tg::error!(!error, "failed to open the output temporary file"))?;
 	let permissions = fs::Permissions::from_mode(metadata.permissions().mode() | 0o200);
-	fs::set_permissions(temporary.path(), permissions)
+	file.set_permissions(permissions)
 		.map_err(|error| tg::error!(!error, "failed to make the output file writable"))?;
-	let attributes = tg::file::xattrs::read(source)?;
-	let module = tg::file::xattrs::read_module(source)?.map(|module| module.to_string());
-	let required = [tg::file::xattrs::Required::Module(
-		module.as_deref().map(str::as_bytes),
-	)];
-	let arg = tg::file::xattrs::Arg {
-		dependencies: attributes.dependencies.as_deref(),
-		required: &required,
-		token: attributes.token.as_ref(),
-	};
-	tg::file::xattrs::write(temporary.path(), arg, tg::file::xattrs::Options::default())?;
+
+	// Write the dependency metadata, because only a clone or a copy on macOS carries the file's xattrs.
+	#[cfg(not(target_os = "macos"))]
+	{
+		let attributes = tg::file::xattrs::read(source)?;
+		let module = tg::file::xattrs::read_module(source)?.map(|module| module.to_string());
+		let required = [tg::file::xattrs::Required::Module(
+			module.as_deref().map(str::as_bytes),
+		)];
+		let arg = tg::file::xattrs::Arg {
+			dependencies: attributes.dependencies.as_deref(),
+			required: &required,
+			token: attributes.token.as_ref(),
+		};
+		tg::file::xattrs::write(&temporary, arg, tg::file::xattrs::Options::default())?;
+	}
+
+	// Give the file the current modification time, because Cargo compares the modification times of its outputs, and a clone or a copy keeps the cached file's on macOS.
+	file.set_modified(std::time::SystemTime::now())
+		.map_err(|error| tg::error!(!error, "failed to set the output file modification time"))?;
+	drop(file);
+
+	// Install the file.
 	temporary
 		.persist(target)
 		.map_err(|error| tg::error!(!error, "failed to install the output file"))?;
