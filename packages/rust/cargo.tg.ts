@@ -299,8 +299,7 @@ VENDORCFG`;
 
 	// Use the environment rather than `--target-dir` because the trailing arguments can select a subcommand that rejects the flag.
 	if (typeof targetDir === "string") {
-		const quoted = targetDir.replaceAll("'", "'\\''");
-		exports.push(`export CARGO_TARGET_DIR='${quoted}'`);
+		exports.push(`export CARGO_TARGET_DIR=${shellQuote(targetDir)}`);
 	}
 
 	if (crossCompiling) {
@@ -367,14 +366,20 @@ export TGRUSTC_SOURCE_DIR="$PWD"`;
 		: `exec cargo "$@"`;
 
 	// Only "set" mutations; prefix/suffix would inherit `tg run` SDK PATH entries
-	// and break passthrough compilation.
+	// and break passthrough compilation. Give a variable whose name the shell cannot export, such as `CC_aarch64-unknown-linux-gnu`, to the command's environment instead, which sets it over the caller's value before the script runs.
 	let envSetup: tg.Unresolved<tg.Template.Arg> = "";
+	const commandEnv: Record<string, tg.Template.Arg> = {};
 	if (depsEnv !== undefined) {
 		const resolvedEnv = await std.env.arg(depsEnv);
 		const lines: Array<tg.Template> = [];
 		for (const [key, val] of Object.entries(resolvedEnv)) {
-			if (val instanceof tg.Mutation && val.inner.kind === "set") {
+			if (!(val instanceof tg.Mutation && val.inner.kind === "set")) {
+				continue;
+			}
+			if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
 				lines.push(await tg`export ${key}="${val.inner.value}"`);
+			} else {
+				commandEnv[key] = val.inner.value;
 			}
 		}
 		if (lines.length > 0) {
@@ -423,6 +428,7 @@ ${execLine}
 
 	return tg.command({
 		args: ["-c", script, "--"],
+		...(Object.keys(commandEnv).length > 0 ? { env: commandEnv } : {}),
 		executable: { path: "/bin/bash" },
 	});
 }
@@ -1242,6 +1248,11 @@ async function readToolchainChannel(
 	return toml.toolchain?.channel;
 }
 
+/** Quote a string as one word of a shell script. */
+function shellQuote(value: string) {
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 /** Create a linker script that drops the `-fuse-ld=lld` argument and runs the linker named by the environment variable. */
 function lldFilterScript(variable: string) {
 	return tg.file(
@@ -1269,6 +1280,7 @@ export async function test() {
 	tests.push(testStandalone());
 	tests.push(testStandaloneProxy());
 	tests.push(testStandaloneHost());
+	tests.push(testHostScriptQuoting());
 	tests.push(testStandaloneHostTargets());
 	tests.push(testStandaloneBuildScript());
 	tests.push(testStandaloneCross());
@@ -1454,6 +1466,91 @@ export async function testStandaloneHost() {
 		tg.assert(text.includes(message), `unexpected output: ${text}`);
 	}
 
+	return output;
+}
+
+/** The scripts of host builds stay valid shell when a declared variable's name is not a shell variable's, such as a name with a hyphen or a single quote, which a shell cannot export. Each declared variable reaches Cargo with its declared value over a conflicting value in the caller's environment, when the caller's environment and then the command's are given to the script, as `tg run` gives them. */
+export async function testHostScriptQuoting() {
+	const source = tests.get("standalone-host").then(tg.Directory.expect);
+	const env = {
+		"CC_aarch64-unknown-linux-gnu": "declared",
+		"OWNER'S_SETTING": "declared",
+		OTHER_SETTING: "declared",
+	};
+	const runCommand = await run({ env, source });
+	const standaloneCommand = tg.Command.expect(
+		await build({
+			channel: "stable",
+			env,
+			source,
+			standalone: { glibcVersion: "2.39" },
+			targetDir: true,
+		}),
+	);
+
+	// Give each script the command's environment as the arguments of `env`.
+	const invocation = async (command: tg.Command) => {
+		const script = tg.Template.expect((await command.args)[1]?.value);
+		const variables = Object.entries(await command.env).map(
+			([name, { value }]) =>
+				tg`"${name}=${typeof value === "string" ? value : tg.Template.expect(value)}"`,
+		);
+		return { script, variables: tg.Template.join(" ", ...variables) };
+	};
+	const runInvocation = await invocation(runCommand);
+	const standaloneInvocation = await invocation(standaloneCommand);
+
+	// Each command's environment sets the declared variables whose names the shell cannot export.
+	for (const command of [runCommand, standaloneCommand]) {
+		const commandEnv = await command.env;
+		for (const name of ["CC_aarch64-unknown-linux-gnu", "OWNER'S_SETTING"]) {
+			const value = commandEnv[name]?.value;
+			const text =
+				typeof value === "string"
+					? value
+					: tg.Template.expect(value).components.join("");
+			tg.assert(text === "declared", `unexpected value of ${name}: ${text}`);
+		}
+	}
+
+	// Read the environment that Cargo receives with the build machine's `env` on macOS, because the wrapped `env` of the sandbox's utilities leaves out a variable whose name holds a single quote.
+	const darwin = std.triple.os(std.triple.host()) === "darwin";
+	const printer = darwin ? "/usr/bin/env" : "env";
+	const output = await std.build`
+		mkdir -p "${tg.output}" bin work
+		cp -R ${source}/. work
+		chmod -R u+w work
+		cd work
+		printf '%s' "$RUN_SCRIPT" > "${tg.output}/run.sh"
+		printf '%s' "$STANDALONE_SCRIPT" > "${tg.output}/standalone.sh"
+		bash -n "${tg.output}/run.sh"
+		bash -n "${tg.output}/standalone.sh"
+
+		# Replace Cargo with a program that reports the declared variables, and run each script from a caller whose environment holds a conflicting value of each one.
+		printf '#!%s\n%s | grep -E "^(CC_aarch64-unknown-linux-gnu|OWNER.S_SETTING|OTHER_SETTING)=" | sort\n' "$(command -v bash)" "${printer}" > ../bin/cargo
+		chmod +x ../bin/cargo
+		set -- "CC_aarch64-unknown-linux-gnu=caller" "OWNER'S_SETTING=caller" OTHER_SETTING=caller
+		env "$@" ${runInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" bash -c "$RUN_SCRIPT" -- build > "${tg.output}/run.txt"
+		env "$@" ${standaloneInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" bash -c "$STANDALONE_SCRIPT" -- > "${tg.output}/standalone.txt"
+	`
+		.env({
+			RUN_SCRIPT: runInvocation.script,
+			STANDALONE_SCRIPT: standaloneInvocation.script,
+		})
+		.then(tg.Directory.expect);
+	const expected = [
+		"CC_aarch64-unknown-linux-gnu=declared",
+		"OTHER_SETTING=declared",
+		...(darwin ? ["OWNER'S_SETTING=declared"] : []),
+		"",
+	].join("\n");
+	for (const name of ["run.txt", "standalone.txt"]) {
+		const text = await output
+			.get(name)
+			.then(tg.File.expect)
+			.then((file) => file.text);
+		tg.assert(text === expected, `unexpected output in ${name}: ${text}`);
+	}
 	return output;
 }
 
