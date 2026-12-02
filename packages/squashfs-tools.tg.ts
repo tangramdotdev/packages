@@ -7,7 +7,7 @@ import * as zstd from "zstd" with { source: "./zstd.tg.ts" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build"],
+		exports: ["default", "build", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://github.com/plougher/squashfs-tools",
@@ -72,6 +72,17 @@ export async function build(...args: tg.Args<Arg>) {
 
 export default build;
 
+/** Build a `bin` directory with the squashfs tools, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
+export async function runtime(...args: tg.Args<Arg>) {
+	const output = await build({ sdk: { embedWrapper: false } }, ...args);
+	const directory = await std.wrap.runtimeBin(
+		output,
+		metadata.provides.binaries,
+	);
+
+	return directory;
+}
+
 export async function test() {
 	// The tools take their options with a single dash, and unsquashfs exits with a failure after it prints its version.
 	const spec = {
@@ -83,5 +94,6 @@ export async function test() {
 			exitOnErr: false,
 		})),
 	};
+	await std.assert.pkg(runtime, { binaries: spec.binaries });
 	return await std.assert.pkg(build, spec);
 }
