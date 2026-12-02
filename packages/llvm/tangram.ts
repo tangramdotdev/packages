@@ -191,14 +191,20 @@ export async function toolchain(arg?: LLVMArg) {
 
 export default toolchain;
 
+export type LibclangArg = LLVMArg & {
+	/** The LLVM backends to build, such as `["X86", "AArch64"]`. An empty list builds none, which is enough to parse. Default: every backend. */
+	targets?: Array<string>;
+};
+
 /** Build libclang only. */
-export async function libclang(arg?: LLVMArg) {
+export async function libclang(arg?: LibclangArg) {
 	const {
 		build: build_,
 		env: env_,
 		host: host_,
 		sdk,
 		source: source_,
+		targets,
 	} = arg ?? {};
 	const host = host_ ?? std.triple.host();
 	const build = build_ ?? host;
@@ -222,6 +228,13 @@ export async function libclang(arg?: LLVMArg) {
 			tg`-DZLIB_ROOT=${zlibNgArtifact}`,
 		],
 	};
+	// Name the default target, because LLVM leaves it unset without the native backend.
+	if (targets !== undefined) {
+		configure.args.push(
+			`'-DLLVM_TARGETS_TO_BUILD=${targets.join(";")}'`,
+			`-DLLVM_DEFAULT_TARGET_TRIPLE=${host}`,
+		);
+	}
 	// Without the resource headers, such as `stdbool.h`, libclang cannot parse most translation units.
 	const buildPhase = {
 		pre: "cd build",
