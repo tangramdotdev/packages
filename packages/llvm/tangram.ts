@@ -89,7 +89,9 @@ export async function toolchain(arg?: LLVMArg) {
 			`-DLLVM_HOST_TRIPLE=${host}`,
 			`-DTANGRAM_HOST_TRIPLE=${host}`,
 			"-DLLVM_PARALLEL_LINK_JOBS=1",
+			"-DLLVM_RAM_PER_COMPILE_JOB=2000",
 			tg`-DZLIB_ROOT=${zlibNgArtifact}`,
+			"-DBOOTSTRAP_LLVM_RAM_PER_COMPILE_JOB=1000",
 			`-DCLANG_BOOTSTRAP_PASSTHROUGH="DEFAULT_SYSROOT;LLVM_PARALLEL_LINK_JOBS;ZLIB_ROOT;TANGRAM_HOST_TRIPLE"`,
 		],
 	};
@@ -113,11 +115,10 @@ export async function toolchain(arg?: LLVMArg) {
 	const install = "ninja stage2-install-distribution";
 	const phases = { prepare, configure, build: buildPhase, install };
 
-	// Bound the build's hardware threads, which bounds its concurrent C++ compilations, and reserve memory for them, so that the build fits on a machine with many threads and little memory.
+	// Reserve memory for the build's C++ compilations, whose number LLVM bounds by the available memory.
 	let llvmArtifact = await cmake.build({
 		host: build,
 		target: host,
-		cpu: 4,
 		env,
 		memory: { min: 4 * 1024 ** 3 },
 		phases,
@@ -225,6 +226,7 @@ export async function libclang(arg?: LibclangArg) {
 			"-DLLVM_ENABLE_PROJECTS=clang",
 			`-DLLVM_HOST_TRIPLE=${host}`,
 			"-DLLVM_PARALLEL_LINK_JOBS=1",
+			"-DLLVM_RAM_PER_COMPILE_JOB=2000",
 			tg`-DZLIB_ROOT=${zlibNgArtifact}`,
 		],
 	};
@@ -243,10 +245,9 @@ export async function libclang(arg?: LibclangArg) {
 	const install = "ninja install-libclang install-clang-resource-headers";
 	const phases = { configure, build: buildPhase, install };
 
-	// Bound the build's hardware threads, which bounds its concurrent C++ compilations, and reserve memory for them, so that the build fits on a machine with many threads and little memory.
+	// Reserve memory for the build's C++ compilations, whose number LLVM bounds by the available memory.
 	const libclangArtifact = await cmake.build({
 		...(await std.triple.rotate({ build, host })),
-		cpu: 4,
 		env,
 		memory: { min: 4 * 1024 ** 3 },
 		phases,
@@ -287,16 +288,16 @@ export async function lld(arg?: LLVMArg) {
 			"-DLLVM_ENABLE_PROJECTS=lld",
 			`-DLLVM_HOST_TRIPLE=${host}`,
 			"-DLLVM_PARALLEL_LINK_JOBS=1",
+			"-DLLVM_RAM_PER_COMPILE_JOB=2000",
 			tg`-DZLIB_ROOT=${zlibNgArtifact}`,
 		],
 	};
 
 	const phases = { configure };
 
-	// Bound the build's hardware threads, which bounds its concurrent C++ compilations, and reserve memory for them, so that the build fits on a machine with many threads and little memory.
+	// Reserve memory for the build's C++ compilations, whose number LLVM bounds by the available memory.
 	return await cmake.build({
 		...(await std.triple.rotate({ build, host })),
-		cpu: 4,
 		env,
 		memory: { min: 4 * 1024 ** 3 },
 		phases,
