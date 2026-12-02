@@ -948,6 +948,117 @@ export namespace wrap {
 		return await getNeededLibraries(wrappedExecutableFile);
 	}
 
+	/** Copy a wrapper so that it depends only on the files that its executable loads at run time. The executable, its interpreter, its preloads, and each library that it loads are copied without their dependencies, and each library is placed in a directory of its own. A library that the linker produced records the whole directories that it was linked against as dependencies, and a wrapper records the directories that the linker searched, so without this a bundle or an image of the wrapper holds whole toolchains. The wrapper must refer to its executable by path, as a wrapper that the SDK builds with `embedWrapper: false` does. */
+	export async function runtime(wrapper: tg.File): Promise<tg.File> {
+		// Read the manifest, and find its references among the wrapper's dependencies.
+		const manifest = await wrap.Manifest.read(wrapper);
+		tg.assert(manifest !== undefined, "expected a wrapper");
+		tg.assert(
+			manifest.executable.kind === "path",
+			"expected a wrapper that refers to its executable by path",
+		);
+		const interpreter = manifest.interpreter;
+		tg.assert(
+			interpreter?.kind === "ld-linux" || interpreter?.kind === "ld-musl",
+			"expected a wrapper with an ld-linux or ld-musl interpreter",
+		);
+		const references: ManifestReferences = new Map(
+			(await wrapper.dependencyObjects).map((object) => [object.id, object]),
+		);
+
+		// Get the executable, the interpreter, and the preloads.
+		const executable = await fileOrSymlinkFromManifestTemplate(
+			manifest.executable.value,
+			references,
+		).then(resolveFile);
+		const loader = await fileOrSymlinkFromManifestTemplate(
+			interpreter.path,
+			references,
+		).then(resolveFile);
+		const preloads = await Promise.all(
+			(interpreter.preloads ?? []).map((preload) =>
+				fileOrSymlinkFromManifestTemplate(preload, references).then(
+					resolveFile,
+				),
+			),
+		);
+
+		// Find each library that the executable loads, transitively, in the wrapper's library paths.
+		const libraryPaths = await Promise.all(
+			(interpreter.libraryPaths ?? []).map(
+				async (libraryPath) =>
+					({
+						path: await templateFromManifestTemplate(libraryPath, references),
+						preserve: true,
+					}) as const,
+			),
+		);
+		const libraryPathSet = await createLibraryPathSet(libraryPaths);
+		const neededLibraries = await findTransitiveNeededLibraries(
+			executable,
+			libraryPathSet,
+		);
+		const libraryDirectories: Array<tg.Directory> = [];
+		for (const [name, referent] of neededLibraries) {
+			tg.assert(referent !== undefined, `could not find the library ${name}`);
+			const library = await getInner(referent)
+				.then((directory) => directory.get(name))
+				.then(tg.File.expect);
+			libraryDirectories.push(
+				await tg.directory({ [name]: await withoutDependencies(library) }),
+			);
+		}
+
+		// Wrap a copy of the executable with copies of the interpreter, the preloads, and the libraries.
+		const args = await Promise.all(
+			(manifest.args ?? []).map((arg) =>
+				templateFromManifestTemplate(arg, references),
+			),
+		);
+		const env = await wrap.envObjectFromManifestEnv(manifest.env, references);
+		const interpreterArgs = await Promise.all(
+			(interpreter.args ?? []).map((arg) =>
+				templateFromManifestTemplate(arg, references),
+			),
+		);
+		const interpreterArg = {
+			args: interpreterArgs,
+			executable: await withoutDependencies(loader),
+			libraryPaths: libraryDirectories,
+			preloads: await Promise.all(preloads.map(withoutDependencies)),
+		};
+		const output = await wrap({
+			args,
+			env,
+			executable: await withoutDependencies(executable),
+			interpreter:
+				interpreter.kind === "ld-linux"
+					? { ...interpreterArg, kind: "ld-linux" }
+					: { ...interpreterArg, kind: "ld-musl" },
+			libraryPathStrategy: "none",
+		});
+
+		// Keep only the dependencies that the new manifest references.
+		const outputManifest = await wrap.Manifest.read(output);
+		tg.assert(outputManifest !== undefined);
+		const ids = new Set(
+			[...manifestDependencies(outputManifest)].map((object) => object.id),
+		);
+		const dependencies: { [reference: string]: tg.Referent<tg.Object> } = {};
+		for (const object of await output.dependencyObjects) {
+			if (ids.has(object.id)) {
+				dependencies[object.id] = { node: object, options: {} };
+			}
+		}
+		const file = await tg.file({
+			contents: await output.contents,
+			dependencies,
+			executable: true,
+		});
+
+		return file;
+	}
+
 	export namespace Manifest {
 		export type Interpreter =
 			| NormalInterpreter
@@ -4234,4 +4345,21 @@ export async function testConcurrentRelinkTransient() {
 			.join(", ")}`,
 	);
 	return true;
+}
+
+/** Resolve a file or a symlink to a file. */
+async function resolveFile(artifact: tg.File | tg.Symlink): Promise<tg.File> {
+	const resolved =
+		artifact instanceof tg.Symlink ? await artifact.resolve() : artifact;
+	return tg.File.expect(resolved);
+}
+
+/** Copy a file without its dependencies. */
+async function withoutDependencies(file: tg.File): Promise<tg.File> {
+	const output = await tg.file({
+		contents: await file.contents,
+		executable: await file.executable,
+	});
+
+	return output;
 }

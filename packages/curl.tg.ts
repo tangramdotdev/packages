@@ -7,7 +7,7 @@ import * as std from "std" with { source: "./std" };
 import { $ } from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "build", "runtime"] },
 	homepage: "https://curl.se/",
 	license: "MIT",
 	name: "curl",
@@ -119,6 +119,23 @@ async function addCaCertificatesDependency(
 
 export default build;
 
+/** Build the curl executable with only the files that it loads at run time and the certificates that it reads, so that a bundle or an image of it does not hold the toolchain that built it. */
+export async function runtime(...args: tg.Args<Arg>) {
+	const output = await build({ sdk: { embedWrapper: false } }, ...args);
+	const curl = await output.get("bin/curl").then(tg.File.expect);
+	const wrapper = await std.wrap.runtime(curl);
+
+	// Keep the certificates, which curl names only in a string.
+	const caCertificates = await std.caCertificates();
+	await caCertificates.store();
+	const file = await tg.file(wrapper, {
+		dependencies: { [caCertificates.id]: caCertificates },
+		executable: true,
+	});
+
+	return file;
+}
+
 export async function test() {
 	const os = std.triple.os(std.triple.host());
 	const runtimeDeps: Array<tg.Unresolved<tg.Directory>> = [
@@ -162,5 +179,15 @@ export async function test() {
 		.then((f) => f.text);
 	tg.assert(tangramContents.length > 0);
 	tg.assert(tangramContents.startsWith("<!DOCTYPE html>"));
+
+	// Check that the runtime executable downloads via HTTPS with only its own dependencies.
+	const runtimeOutput =
+		await $`${runtime()} -o ${tg.output} https://www.tangram.dev`
+			.checksum("sha256:any")
+			.network(true)
+			.then(tg.File.expect);
+	const runtimeContents = await runtimeOutput.text;
+	tg.assert(runtimeContents.startsWith("<!DOCTYPE html>"));
+
 	return true;
 }
