@@ -101,7 +101,11 @@ export async function test() {
 	await std.assert.pkg(runtime, {
 		binaries: [
 			...spec.binaries,
-			std.assert.displaysVersion("tzselect", metadata.version),
+			{
+				name: "tzselect",
+				testArgs: ["--version"],
+				snapshot: "tzselect (tzcode)",
+			},
 		],
 	});
 	return await std.assert.pkg(build, spec);

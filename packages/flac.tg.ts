@@ -37,7 +37,7 @@ export function deps() {
 	});
 }
 
-export type Arg = cmake.Arg & std.deps.Arg<typeof deps>;
+export type Arg = cmake.BuildArg & std.deps.Arg<typeof deps>;
 
 export function build(...args: tg.Args<Arg>) {
 	return cmake.build(

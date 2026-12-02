@@ -45,7 +45,7 @@ export function deps() {
 	});
 }
 
-export type Arg = cmake.Arg & std.deps.Arg<typeof deps>;
+export type Arg = cmake.BuildArg & std.deps.Arg<typeof deps>;
 
 export async function build(...args: tg.Args<Arg>) {
 	const resolved = await cmake.arg(

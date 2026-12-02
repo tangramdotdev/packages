@@ -31,7 +31,7 @@ export function source() {
 	});
 }
 
-export type Arg = cmake.Arg;
+export type Arg = cmake.BuildArg;
 
 export async function build(...args: tg.Args<Arg>) {
 	let output = await cmake.build(
