@@ -75,18 +75,9 @@ export async function build(...args: tg.Args<Arg>) {
 
 export default build;
 
-/** Build a `bin` directory with the xtables executables and the iptables and ip6tables commands, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
+/** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const output = await build({ sdk: { embedWrapper: false } }, ...args);
-	const directory = await std.wrap.runtimeBin(output, [
-		"xtables-legacy-multi",
-		"xtables-nft-multi",
-		...["iptables", "ip6tables"].flatMap((name) =>
-			["", "-legacy", "-nft"].flatMap((backend) =>
-				["", "-restore", "-save"].map((suffix) => `${name}${backend}${suffix}`),
-			),
-		),
-	]);
+	const directory = await std.wrap.runtimeBin(await build(...args));
 
 	return directory;
 }
