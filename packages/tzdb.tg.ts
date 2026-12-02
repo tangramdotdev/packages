@@ -98,5 +98,11 @@ export async function test() {
 			snapshot: "usage",
 		}),
 	};
+	await std.assert.pkg(runtime, {
+		binaries: [
+			...spec.binaries,
+			std.assert.displaysVersion("tzselect", metadata.version),
+		],
+	});
 	return await std.assert.pkg(build, spec);
 }

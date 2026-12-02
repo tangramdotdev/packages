@@ -112,5 +112,6 @@ export async function test() {
 			nodetool: { testArgs: ["help"] },
 		}),
 	};
+	await std.assert.pkg(runtime, { binaries: spec.binaries });
 	return await std.assert.pkg(build, spec);
 }
