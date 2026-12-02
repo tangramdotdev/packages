@@ -6,7 +6,7 @@ import xz from "xz" with { source: "./xz.tg.ts" };
 import zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "build", "runtime"] },
 	homepage: "https://www.foundationdb.org/",
 	license: "Apache-2.0",
 	name: "foundationdb",
@@ -36,6 +36,13 @@ export async function build(...args: tg.Args<Arg>) {
 }
 
 export default build;
+
+/** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
+export async function runtime(...args: tg.Args<Arg>) {
+	const directory = await std.wrap.runtimeBin(await build(...args));
+
+	return directory;
+}
 
 export async function downloadLinuxPrebuilt(build: string, host: string) {
 	const { repository, version } = metadata;
