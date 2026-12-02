@@ -60,10 +60,9 @@ export async function build(...args: tg.Args<Arg>) {
 
 export default build;
 
-/** Build a `bin` directory with fusermount3, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
+/** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const output = await build({ sdk: { embedWrapper: false } }, ...args);
-	const directory = await std.wrap.runtimeBin(output, ["fusermount3"]);
+	const directory = await std.wrap.runtimeBin(await build(...args));
 
 	return directory;
 }
