@@ -226,10 +226,23 @@ export async function libclang(arg?: LibclangArg) {
 			"-DLLVM_ENABLE_PROJECTS=clang",
 			`-DLLVM_HOST_TRIPLE=${host}`,
 			"-DLLVM_PARALLEL_LINK_JOBS=1",
-			"-DLLVM_RAM_PER_COMPILE_JOB=2000",
 			tg`-DZLIB_ROOT=${zlibNgArtifact}`,
 		],
 	};
+	const install: { body: string; post?: tg.Template } = {
+		body: "ninja install-libclang install-clang-resource-headers",
+	};
+	// Clang needs less memory for each compilation than GCC. Its precompiled headers must agree with the library's position-independent objects, and its C++ runtime libraries are installed beside the library, which finds them through its runpath.
+	if (std.sdk.argObject(sdk)?.toolchain === "llvm") {
+		configure.args.push(
+			"-DLLVM_RAM_PER_COMPILE_JOB=1000",
+			"-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+		);
+		install.post =
+			await tg`for name in libc++.so.1 libc++abi.so.1 libunwind.so.1; do cp -L "$(c++ -print-file-name=$name)" ${tg.output}/lib/; done`;
+	} else {
+		configure.args.push("-DLLVM_RAM_PER_COMPILE_JOB=2000");
+	}
 	// Name the default target, because LLVM leaves it unset without the native backend.
 	if (targets !== undefined) {
 		configure.args.push(
@@ -242,7 +255,6 @@ export async function libclang(arg?: LibclangArg) {
 		pre: "cd build",
 		body: "ninja libclang clang-resource-headers",
 	};
-	const install = "ninja install-libclang install-clang-resource-headers";
 	const phases = { configure, build: buildPhase, install };
 
 	// Reserve memory for the build's C++ compilations, whose number LLVM bounds by the available memory.
