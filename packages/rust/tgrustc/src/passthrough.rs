@@ -37,6 +37,16 @@ pub fn applies(args: &Args) -> tg::Result<bool> {
 	Ok(true)
 }
 
+// Whether Cargo uses its legacy build-dir layout, the default before Cargo 1.100, which passes every unit the shared `deps` directory as `-L dependency=`. A snapshot of that directory holds the crate's own dependents, so the compilation's command would change on every build.
+pub fn uses_legacy_layout(args: &Args) -> bool {
+	args.passthrough.windows(2).any(|pair| {
+		pair[0] == "-L"
+			&& pair[1]
+				.strip_prefix("dependency=")
+				.is_some_and(|dir| Path::new(dir).ends_with("deps"))
+	})
+}
+
 pub fn exec(args: &Args) -> tg::Result<()> {
 	let mut command = std::process::Command::new(&args.rustc);
 	command.args(&args.passthrough);

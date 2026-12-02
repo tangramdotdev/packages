@@ -17,7 +17,7 @@ fi
 exec "$TGRUSTC_PROXY_BUILD_SCRIPTS" runner "$script" "$@"
 "#;
 
-// Move a build script's executable aside in its output directory and leave a launcher in its place, so that Cargo runs the build script through the runner of the proxy that `TGRUSTC_PROXY_BUILD_SCRIPTS` names. The launcher does not name a proxy itself, because it can outlive the proxy that wrote it in a target directory that is reused. Cargo runs the file at this path under the new build-dir layout, and a link or a copy of it in the same directory under the legacy layout. The launcher is a regular file, so that Cargo reads its own modification time and can replace it.
+// Move a build script's executable aside in its output directory and leave a launcher in its place, so that Cargo runs the build script through the runner of the proxy that `TGRUSTC_PROXY_BUILD_SCRIPTS` names. The launcher does not name a proxy itself, because it can outlive the proxy that wrote it in a target directory that is reused. Cargo runs the file at this path. The launcher is a regular file, so that Cargo reads its own modification time and can replace it.
 pub fn install(out_dir: &Path, args: &Args) -> tg::Result<()> {
 	let crate_name = args.crate_name.as_deref().unwrap_or_default();
 	let extra_filename = args.extra_filename.as_deref().unwrap_or_default();

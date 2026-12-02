@@ -1,6 +1,6 @@
 use {
 	super::{
-		Closure, DepfilePaths, build_spawn_args, host_codegen_option, remove_denied_strings,
+		DepfilePaths, build_spawn_args, host_codegen_option, remove_denied_strings,
 		rewrite_depfile_contents, rewrite_depfile_paths, rewrite_dir_references,
 	},
 	std::{
@@ -289,11 +289,9 @@ async fn host_linker_options_in_spawn_args() {
 	] {
 		let input = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
 		for (host_cargo, expected) in [(true, expected), (false, args)] {
-			let spawn = build_spawn_args(
-				&input, &artifact, &artifact, path, path, &Closure::All, host_cargo,
-			)
-			.await
-			.unwrap();
+			let spawn = build_spawn_args(&input, &artifact, &artifact, path, path, host_cargo)
+				.await
+				.unwrap();
 			let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
 			assert_eq!(actual, expected, "{args:?}");
 		}
@@ -334,17 +332,9 @@ async fn spawn_args_omit_the_incremental_directory() {
 		"--edition=2021",
 	];
 	for host_cargo in [false, true] {
-		let spawn = build_spawn_args(
-			&input,
-			&artifact,
-			&artifact,
-			path,
-			path,
-			&Closure::All,
-			host_cargo,
-		)
-		.await
-		.unwrap();
+		let spawn = build_spawn_args(&input, &artifact, &artifact, path, path, host_cargo)
+			.await
+			.unwrap();
 		let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
 		assert_eq!(actual, expected, "host_cargo={host_cargo}");
 	}
