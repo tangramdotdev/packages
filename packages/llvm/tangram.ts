@@ -230,8 +230,12 @@ export async function libclang(arg?: LibclangArg) {
 			tg`-DZLIB_ROOT=${zlibNgArtifact}`,
 		],
 	};
+	// Name the default target, because LLVM leaves it unset without the native backend.
 	if (targets !== undefined) {
-		configure.args.push(`'-DLLVM_TARGETS_TO_BUILD=${targets.join(";")}'`);
+		configure.args.push(
+			`'-DLLVM_TARGETS_TO_BUILD=${targets.join(";")}'`,
+			`-DLLVM_DEFAULT_TARGET_TRIPLE=${host}`,
+		);
 	}
 	// Without the resource headers, such as `stdbool.h`, libclang cannot parse most translation units.
 	const buildPhase = {
