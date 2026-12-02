@@ -948,56 +948,82 @@ export namespace wrap {
 		return await getNeededLibraries(wrappedExecutableFile);
 	}
 
-	/** Create a `bin` directory with the named entries of a package's `bin` directory, with each wrapper copied by `runtime` and each symlink kept as it is. Build the package with `sdk: { embedWrapper: false }`. */
+	/** Create a `bin` directory with the entries of a package's `bin` directory, or only the named ones, with each wrapper copied by `tryRuntime` and every other entry kept as it is. */
 	export async function runtimeBin(
 		output: tg.Directory,
-		names: Array<string>,
+		names?: Array<string>,
 	): Promise<tg.Directory> {
 		const bin = await output.get("bin").then(tg.Directory.expect);
 		const entries: Record<string, tg.Artifact> = {};
-		for (const name of names) {
-			const entry = await bin.get(name);
-			if (entry instanceof tg.Symlink) {
-				entries[name] = entry;
-			} else {
-				entries[name] = await runtime(tg.File.expect(entry));
+		for await (const [name, entry] of bin) {
+			if (names !== undefined && !names.includes(name)) {
+				continue;
 			}
+			entries[name] =
+				entry instanceof tg.File ? await tryRuntime(entry) : entry;
 		}
 		const directory = await tg.directory({ bin: entries });
 
 		return directory;
 	}
 
-	/** Copy a wrapper so that it depends only on the files that its executable loads at run time. The executable, its interpreter, its preloads, and each library that it loads are copied without their dependencies, and each library is placed in a directory of its own. A library that the linker produced records the whole directories that it was linked against as dependencies, and a wrapper records the directories that the linker searched, so without this a bundle or an image of the wrapper holds whole toolchains. The wrapper must refer to its executable by path, as a wrapper that the SDK builds with `embedWrapper: false` does. */
+	/** Copy a file with `runtime` if it is a wrapper that `runtime` can copy, an ELF wrapper with an ld-linux or ld-musl interpreter and an executable file, and return it unchanged otherwise. */
+	export async function tryRuntime(file: tg.File): Promise<tg.File> {
+		if (!(await file.executable)) {
+			return file;
+		}
+		if ((await std.file.detectExecutableKind(file)) !== "elf") {
+			return file;
+		}
+		const manifest = await wrap.Manifest.tryRead(file);
+		if (
+			manifest === undefined ||
+			manifest.executable.kind === "content" ||
+			(manifest.interpreter?.kind !== "ld-linux" &&
+				manifest.interpreter?.kind !== "ld-musl")
+		) {
+			return file;
+		}
+		const output = await runtime(file);
+
+		return output;
+	}
+
+	/** Copy a wrapper so that it depends only on the files that its executable loads at run time. The interpreter, the preloads, and each library that the executable loads are copied without their dependencies, and each library is placed in a directory of its own. A library that the linker produced records the whole directories that it was linked against as dependencies, and a wrapper records the directories that the linker searched, so without this a bundle or an image of the wrapper holds whole toolchains. A wrapper that embeds its executable keeps it, with the new manifest written in place of the old one. */
 	export async function runtime(wrapper: tg.File): Promise<tg.File> {
-		// Read the manifest, and find its references among the wrapper's dependencies.
+		// Read the manifest, and find its references among the wrapper's dependencies, which carry their authorization.
 		const manifest = await wrap.Manifest.read(wrapper);
 		tg.assert(manifest !== undefined, "expected a wrapper");
-		tg.assert(
-			manifest.executable.kind === "path",
-			"expected a wrapper that refers to its executable by path",
-		);
 		const interpreter = manifest.interpreter;
 		tg.assert(
 			interpreter?.kind === "ld-linux" || interpreter?.kind === "ld-musl",
 			"expected a wrapper with an ld-linux or ld-musl interpreter",
 		);
-		const references: ManifestReferences = new Map(
+		const dependencies: ManifestReferences = new Map(
 			(await wrapper.dependencyObjects).map((object) => [object.id, object]),
 		);
 
-		// Get the executable, the interpreter, and the preloads.
-		const executable = await fileOrSymlinkFromManifestTemplate(
-			manifest.executable.value,
-			references,
-		).then(resolveFile);
+		// Get the executable, which is the wrapper itself when the wrapper embeds it.
+		let executable: tg.File;
+		if (manifest.executable.kind === "path") {
+			executable = await fileOrSymlinkFromManifestTemplate(
+				manifest.executable.value,
+				dependencies,
+			).then(resolveFile);
+		} else if (manifest.executable.kind === "address") {
+			executable = wrapper;
+		} else {
+			throw new Error("expected a wrapper with an executable file");
+		}
+
+		// Get the interpreter and the preloads.
 		const loader = await fileOrSymlinkFromManifestTemplate(
 			interpreter.path,
-			references,
+			dependencies,
 		).then(resolveFile);
 		const preloads = await Promise.all(
 			(interpreter.preloads ?? []).map((preload) =>
-				fileOrSymlinkFromManifestTemplate(preload, references).then(
+				fileOrSymlinkFromManifestTemplate(preload, dependencies).then(
 					resolveFile,
 				),
 			),
@@ -1008,7 +1034,7 @@ export namespace wrap {
 			(interpreter.libraryPaths ?? []).map(
 				async (libraryPath) =>
 					({
-						path: await templateFromManifestTemplate(libraryPath, references),
+						path: await templateFromManifestTemplate(libraryPath, dependencies),
 						preserve: true,
 					}) as const,
 			),
@@ -1029,54 +1055,70 @@ export namespace wrap {
 			);
 		}
 
-		// Wrap a copy of the executable with copies of the interpreter, the preloads, and the libraries.
-		const args = await Promise.all(
-			(manifest.args ?? []).map((arg) =>
-				templateFromManifestTemplate(arg, references),
-			),
-		);
-		const env = await wrap.envObjectFromManifestEnv(manifest.env, references);
-		const interpreterArgs = await Promise.all(
-			(interpreter.args ?? []).map((arg) =>
-				templateFromManifestTemplate(arg, references),
-			),
-		);
-		const interpreterArg = {
-			args: interpreterArgs,
-			executable: await withoutDependencies(loader),
-			libraryPaths: libraryDirectories,
-			preloads: await Promise.all(preloads.map(withoutDependencies)),
+		// Create the manifest with copies of the executable, the interpreter, the preloads, and the libraries.
+		const copies: ManifestReferences = new Map();
+		const template = async (
+			artifact: tg.Artifact,
+		): Promise<wrap.Manifest.Template> => {
+			await artifact.store();
+			copies.set(artifact.id, artifact);
+			return { components: [{ kind: "artifact", value: artifact.id }] };
 		};
-		const output = await wrap({
-			args,
-			env,
-			executable: await withoutDependencies(executable),
-			interpreter:
-				interpreter.kind === "ld-linux"
-					? { ...interpreterArg, kind: "ld-linux" }
-					: { ...interpreterArg, kind: "ld-musl" },
-			libraryPathStrategy: "none",
-		});
+		const runtimeManifest: wrap.Manifest = {
+			...manifest,
+			executable:
+				manifest.executable.kind === "path"
+					? {
+							kind: "path",
+							value: await template(await withoutDependencies(executable)),
+						}
+					: manifest.executable,
+			interpreter: {
+				...interpreter,
+				libraryPaths: await Promise.all(libraryDirectories.map(template)),
+				path: await template(await withoutDependencies(loader)),
+				preloads: await Promise.all(
+					preloads.map(async (preload) =>
+						template(await withoutDependencies(preload)),
+					),
+				),
+			},
+		};
 
-		// Keep only the dependencies that the new manifest references.
-		const outputManifest = await wrap.Manifest.read(output);
-		tg.assert(outputManifest !== undefined);
-		const ids = new Set(
-			[...manifestDependencies(outputManifest)].map((object) => object.id),
-		);
-		const dependencies: { [reference: string]: tg.Referent<tg.Object> } = {};
-		for (const object of await output.dependencyObjects) {
-			if (ids.has(object.id)) {
-				dependencies[object.id] = { node: object, options: {} };
-			}
+		// Collect the objects that the manifest references.
+		const references: ManifestReferences = new Map();
+		for (const object of manifestDependencies(runtimeManifest)) {
+			const reference = copies.get(object.id) ?? dependencies.get(object.id);
+			tg.assert(
+				reference !== undefined,
+				`the wrapper does not depend on ${object.id}`,
+			);
+			references.set(object.id, reference);
 		}
-		const file = await tg.file({
-			contents: await output.contents,
-			dependencies,
-			executable: true,
-		});
 
-		return file;
+		// Write the manifest to a copy of the embedding executable without its dependencies, or to the default wrapper.
+		let binary: tg.File;
+		if (manifest.executable.kind === "address") {
+			binary = await withoutDependencies(wrapper);
+		} else {
+			const metadata = await std.file.executableMetadata(executable);
+			tg.assert(metadata.format === "elf", "expected an ELF executable");
+			const host = std.sdk.canonicalTriple(
+				std.triple.fromComponents({ arch: metadata.arch, os: "linux" }),
+			);
+			const build = bootstrap.toolchainTriple(host);
+			binary = await tg
+				.build(workspace.wrapper, { build, host })
+				.named("default wrapper")
+				.then(tg.File.expect);
+		}
+		const output = await wrap.Manifest.write(
+			binary,
+			runtimeManifest,
+			references,
+		);
+
+		return output;
 	}
 
 	export namespace Manifest {

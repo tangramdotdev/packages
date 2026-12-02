@@ -77,7 +77,7 @@ export async function build(...args: tg.Args<Arg>) {
 	return addCaCertificatesDependency(output, caCertificates);
 }
 
-/** Libcurl records the path of its CA bundle only as a string, so nothing makes the certificates directory a dependency of the output. Add the directory as a dependency of the shared library and the curl executable so that the bundle is present wherever they run. Binaries that link the static library also embed the path as a string, and this function cannot cover them. */
+/** Libcurl records the path of its CA bundle only as a string, so nothing makes the certificates directory a dependency of the output. Add the directory as a dependency of the shared library, and name the bundle in the curl executable's wrapper so that curl finds it wherever it runs. Binaries that link the static library also embed the path as a string, and this function cannot cover them. */
 async function addCaCertificatesDependency(
 	output: tg.Directory,
 	caCertificates: tg.Directory,
@@ -101,12 +101,15 @@ async function addCaCertificatesDependency(
 		}
 	}
 
-	// The curl executable is a wrapper that references the library directory as it was before the replacement above, so it needs the dependency as well.
+	// Give the curl executable the bundle through its wrapper, which resolves the certificates in whichever store it runs from, because the path that libcurl records is the path in the build's sandbox.
 	const curl = await output.tryGet("bin/curl");
 	if (curl instanceof tg.File) {
-		replacements["bin/curl"] = tg.file(curl, {
-			executable: await curl.executable,
-			dependencies,
+		replacements["bin/curl"] = std.wrap(curl, {
+			env: {
+				CURL_CA_BUNDLE: tg.Mutation.setIfUnset(
+					tg`${caCertificates}/ca-bundle.crt`,
+				),
+			},
 		});
 	}
 
@@ -119,23 +122,11 @@ async function addCaCertificatesDependency(
 
 export default build;
 
-/** Build a `bin` directory with the curl executable, which depends only on the files that it loads at run time and the certificates that it reads, so that a bundle or an image of it does not hold the toolchain that built it. */
+/** Build a `bin` directory with the curl executable, which depends only on the files that it loads at run time and the certificates that its wrapper names, so that a bundle or an image of it does not hold the toolchain that built it. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const output = await build({ sdk: { embedWrapper: false } }, ...args);
-	const directory = await std.wrap.runtimeBin(output, ["curl"]);
+	const directory = await std.wrap.runtimeBin(await build(...args));
 
-	// Keep the certificates, which curl names only in a string.
-	const caCertificates = await std.caCertificates();
-	await caCertificates.store();
-	const curl = await directory.get("bin/curl").then(tg.File.expect);
-	const withCertificates = await tg.directory(directory, {
-		"bin/curl": tg.file(curl, {
-			dependencies: { [caCertificates.id]: caCertificates },
-			executable: true,
-		}),
-	});
-
-	return withCertificates;
+	return directory;
 }
 
 export async function test() {
