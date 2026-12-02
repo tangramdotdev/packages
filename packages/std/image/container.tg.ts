@@ -36,7 +36,7 @@ export type ArgObject = {
 	/** The image should target a specific system. If not provided, will detect the host. */
 	system?: string | null;
 
-	/** Copy each wrapper in the layers and the entrypoint with `std.wrap.runtime`, so that it depends only on the files that it loads at run time and the image does not hold the toolchains that built it. Default: true. */
+	/** Trim ELF wrappers in the image to their declared dependencies. Enable this when the programs do not load additional plugins from the wrapper's library paths. */
 	runtime?: boolean | null;
 
 	/** Set user and group ID - this user will be set as the default user for the container */
@@ -215,7 +215,7 @@ export async function image(...args: tg.Args<Arg>): Promise<tg.File> {
 		labels,
 		layerCompression: layerCompression_,
 		layers: layers_ = [],
-		runtime: runtime_,
+		runtime,
 		system: system_,
 		user,
 		users,
@@ -239,7 +239,6 @@ export async function image(...args: tg.Args<Arg>): Promise<tg.File> {
 	const hasWrappedEnv = Object.keys(env).length > 0;
 
 	// Fill in defaults.
-	const runtime = runtime_ ?? true;
 	const system = std.triple.archAndOs(system_ ?? std.triple.host());
 	const layerCompression =
 		format === "docker" ? undefined : (layerCompression_ ?? "zst");
@@ -334,6 +333,9 @@ export async function image(...args: tg.Args<Arg>): Promise<tg.File> {
 				env,
 			},
 		);
+		if (runtime) {
+			envEntrypoint = await std.wrap.tryRuntime(envEntrypoint);
+		}
 		layers.push(
 			await layer(
 				await tg.directory({ entrypoint: envEntrypoint }),

@@ -948,19 +948,34 @@ export namespace wrap {
 		return await getNeededLibraries(wrappedExecutableFile);
 	}
 
-	/** Create a `bin` directory with the entries of a package's `bin` directory, or only the named ones, with each wrapper copied by `tryRuntime` and every other entry kept as it is. */
+	/** Copy the selected commands from a package's `bin` directory, trimming eligible wrappers and including the targets of aliases. */
 	export async function runtimeBin(
 		output: tg.Directory,
 		names?: Array<string>,
 	): Promise<tg.Directory> {
 		const bin = await output.get("bin").then(tg.Directory.expect);
-		const entries: Record<string, tg.Artifact> = {};
-		for await (const [name, entry] of bin) {
-			if (names !== undefined && !names.includes(name)) {
-				continue;
+		const entries = Object.fromEntries(
+			Object.entries(await bin.entries).filter(
+				([name]) => names === undefined || names.includes(name),
+			),
+		);
+		for (const [name, entry] of Object.entries(entries)) {
+			let target = entry;
+			if (entry instanceof tg.Symlink) {
+				const path = await entry.path;
+				// Keep absolute links and aliases whose sibling target is also included.
+				if (
+					path !== null &&
+					(await entry.artifact) === null &&
+					(path.startsWith("/") ||
+						Object.hasOwn(entries, path.replace(/^(?:\.\/)+/, "")))
+				) {
+					continue;
+				}
+				target = await output.get(`bin/${name}`);
 			}
 			entries[name] =
-				entry instanceof tg.File ? await tryRuntime(entry) : entry;
+				target instanceof tg.File ? await tryRuntime(target) : target;
 		}
 		const directory = await tg.directory({ bin: entries });
 
@@ -989,7 +1004,7 @@ export namespace wrap {
 		return output;
 	}
 
-	/** Copy a wrapper so that it depends only on the files that its executable loads at run time. The interpreter, the preloads, and each library that the executable loads are copied without their dependencies, and each library is placed in a directory of its own. A library that the linker produced records the whole directories that it was linked against as dependencies, and a wrapper records the directories that the linker searched, so without this a bundle or an image of the wrapper holds whole toolchains. A wrapper that embeds its executable keeps it, with the new manifest written in place of the old one. */
+	/** Narrow an ELF wrapper's library paths to the libraries required by the executable, loader, and preloads. Keep their declared runtime dependencies and the original wrapper binary. */
 	export async function runtime(wrapper: tg.File): Promise<tg.File> {
 		// Read the manifest, and find its references among the wrapper's dependencies, which carry their authorization.
 		const manifest = await wrap.Manifest.read(wrapper);
@@ -1029,7 +1044,7 @@ export namespace wrap {
 			),
 		);
 
-		// Find each library that the executable loads, transitively, in the wrapper's library paths.
+		// Find the libraries needed by every object that the wrapper loads at startup.
 		const libraryPaths = await Promise.all(
 			(interpreter.libraryPaths ?? []).map(
 				async (libraryPath) =>
@@ -1041,7 +1056,7 @@ export namespace wrap {
 		);
 		const libraryPathSet = await createLibraryPathSet(libraryPaths);
 		const neededLibraries = await findTransitiveNeededLibraries(
-			executable,
+			[executable, loader, ...preloads],
 			libraryPathSet,
 		);
 		const libraryDirectories: Array<tg.Directory> = [];
@@ -1051,7 +1066,7 @@ export namespace wrap {
 				.then((directory) => directory.get(name))
 				.then(tg.File.expect);
 			libraryDirectories.push(
-				await tg.directory({ [name]: await withoutDependencies(library) }),
+				await tg.directory({ [name]: await runtimeFile(library) }),
 			);
 		}
 
@@ -1070,16 +1085,16 @@ export namespace wrap {
 				manifest.executable.kind === "path"
 					? {
 							kind: "path",
-							value: await template(await withoutDependencies(executable)),
+							value: await template(await runtimeFile(executable)),
 						}
 					: manifest.executable,
 			interpreter: {
 				...interpreter,
 				libraryPaths: await Promise.all(libraryDirectories.map(template)),
-				path: await template(await withoutDependencies(loader)),
+				path: await template(await runtimeFile(loader)),
 				preloads: await Promise.all(
 					preloads.map(async (preload) =>
-						template(await withoutDependencies(preload)),
+						template(await runtimeFile(preload)),
 					),
 				),
 			},
@@ -1096,27 +1111,23 @@ export namespace wrap {
 			references.set(object.id, reference);
 		}
 
-		// Write the manifest to a copy of the embedding executable without its dependencies, or to the default wrapper.
-		let binary: tg.File;
-		if (manifest.executable.kind === "address") {
-			binary = await withoutDependencies(wrapper);
-		} else {
-			const metadata = await std.file.executableMetadata(executable);
-			tg.assert(metadata.format === "elf", "expected an ELF executable");
-			const host = std.sdk.canonicalTriple(
-				std.triple.fromComponents({ arch: metadata.arch, os: "linux" }),
-			);
-			const build = bootstrap.toolchainTriple(host);
-			binary = await tg
-				.build(workspace.wrapper, { build, host })
-				.named("default wrapper")
-				.then(tg.File.expect);
-		}
-		const output = await wrap.Manifest.write(
+		// Replace the manifest in the target's existing binary and retain its other declared dependencies.
+		const binary = await tg.file({
+			contents: wrapper.contents,
+			executable: true,
+		});
+		const rewritten = await wrap.Manifest.write(
 			binary,
 			runtimeManifest,
 			references,
 		);
+		const original = new Set<string>(
+			[...manifestDependencies(manifest)].map((object) => object.id),
+		);
+		const output = await tg.file(rewritten, {
+			dependencies: await runtimeDependencies(wrapper, original),
+			executable: true,
+		});
 
 		return output;
 	}
@@ -2005,7 +2016,7 @@ async function optimizeLibraryPaths(
 	// Find any transitively needed libraries in the set and record their location.
 	const neededLibraries = executable
 		? await findTransitiveNeededLibraries(
-				executable,
+				[executable],
 				libraryPathSet,
 				getNeededLibrariesForFile,
 			)
@@ -2219,14 +2230,14 @@ async function tryTemplateToDirWithSubpath(
 }
 
 async function findTransitiveNeededLibraries<T extends DirWithSubpath>(
-	executable: tg.File,
+	roots: Array<tg.File>,
 	libraryPaths: Set<T>,
 	getNeededLibrariesForFile: (
 		file: tg.File,
 	) => Promise<Array<string>> = getNeededLibraries,
 ): Promise<Map<string, T | undefined>> {
 	const neededLibraries = new Map<string, T | undefined>();
-	const files = [executable];
+	const files = [...roots];
 	const visited = new Set<tg.File.Id>();
 	while (files.length > 0) {
 		const file = files.shift();
@@ -3841,18 +3852,23 @@ export async function testPreservedLibraryPaths() {
 
 export async function testTransitiveNeededLibraries() {
 	const executable = await tg.file("executable");
+	const preload = await tg.file("preload");
+	const helper = await tg.file("helper");
 	const direct = await tg.file("direct");
 	const transitive = await tg.file("transitive");
 	const libraryPath = await tg.directory({
+		"libhelper.so": helper,
 		"libdirect.so": direct,
 		"libtransitive.so": transitive,
 	});
 	const neededLibraries = await findTransitiveNeededLibraries(
-		executable,
+		[executable, preload],
 		new Set([{ dir: libraryPath }]),
 		async (file) => {
 			if (file.id === executable.id) {
 				return ["libdirect.so"];
+			} else if (file.id === preload.id) {
+				return ["libhelper.so"];
 			} else if (file.id === direct.id) {
 				return ["libtransitive.so"];
 			} else {
@@ -3862,7 +3878,87 @@ export async function testTransitiveNeededLibraries() {
 	);
 
 	tg.assert(neededLibraries.get("libdirect.so") !== undefined);
+	tg.assert(neededLibraries.get("libhelper.so") !== undefined);
 	tg.assert(neededLibraries.get("libtransitive.so") !== undefined);
+
+	return true;
+}
+
+export async function testRuntimeBin() {
+	const program = await tg.file(":", { executable: true });
+	const pkg = await tg.directory({
+		bin: {
+			alias: tg.symlink("./command"),
+			command: tg.symlink("../libexec/program"),
+		},
+		"libexec/program": program,
+	});
+
+	const all = await wrap.runtimeBin(pkg);
+	const bin = await all.get("bin").then(tg.Directory.expect);
+	tg.assert((await bin.entries).alias instanceof tg.Symlink);
+	tg.assert((await all.get("bin/alias")).id === program.id);
+	const selected = await wrap.runtimeBin(pkg, ["alias"]);
+	tg.assert((await selected.get("bin/alias")).id === program.id);
+	tg.assert((await selected.tryGet("bin/command")) === null);
+
+	return true;
+}
+
+export async function testRuntimeLibraryDependencies() {
+	const data = await tg.directory({ charset: tg.file("character map") });
+	const search = await tg.directory({ "libunused.a": tg.file("archive") });
+	const library = await tg.file("library", {
+		dependencies: {
+			[data.id]: data,
+			[search.id]: { node: search, options: { name: "tgld-library-path" } },
+		},
+	});
+	const trimmed = await runtimeFile(library);
+	const dependencies = await trimmed.dependencies;
+	tg.assert(dependencies[data.id]?.node?.id === data.id);
+	tg.assert(dependencies[search.id] === undefined);
+
+	return true;
+}
+
+export async function testRuntimePreload() {
+	const host = bootstrap.toolchainTriple();
+	if (std.triple.os(host) !== "linux") {
+		console.log("skipped wrap.tg.ts#testRuntimePreload: requires Linux");
+		return null;
+	}
+	const buildToolchain = await bootstrap.sdk.env(host);
+	const files = await std
+		.build(std.shBootstrap`
+			mkdir -p ${tg.output}/lib
+			echo 'int answer(void) { return 42; }' > helper.c
+			cc -shared -fPIC helper.c -o ${tg.output}/lib/libhelper.so
+			cat > preload.c <<'EOF'
+			#include <stdio.h>
+			extern int answer(void);
+			__attribute__((constructor)) static void report(void) { printf("%d\\n", answer()); }
+EOF
+			cc -shared -fPIC preload.c -L${tg.output}/lib -lhelper -o ${tg.output}/preload.so
+			echo 'int main(void) { return 0; }' > main.c
+			cc main.c -o ${tg.output}/main
+		`)
+		.env(buildToolchain)
+		.then(tg.Directory.expect);
+	const libraryPath = await files.get("lib").then(tg.Directory.expect);
+	const preload = await files.get("preload.so").then(tg.File.expect);
+	const program = await files.get("main").then(tg.File.expect);
+	const wrapper = await wrap(program, {
+		host,
+		buildToolchain,
+		libraryPaths: [{ path: libraryPath, preserve: true }],
+		preloads: [preload],
+	});
+	const runtime = await wrap.runtime(wrapper);
+	const output = await std
+		.build(std.shBootstrap`${runtime} > ${tg.output}`)
+		.then(tg.File.expect);
+	tg.assert((await output.text) === "42\n");
 
 	return true;
 }
@@ -4416,10 +4512,20 @@ async function resolveFile(artifact: tg.File | tg.Symlink): Promise<tg.File> {
 	return tg.File.expect(resolved);
 }
 
-/** Copy a file without its dependencies. */
-async function withoutDependencies(file: tg.File): Promise<tg.File> {
+/** Keep a file's runtime dependencies, including unmarked dependencies from older linkers. */
+async function runtimeDependencies(file: tg.File, replaced?: Set<string>) {
+	const dependencies = Object.entries(await file.dependencies).filter(
+		([key, dependency]) =>
+			!replaced?.has(key) && dependency?.options?.name !== "tgld-library-path",
+	);
+	return Object.fromEntries(dependencies);
+}
+
+/** Remove the linker's search directories from a file. */
+async function runtimeFile(file: tg.File): Promise<tg.File> {
 	const output = await tg.file({
 		contents: await file.contents,
+		dependencies: await runtimeDependencies(file),
 		executable: await file.executable,
 	});
 

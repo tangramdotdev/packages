@@ -37,6 +37,12 @@ export async function detectExecutableKind(
 	file: tg.File,
 ): Promise<ExecutableKind> {
 	const bytes = await file.read({ length: 4 });
+	if (bytes[0] === 0x23 && bytes[1] === 0x21) {
+		return "shebang";
+	}
+	if (bytes.length < 4) {
+		return "unknown";
+	}
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	const magic = view.getUint32(0, false);
 	switch (magic) {
@@ -53,9 +59,6 @@ export async function detectExecutableKind(
 		case 0xcffaedfe: {
 			return "mach-o";
 		}
-	}
-	if ((magic & 0xffff0000) === 0x23210000) {
-		return "shebang";
 	}
 	return "unknown";
 }
