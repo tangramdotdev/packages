@@ -832,7 +832,7 @@ macro_rules! impl_elf {
 
 				// Update existing sections.
 				for chunk in section_table.chunks_exact_mut(size_of::<paste! {[<$elf _Shdr>]}>()) {
-					let header = paste! {[<$elf _Shdr>]::mut_from_bytes(chunk)}
+					let mut header = paste! {[<$elf _Shdr>]::read_from_bytes(chunk)}
 						.expect("expected a section header");
 					let name = CStr::from_bytes_until_nul(
 						&string_table[usize::try_from(header.sh_name).unwrap()..],
@@ -842,6 +842,7 @@ macro_rules! impl_elf {
 						let old_size = isize::try_from(header.sh_size).unwrap();
 						let new_size = old_size + diff;
 						header.sh_size = new_size.try_into().unwrap();
+						chunk.copy_from_slice(header.as_bytes());
 						break;
 					}
 				}

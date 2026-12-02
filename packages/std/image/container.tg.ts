@@ -36,6 +36,9 @@ export type ArgObject = {
 	/** The image should target a specific system. If not provided, will detect the host. */
 	system?: string | null;
 
+	/** Trim ELF wrappers in the image to their declared dependencies. Enable this when the programs do not load additional plugins from the wrapper's library paths. */
+	runtime?: boolean | null;
+
 	/** Set user and group ID - this user will be set as the default user for the container */
 	user?: string | null;
 
@@ -161,6 +164,9 @@ export async function image(...args: tg.Args<Arg>): Promise<tg.File> {
 				if ("layers" in arg && arg.layers !== undefined) {
 					object.layers = arg.layers;
 				}
+				if ("runtime" in arg && arg.runtime !== undefined) {
+					object.runtime = arg.runtime;
+				}
 				if ("system" in arg && arg.system !== undefined) {
 					object.system = arg.system;
 				}
@@ -190,6 +196,7 @@ export async function image(...args: tg.Args<Arg>): Promise<tg.File> {
 			labels: "set",
 			layerCompression: "set",
 			layers: "append",
+			runtime: "set",
 			system: "set",
 			user: "set",
 			users: "append",
@@ -208,6 +215,7 @@ export async function image(...args: tg.Args<Arg>): Promise<tg.File> {
 		labels,
 		layerCompression: layerCompression_,
 		layers: layers_ = [],
+		runtime,
 		system: system_,
 		user,
 		users,
@@ -283,6 +291,11 @@ export async function image(...args: tg.Args<Arg>): Promise<tg.File> {
 		}
 	}
 
+	// Copy the entrypoint with only the files that it loads at run time.
+	if (runtime && entrypointArtifact !== undefined) {
+		entrypointArtifact = await std.wrap.tryRuntime(entrypointArtifact);
+	}
+
 	// Verify that the arguments supplied are correct.
 	tg.assert(
 		(layers_ ?? []).length > 0 || entrypointArtifact !== undefined,
@@ -293,6 +306,9 @@ export async function image(...args: tg.Args<Arg>): Promise<tg.File> {
 	// We will always have a rootfs and an entrypoint, we need to determine appropriate values based on the combined args.
 	const layers: Array<Layer> = [];
 	for (let layerDir of layers_ ?? []) {
+		if (runtime) {
+			layerDir = await runtimeDirectory(layerDir);
+		}
 		layers.push(await layer(layerDir, layerCompression));
 	}
 	if (entrypointArtifact) {
@@ -317,6 +333,9 @@ export async function image(...args: tg.Args<Arg>): Promise<tg.File> {
 				env,
 			},
 		);
+		if (runtime) {
+			envEntrypoint = await std.wrap.tryRuntime(envEntrypoint);
+		}
 		layers.push(
 			await layer(
 				await tg.directory({ entrypoint: envEntrypoint }),
@@ -755,4 +774,23 @@ export namespace MediaTypeV1 {
 		"application/vnd.oci.image.layer.nondistributable.v1.tar+gzip";
 	export const imageLayerNondistributableTarZstd =
 		"application/vnd.oci.image.layer.nondistributable.v1.tar+zstd";
+}
+
+/** Copy each wrapper in a directory with `std.wrap.runtime`. */
+async function runtimeDirectory(
+	directory: tg.Directory,
+): Promise<tg.Directory> {
+	const entries: Record<string, tg.Artifact> = {};
+	for await (const [name, artifact] of directory) {
+		if (artifact instanceof tg.Directory) {
+			entries[name] = await runtimeDirectory(artifact);
+		} else if (artifact instanceof tg.File) {
+			entries[name] = await std.wrap.tryRuntime(artifact);
+		} else {
+			entries[name] = artifact;
+		}
+	}
+	const output = await tg.directory(entries);
+
+	return output;
 }

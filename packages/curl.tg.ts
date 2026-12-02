@@ -7,7 +7,7 @@ import * as std from "std" with { source: "./std" };
 import { $ } from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "build", "runtime"] },
 	homepage: "https://curl.se/",
 	license: "MIT",
 	name: "curl",
@@ -77,7 +77,7 @@ export async function build(...args: tg.Args<Arg>) {
 	return addCaCertificatesDependency(output, caCertificates);
 }
 
-/** Libcurl records the path of its CA bundle only as a string, so nothing makes the certificates directory a dependency of the output. Add the directory as a dependency of the shared library and the curl executable so that the bundle is present wherever they run. Binaries that link the static library also embed the path as a string, and this function cannot cover them. */
+/** Libcurl records the path of its CA bundle only as a string, so nothing makes the certificates directory a dependency of the output. Add the directory as a dependency of the shared library, and name the bundle in the curl executable's wrapper so that curl finds it wherever it runs. Binaries that link the static library also embed the path as a string, and this function cannot cover them. */
 async function addCaCertificatesDependency(
 	output: tg.Directory,
 	caCertificates: tg.Directory,
@@ -101,12 +101,15 @@ async function addCaCertificatesDependency(
 		}
 	}
 
-	// The curl executable is a wrapper that references the library directory as it was before the replacement above, so it needs the dependency as well.
+	// Give the curl executable the bundle through its wrapper, which resolves the certificates in whichever store it runs from, because the path that libcurl records is the path in the build's sandbox.
 	const curl = await output.tryGet("bin/curl");
 	if (curl instanceof tg.File) {
-		replacements["bin/curl"] = tg.file(curl, {
-			executable: await curl.executable,
-			dependencies,
+		replacements["bin/curl"] = std.wrap(curl, {
+			env: {
+				CURL_CA_BUNDLE: tg.Mutation.setIfUnset(
+					tg`${caCertificates}/ca-bundle.crt`,
+				),
+			},
 		});
 	}
 
@@ -118,6 +121,13 @@ async function addCaCertificatesDependency(
 }
 
 export default build;
+
+/** Build a `bin` directory with the curl executable, which depends only on the files that it loads at run time and the certificates that its wrapper names, so that a bundle or an image of it does not hold the toolchain that built it. */
+export async function runtime(...args: tg.Args<Arg>) {
+	const directory = await std.wrap.runtimeBin(await build(...args));
+
+	return directory;
+}
 
 export async function test() {
 	const os = std.triple.os(std.triple.host());
@@ -162,5 +172,15 @@ export async function test() {
 		.then((f) => f.text);
 	tg.assert(tangramContents.length > 0);
 	tg.assert(tangramContents.startsWith("<!DOCTYPE html>"));
+
+	// Check that the runtime executable downloads via HTTPS with only its own dependencies.
+	const runtimeOutput =
+		await $`${runtime()}/bin/curl -o ${tg.output} https://www.tangram.dev`
+			.checksum("sha256:any")
+			.network(true)
+			.then(tg.File.expect);
+	const runtimeContents = await runtimeOutput.text;
+	tg.assert(runtimeContents.startsWith("<!DOCTYPE html>"));
+
 	return true;
 }
