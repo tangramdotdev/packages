@@ -4,7 +4,7 @@ import * as std from "std" with { source: "./std" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build"],
+		exports: ["default", "build", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://www.netfilter.org/projects/iptables/",
@@ -75,7 +75,24 @@ export async function build(...args: tg.Args<Arg>) {
 
 export default build;
 
+/** Build a `bin` directory with the xtables executables and the iptables and ip6tables commands, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
+export async function runtime(...args: tg.Args<Arg>) {
+	const output = await build({ sdk: { embedWrapper: false } }, ...args);
+	const directory = await std.wrap.runtimeBin(output, [
+		"xtables-legacy-multi",
+		"xtables-nft-multi",
+		...["iptables", "ip6tables"].flatMap((name) =>
+			["", "-legacy", "-nft"].flatMap((backend) =>
+				["", "-restore", "-save"].map((suffix) => `${name}${backend}${suffix}`),
+			),
+		),
+	]);
+
+	return directory;
+}
+
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
+	await std.assert.pkg(runtime, { binaries: spec.binaries ?? [] });
 	return await std.assert.pkg(build, spec);
 }
