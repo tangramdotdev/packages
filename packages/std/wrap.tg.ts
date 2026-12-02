@@ -948,6 +948,26 @@ export namespace wrap {
 		return await getNeededLibraries(wrappedExecutableFile);
 	}
 
+	/** Create a `bin` directory with the named entries of a package's `bin` directory, with each wrapper copied by `runtime` and each symlink kept as it is. Build the package with `sdk: { embedWrapper: false }`. */
+	export async function runtimeBin(
+		output: tg.Directory,
+		names: Array<string>,
+	): Promise<tg.Directory> {
+		const bin = await output.get("bin").then(tg.Directory.expect);
+		const entries: Record<string, tg.Artifact> = {};
+		for (const name of names) {
+			const entry = await bin.get(name);
+			if (entry instanceof tg.Symlink) {
+				entries[name] = entry;
+			} else {
+				entries[name] = await runtime(tg.File.expect(entry));
+			}
+		}
+		const directory = await tg.directory({ bin: entries });
+
+		return directory;
+	}
+
 	/** Copy a wrapper so that it depends only on the files that its executable loads at run time. The executable, its interpreter, its preloads, and each library that it loads are copied without their dependencies, and each library is placed in a directory of its own. A library that the linker produced records the whole directories that it was linked against as dependencies, and a wrapper records the directories that the linker searched, so without this a bundle or an image of the wrapper holds whole toolchains. The wrapper must refer to its executable by path, as a wrapper that the SDK builds with `embedWrapper: false` does. */
 	export async function runtime(wrapper: tg.File): Promise<tg.File> {
 		// Read the manifest, and find its references among the wrapper's dependencies.

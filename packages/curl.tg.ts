@@ -119,21 +119,23 @@ async function addCaCertificatesDependency(
 
 export default build;
 
-/** Build the curl executable with only the files that it loads at run time and the certificates that it reads, so that a bundle or an image of it does not hold the toolchain that built it. */
+/** Build a `bin` directory with the curl executable, which depends only on the files that it loads at run time and the certificates that it reads, so that a bundle or an image of it does not hold the toolchain that built it. */
 export async function runtime(...args: tg.Args<Arg>) {
 	const output = await build({ sdk: { embedWrapper: false } }, ...args);
-	const curl = await output.get("bin/curl").then(tg.File.expect);
-	const wrapper = await std.wrap.runtime(curl);
+	const directory = await std.wrap.runtimeBin(output, ["curl"]);
 
 	// Keep the certificates, which curl names only in a string.
 	const caCertificates = await std.caCertificates();
 	await caCertificates.store();
-	const file = await tg.file(wrapper, {
-		dependencies: { [caCertificates.id]: caCertificates },
-		executable: true,
+	const curl = await directory.get("bin/curl").then(tg.File.expect);
+	const withCertificates = await tg.directory(directory, {
+		"bin/curl": tg.file(curl, {
+			dependencies: { [caCertificates.id]: caCertificates },
+			executable: true,
+		}),
 	});
 
-	return file;
+	return withCertificates;
 }
 
 export async function test() {
@@ -182,7 +184,7 @@ export async function test() {
 
 	// Check that the runtime executable downloads via HTTPS with only its own dependencies.
 	const runtimeOutput =
-		await $`${runtime()} -o ${tg.output} https://www.tangram.dev`
+		await $`${runtime()}/bin/curl -o ${tg.output} https://www.tangram.dev`
 			.checksum("sha256:any")
 			.network(true)
 			.then(tg.File.expect);
