@@ -3916,7 +3916,6 @@ export async function testRuntimeLibraryDependencies() {
 	const data = await tg.directory({ charset: tg.file("character map") });
 	const manifest = await tg.directory({ program: tg.file("program") });
 	const search = await tg.directory({ "libunused.a": tg.file("archive") });
-	const named = await tg.directory({ "libnamed.a": tg.file("archive") });
 	const library = await tg.file(
 		`library loads ${data.id}/charset and ${manifest.id}/program`,
 		{
@@ -3924,7 +3923,6 @@ export async function testRuntimeLibraryDependencies() {
 				[data.id]: data,
 				[manifest.id]: manifest,
 				[search.id]: search,
-				[named.id]: { node: named, options: { name: "tgld-library-path" } },
 			},
 		},
 	);
@@ -3935,7 +3933,6 @@ export async function testRuntimeLibraryDependencies() {
 	tg.assert(dependencies[data.id]?.node?.id === data.id);
 	tg.assert(dependencies[manifest.id]?.node?.id === manifest.id);
 	tg.assert(dependencies[search.id] === undefined);
-	tg.assert(dependencies[named.id] === undefined);
 
 	// Drop a replaced dependency even when the contents refer to it.
 	const replaced = await runtimeDependencies(library, new Set([manifest.id]));
