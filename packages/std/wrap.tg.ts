@@ -1059,8 +1059,15 @@ export namespace wrap {
 			[executable, loader, ...preloads],
 			libraryPathSet,
 		);
+		const loaderMetadata = await std.file.tryExecutableMetadata(loader);
+		const loaderName =
+			loaderMetadata?.format === "elf" ? loaderMetadata.soname : undefined;
 		const libraryDirectories: Array<tg.Directory> = [];
 		for (const [name, referent] of neededLibraries) {
+			// Skip the loader, which provides itself under its soname, also when its file has another name.
+			if (referent === undefined && name === loaderName) {
+				continue;
+			}
 			tg.assert(referent !== undefined, `could not find the library ${name}`);
 			const library = await getInner(referent)
 				.then((directory) => directory.get(name))

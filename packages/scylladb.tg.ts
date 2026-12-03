@@ -51,15 +51,21 @@ export async function build(...args: tg.Args<Arg>) {
 		.get("libexec/iotune")
 		.then(tg.File.expect);
 
+	// Load the binaries with the bundled ld.so, because the bundled libc does not work with another version's loader.
+	const ldso = await libDir.get("ld.so").then(tg.File.expect);
+	const interpreter = { kind: "ld-linux" as const, executable: ldso };
 	const scylla = await std.wrap(scyllaBinary, {
+		interpreter,
 		libraryPaths: [libDir],
 	});
 	const iotune = await std.wrap(iotuneBinary, {
+		interpreter,
 		libraryPaths: [libDir],
 	});
 	const nodetool = await std.wrap(scyllaBinary, {
-		libraryPaths: [libDir],
 		args: ["nodetool"],
+		interpreter,
+		libraryPaths: [libDir],
 	});
 	const libexec = tg.directory({
 		scylla,
