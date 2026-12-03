@@ -145,6 +145,7 @@ const testTiers: Record<string, Tier> = {
 	"sdk/proxy.tg.ts#testCrossGccLdProxy": "extended",
 	"sdk/proxy.tg.ts#testDarwinCrossCompileOnly": "extended",
 	"sdk/proxy.tg.ts#testDarwinToLinuxLdProxy": "extended",
+	"sdk/proxy.tg.ts#testGconvPath": "sdk",
 	"wrap.tg.ts#testBasicCross": "extended",
 	"wrap.tg.ts#testLdLibraryPathPreservedThroughNestedWrapping": "sdk",
 	"wrap.tg.ts#testLoadThroughEnvLdLibraryPath": "sdk",

@@ -1189,7 +1189,7 @@ export namespace sdk {
 		return true;
 	}
 
-	/** Assert that glibc's iconv can perform a real charset conversion with no `GCONV_PATH` set, proving the module path compiled into libc resolves. */
+	/** Assert that glibc's iconv can perform a real charset conversion with a `GCONV_PATH` that has no modules, proving the module path compiled into libc resolves. The wrapper sets `GCONV_PATH` only when it is unset, and glibc searches its compiled-in path after it. */
 	export async function assertIconv(sdkEnv: std.env.Arg, host: string) {
 		const testProgram = tg.file`
 			#include <stdio.h>
@@ -1218,7 +1218,7 @@ export namespace sdk {
 			.build(std.shBootstrap`echo "testing iconv"
 				set -x
 				cc -xc ${testProgram} -o iconv-test
-				unset GCONV_PATH
+				export GCONV_PATH=/nonexistent
 				./iconv-test > ${tg.output}`)
 			.env(sdkEnv)
 			.host(std.triple.archAndOs(host))
