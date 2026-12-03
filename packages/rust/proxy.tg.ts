@@ -655,14 +655,10 @@ export async function testIndirectWorkspaceDependency() {
 
 /** Per-spawn observability from the wrapper's `proxy_complete` line. The three
  * timings split an invocation into preparation, the spawn itself, and
- * materialization; a failed compile reports `materialize_ms=0`. `closure` is
- * how the `-L dependency=` snapshot was bounded: `stems` from sidecars,
- * `packages` from `Cargo.lock`, `all` when neither could be proven, or `units`
- * when Cargo's new build-dir layout passes one directory per reachable unit. */
+ * materialization; a failed compile reports `materialize_ms=0`. */
 export type RustcStats = {
 	crate_name: string;
 	cached: boolean;
-	closure: "stems" | "packages" | "all" | "units";
 	prepare_ms: number;
 	elapsed_ms: number;
 	materialize_ms: number;
@@ -685,7 +681,6 @@ export async function parseStats(
 		if (!line.includes(eventName)) continue;
 		const crateMatch = /crate_name=(\S+)/.exec(line);
 		const cachedMatch = /cached=(true|false)/.exec(line);
-		const closureMatch = /closure=(stems|packages|all|units)/.exec(line);
 		const prepareMatch = /prepare_ms=(\d+)/.exec(line);
 		const elapsedMatch = /elapsed_ms=(\d+)/.exec(line);
 		const materializeMatch = /materialize_ms=(\d+)/.exec(line);
@@ -695,7 +690,6 @@ export async function parseStats(
 			stats.push({
 				crate_name: crateMatch[1],
 				cached: cachedMatch[1] === "true",
-				closure: (closureMatch?.[1] ?? "all") as RustcStats["closure"],
 				prepare_ms: prepareMatch?.[1] ? parseInt(prepareMatch[1], 10) : 0,
 				elapsed_ms: elapsedMatch?.[1] ? parseInt(elapsedMatch[1], 10) : 0,
 				materialize_ms: materializeMatch?.[1]
@@ -717,8 +711,6 @@ export function summarizeStats(stats: Array<RustcStats>) {
 	const prepareMs = sum((s) => s.prepare_ms);
 	const totalMs = sum((s) => s.elapsed_ms);
 	const materializeMs = sum((s) => s.materialize_ms);
-	const count = (kind: RustcStats["closure"]) =>
-		stats.filter((s) => s.closure === kind).length;
 	return {
 		hits,
 		misses,
@@ -727,10 +719,6 @@ export function summarizeStats(stats: Array<RustcStats>) {
 		materializeMs,
 		wallMs: prepareMs + totalMs + materializeMs,
 		crates: stats.length,
-		closureStems: count("stems"),
-		closurePackages: count("packages"),
-		closureAll: count("all"),
-		closureUnits: count("units"),
 	};
 }
 
@@ -753,16 +741,7 @@ type CacheTestConfig = {
 	tag?: string;
 };
 
-/** Cargo's build-dir layouts. The new layout is the default from Cargo 1.100, and a temporary opt-out restores the legacy layout until Cargo removes it. */
-type Layout = "legacy" | "new";
-
-const layoutArgs: Record<Layout, cargo.Arg> = {
-	legacy: { env: { __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1" } },
-	new: {},
-};
-
 type CacheHitResult = {
-	layout: Layout;
 	first: Array<RustcStats>;
 	second: Array<RustcStats>;
 	secondResult: tg.Directory;
@@ -773,19 +752,8 @@ const cacheTestArgs: cargo.Arg = {
 	captureStderr: true,
 };
 
-/** Run a cache test under each build-dir layout the proxy supports. */
 async function assertCacheHit(
 	config: CacheTestConfig,
-): Promise<Array<CacheHitResult>> {
-	const layouts: Array<Layout> = ["legacy", "new"];
-	return await Promise.all(
-		layouts.map((layout) => assertCacheHitWithLayout(config, layout)),
-	);
-}
-
-async function assertCacheHitWithLayout(
-	config: CacheTestConfig,
-	layout: Layout,
 ): Promise<CacheHitResult> {
 	const { source, modifyPath, expectations, buildArgs = [], tag } = config;
 	const comment = `${tag ?? "cache test modification"} ${Date.now()}`;
@@ -793,7 +761,6 @@ async function assertCacheHitWithLayout(
 	const firstResult = await cargo.build(
 		{ source },
 		...buildArgs,
-		layoutArgs[layout],
 		cacheTestArgs,
 	);
 	const firstStats = await parseStats(firstResult);
@@ -809,7 +776,6 @@ async function assertCacheHitWithLayout(
 	const secondResult = await cargo.build(
 		{ source: modifiedSource },
 		...buildArgs,
-		layoutArgs[layout],
 		cacheTestArgs,
 	);
 	const secondStats = await parseStats(secondResult);
@@ -826,23 +792,18 @@ async function assertCacheHitWithLayout(
 		const label = expectedCached ? "cache hit" : "cache miss";
 		tg.assert(
 			status?.cached === expectedCached,
-			`${crate_name} should be a ${label} with the ${layout} layout, got cached=${status?.cached}`,
-		);
-		// Only the new layout reports `units`, so the closure shows which layout Cargo used.
-		tg.assert(
-			(status?.closure === "units") === (layout === "new"),
-			`${crate_name} reported closure=${status?.closure}, which does not match the ${layout} layout`,
+			`${crate_name} should be a ${label}, got cached=${status?.cached}`,
 		);
 	}
 
-	return { layout, first: firstStats, second: secondStats, secondResult };
+	return { first: firstStats, second: secondStats, secondResult };
 }
 
 export async function testCacheHitVendoredDeps() {
 	const source = await tests.get("parallel-deps").then(tg.Directory.expect);
 	await cargo.build({ source, proxy: true });
 	await buildWithStats({ source });
-	const results = await assertCacheHit({
+	const { second, secondResult } = await assertCacheHit({
 		source,
 		modifyPath: "src/main.rs",
 		expectations: {
@@ -852,13 +813,11 @@ export async function testCacheHitVendoredDeps() {
 			memchr: true,
 		},
 	});
-	for (const { second, secondResult } of results) {
-		tg.assert(summarizeStats(second).hits >= 2);
-		const out = await $`parallel-deps | tee ${tg.output}`
-			.env(secondResult)
-			.then(tg.File.expect);
-		tg.assert((await out.text).trim().length > 0);
-	}
+	tg.assert(summarizeStats(second).hits >= 2);
+	const out = await $`parallel-deps | tee ${tg.output}`
+		.env(secondResult)
+		.then(tg.File.expect);
+	tg.assert((await out.text).trim().length > 0);
 }
 
 export async function testCacheHitSharedDepsAcrossProjects() {
@@ -903,7 +862,7 @@ export async function testCacheHitSharedDepsAcrossProjects() {
 
 export async function testCacheHitUnchangedWorkspaceCrates() {
 	const source = await tests.get("hello-workspace").then(tg.Directory.expect);
-	const results = await assertCacheHit({
+	const { second, secondResult } = await assertCacheHit({
 		source,
 		modifyPath: "packages/cli/src/main.rs",
 		expectations: {
@@ -912,18 +871,16 @@ export async function testCacheHitUnchangedWorkspaceCrates() {
 			bytes: true,
 		},
 	});
-	for (const { second, secondResult } of results) {
-		tg.assert(summarizeStats(second).hits >= 2);
-		const out = await $`cli | tee ${tg.output}`
-			.env(secondResult)
-			.then(tg.File.expect);
-		tg.assert((await out.text).trim() === "Hello from a workspace!");
-	}
+	tg.assert(summarizeStats(second).hits >= 2);
+	const out = await $`cli | tee ${tg.output}`
+		.env(secondResult)
+		.then(tg.File.expect);
+	tg.assert((await out.text).trim() === "Hello from a workspace!");
 }
 
 export async function testMultiVersionCacheHit() {
 	const source = await tests.get("multi-version").then(tg.Directory.expect);
-	const results = await assertCacheHit({
+	const { second } = await assertCacheHit({
 		source,
 		modifyPath: "crate-b/src/main.rs",
 		expectations: {
@@ -931,15 +888,13 @@ export async function testMultiVersionCacheHit() {
 			crate_b: false,
 		},
 	});
-	for (const { layout, second } of results) {
-		const unexpected = second.filter(
-			(s) => !s.cached && s.crate_name !== "crate_b",
-		);
-		tg.assert(
-			unexpected.length === 0,
-			`Expected all crates except crate_b to be cache hits with the ${layout} layout, misses: ${unexpected.map((s) => s.crate_name).join(", ")}.`,
-		);
-	}
+	const unexpected = second.filter(
+		(s) => !s.cached && s.crate_name !== "crate_b",
+	);
+	tg.assert(
+		unexpected.length === 0,
+		`Expected all crates except crate_b to be cache hits, misses: ${unexpected.map((s) => s.crate_name).join(", ")}.`,
+	);
 }
 
 export async function testCacheHitWithDepVars() {
@@ -1325,7 +1280,7 @@ export async function testRootBuildScriptCacheHit() {
 	const source = await tests
 		.get("workspace-root-build-script")
 		.then(tg.Directory.expect);
-	const results = await assertCacheHit({
+	const { secondResult } = await assertCacheHit({
 		source,
 		modifyPath: "src/main.rs",
 		expectations: {
@@ -1333,16 +1288,14 @@ export async function testRootBuildScriptCacheHit() {
 			"build_script_build(app)": true,
 		},
 	});
-	for (const { secondResult } of results) {
-		const output = await $`app | tee ${tg.output}`
-			.env(secondResult)
-			.then(tg.File.expect);
-		const text = await output.text;
-		tg.assert(
-			text.trim() === "hello from the root build script!",
-			`unexpected output: ${text}`,
-		);
-	}
+	const output = await $`app | tee ${tg.output}`
+		.env(secondResult)
+		.then(tg.File.expect);
+	const text = await output.text;
+	tg.assert(
+		text.trim() === "hello from the root build script!",
+		`unexpected output: ${text}`,
+	);
 	await assertCacheHit({
 		source,
 		modifyPath: "packages/greeting/src/lib.rs",

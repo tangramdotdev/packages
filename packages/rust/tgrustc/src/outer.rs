@@ -1,11 +1,11 @@
 use crate::{
 	args::{self, Args},
-	checkout, driver, launcher, lock, record, sidecar, source,
+	checkout, driver, launcher, record, source,
 };
 use futures::{FutureExt as _, future};
 use std::{
 	borrow::Cow,
-	collections::{BTreeMap, BTreeSet},
+	collections::BTreeMap,
 	path::{Path, PathBuf},
 	time::{Duration, Instant},
 };
@@ -29,8 +29,7 @@ pub(crate) struct Spawned {
 }
 
 // The phases of one wrapper invocation. `prepare` is the check-ins and the arg
-// and env rewriting before the spawn; `materialize` is the checkout and sidecar
-// write after it.
+// and env rewriting before the spawn; `materialize` is the checkout after it.
 #[derive(Default)]
 struct Timing {
 	materialize: Duration,
@@ -38,79 +37,18 @@ struct Timing {
 	spawn: Duration,
 }
 
-// How the `-L dependency=` snapshot was bounded. Sidecars name the exact stems
-// a compilation reaches, but a stem compiled outside the proxy leaves none, and
-// an unbounded snapshot contains the crate's own dependents, so compiling the
-// crate changes the input to its next compilation and the key can never
-// converge. The lockfile bounds the snapshot by package when the sidecars
-// cannot bound it by stem.
-enum Closure {
-	All,
-	Packages(BTreeSet<String>),
-	Stems(BTreeSet<String>),
-	Units,
-}
-
-impl Closure {
-	fn with_stems(
-		direct_stems_by_dir: &BTreeMap<PathBuf, Vec<String>>,
-		dependency_dirs: &BTreeSet<PathBuf>,
-		lock_root: &Path,
-	) -> Self {
-		if !dependency_dirs
-			.iter()
-			.any(|dir| is_shared_dependency_dir(dir))
-		{
-			return Self::Units;
-		}
-		let dirs: Vec<&Path> = dependency_dirs.iter().map(PathBuf::as_path).collect();
-		let stems: Vec<String> = direct_stems_by_dir.values().flatten().cloned().collect();
-		let (visited, complete) = sidecar::closure_from_sidecars(&dirs, &stems);
-		if complete {
-			return Self::Stems(visited);
-		}
-		lock::closure(lock_root, &stems).map_or(Self::All, Self::Packages)
-	}
-
-	fn contains(&self, stem: &str) -> bool {
-		match self {
-			Self::All | Self::Units => true,
-			Self::Packages(packages) => lock::package_names(stem)
-				.iter()
-				.any(|name| packages.contains(name)),
-			Self::Stems(stems) => stems.contains(stem),
-		}
-	}
-
-	fn kind(&self) -> &'static str {
-		match self {
-			Self::All => "all",
-			Self::Packages(_) => "packages",
-			Self::Stems(_) => "stems",
-			Self::Units => "units",
-		}
-	}
-}
-
-// Cargo's legacy build-dir layout shares one `deps` directory among every unit, while the new layout gives each unit its own `build/<package>/<hash>/out` directory.
-fn is_shared_dependency_dir(path: &Path) -> bool {
-	path.file_name().is_some_and(|name| name == "deps")
-}
-
 fn emit_proxy_complete(
 	display_name: &str,
 	cached: bool,
-	closure: &Closure,
 	timing: &Timing,
 	process_id: &tg::process::Id,
 	command_id: &tg::command::Id,
 ) {
-	let closure = closure.kind();
 	let prepare_ms = timing.prepare.as_millis();
 	let elapsed_ms = timing.spawn.as_millis();
 	let materialize_ms = timing.materialize.as_millis();
 	eprintln!(
-		"proxy_complete crate_name={display_name} cached={cached} closure={closure} prepare_ms={prepare_ms} elapsed_ms={elapsed_ms} materialize_ms={materialize_ms} process_id={process_id} command_id={command_id}"
+		"proxy_complete crate_name={display_name} cached={cached} prepare_ms={prepare_ms} elapsed_ms={elapsed_ms} materialize_ms={materialize_ms} process_id={process_id} command_id={command_id}"
 	);
 }
 
@@ -138,22 +76,12 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		env.remove("TANGRAM_LINKER_PASSTHROUGH");
 	}
 
-	// Per-dir BFS roots: cross-compiles route proc-macro and library externs
-	// through different dirs, each with its own sidecar set.
-	let direct_extern_stems_by_dir = sidecar::direct_extern_stems_by_dir(&args.passthrough);
-	let dependency_dirs = sidecar::dependency_dirs(&args.passthrough);
-	// Prefer Cargo's top-level lockfile over a vendored crate's lockfile.
-	let lock_root =
-		std::env::var_os("TGRUSTC_SOURCE_DIR").map_or_else(|| cwd.clone(), PathBuf::from);
-	let closure = Closure::with_stems(&direct_extern_stems_by_dir, &dependency_dirs, &lock_root);
-
 	let spawn_args = build_spawn_args(
 		&args.passthrough,
 		&toolchain_artifact,
 		&source.artifact,
 		&source.directory,
 		&cwd,
-		&closure,
 		std::env::var_os("TGRUSTC_HOST_CARGO").is_some(),
 	)
 	.await?;
@@ -197,14 +125,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	// A failed compile materializes nothing and `process_output_or_exit` does
 	// not return, so emit the timing before it.
 	if outcome.exit != 0 {
-		emit_proxy_complete(
-			&display_name,
-			cached,
-			&closure,
-			&timing,
-			&process_id,
-			&command_id,
-		);
+		emit_proxy_complete(&display_name, cached, &timing, &process_id, &command_id);
 	}
 
 	let output_dir = process_output_or_exit(outcome, &process_id, "the sandbox").await?;
@@ -214,7 +135,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	// races the next wrapper's `-L dependency=` directory snapshot.
 	let materialize_start = Instant::now();
 	if let Some(out_dir) = &args.out_dir {
-		materialize_outputs(&output_dir, Path::new(out_dir), &host_dirs, &args).await?;
+		materialize_outputs(&output_dir, Path::new(out_dir), &host_dirs).await?;
 		// Leave a launcher in place of a build script's executable, so that Cargo runs the build script through the runner.
 		if build_script {
 			launcher::install(Path::new(out_dir), &args)?;
@@ -222,14 +143,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	}
 	timing.materialize = materialize_start.elapsed();
 
-	emit_proxy_complete(
-		&display_name,
-		cached,
-		&closure,
-		&timing,
-		&process_id,
-		&command_id,
-	);
+	emit_proxy_complete(&display_name, cached, &timing, &process_id, &command_id);
 
 	forward_logs(&output_dir, &[]).await?;
 
@@ -470,7 +384,6 @@ async fn materialize_outputs(
 	output_dir: &tg::Directory,
 	out_dir: &Path,
 	host_dirs: &DepfilePaths,
-	args: &Args,
 ) -> tg::Result<()> {
 	let build = output_dir
 		.get("build")
@@ -511,9 +424,7 @@ async fn materialize_outputs(
 		}
 	}
 
-	let own_stems = sidecar::own_stems(args.crate_name.as_deref(), args.extra_filename.as_deref());
-	let direct_extern_stems = sidecar::direct_extern_stems(&args.passthrough);
-	sidecar::write_sidecars(out_dir, &own_stems, &direct_extern_stems)
+	Ok(())
 }
 
 // Replace the sandbox path of each artifact in the depfiles that this compilation produced with its host directory, both in the paths of files and in the values of environment variables, such as `# env-dep:OUT_DIR=`, which Cargo compares with the values that it sets. Rewrite only this compilation's depfiles, because Cargo can share its output directory between compilations, and the directories of two compilations with the same contents are one artifact.
@@ -802,7 +713,6 @@ async fn build_spawn_args(
 	source_artifact: &tg::Artifact,
 	source_dir: &Path,
 	cwd: &Path,
-	closure: &Closure,
 	host_cargo: bool,
 ) -> tg::Result<tg::value::Array> {
 	let rustc_template = tg::Template::with_components([
@@ -826,7 +736,7 @@ async fn build_spawn_args(
 			let value = iter
 				.next()
 				.ok_or_else(|| tg::error!("-L was the last argument; expected a value"))?;
-			futures.push(search_path_args(value, closure).boxed_local());
+			futures.push(search_path_args(value).boxed_local());
 			continue;
 		}
 		if let Some(value) = arg.strip_prefix("--extern=") {
@@ -834,7 +744,7 @@ async fn build_spawn_args(
 			continue;
 		}
 		if let Some(value) = arg.strip_prefix("-L") {
-			futures.push(search_path_args(value, closure).boxed_local());
+			futures.push(search_path_args(value).boxed_local());
 			continue;
 		}
 		if arg == "--sysroot" || arg.starts_with("--sysroot=") {
@@ -951,8 +861,8 @@ async fn extern_args(value: &str) -> tg::Result<Vec<tg::Value>> {
 	Ok(vec!["--extern".to_owned().into(), value])
 }
 
-async fn search_path_args(value: &str, closure: &Closure) -> tg::Result<Vec<tg::Value>> {
-	let Some(value) = rewrite_search_path(value, closure).await? else {
+async fn search_path_args(value: &str) -> tg::Result<Vec<tg::Value>> {
+	let Some(value) = rewrite_search_path(value).await? else {
 		return Ok(Vec::new());
 	};
 	Ok(vec!["-L".to_owned().into(), value])
@@ -975,7 +885,7 @@ fn display_crate_name(crate_name: Option<&str>) -> String {
 // path (`.rlib`, `.rmeta`, `.so`, `.dylib`, `.a`). Anything else (notably
 // cargo's `.d` depfiles, whose content embeds per-process sandbox paths)
 // makes the checkin non-deterministic.
-async fn rewrite_search_path(value: &str, closure: &Closure) -> tg::Result<Option<tg::Value>> {
+async fn rewrite_search_path(value: &str) -> tg::Result<Option<tg::Value>> {
 	let (prefix, path) = match value.split_once('=') {
 		Some((kind, p)) => (format!("{kind}="), p),
 		None => (String::new(), value),
@@ -988,10 +898,7 @@ async fn rewrite_search_path(value: &str, closure: &Closure) -> tg::Result<Optio
 	if !p.is_absolute() || !p.is_dir() {
 		return Ok(Some(tg::Value::String(value.to_owned())));
 	}
-	// Only `dependency=` names the crate graph; the other kinds point at native
-	// library dirs the closure says nothing about.
-	let closure = (prefix == "dependency=").then_some(closure);
-	let artifact = checkin_loadable_search_path(p, closure).await?;
+	let artifact = checkin_loadable_search_path(p).await?;
 	let template = tg::Template::with_components([
 		tg::template::Component::String(prefix),
 		tg::template::Component::Artifact(artifact),
@@ -999,10 +906,7 @@ async fn rewrite_search_path(value: &str, closure: &Closure) -> tg::Result<Optio
 	Ok(Some(tg::Value::Template(template)))
 }
 
-async fn checkin_loadable_search_path(
-	p: &Path,
-	dep_closure: Option<&Closure>,
-) -> tg::Result<tg::Artifact> {
+async fn checkin_loadable_search_path(p: &Path) -> tg::Result<tg::Artifact> {
 	let loadable = |ext: &str| matches!(ext, "rlib" | "rmeta" | "so" | "dylib" | "a");
 	let mut dir = tokio::fs::read_dir(p)
 		.await
@@ -1024,19 +928,6 @@ async fn checkin_loadable_search_path(
 			continue;
 		};
 		let name = name.to_owned();
-		if let Some(closure) = dep_closure {
-			let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-				continue;
-			};
-			// A stem closure matches the full `lib<crate>-<hash>` stem so the
-			// multi-version case stays correct: the same crate can appear under
-			// two hashes and only some are reachable. A package closure is
-			// coarser and admits every hash of a reachable package, which only
-			// ever admits more than needed.
-			if !closure.contains(stem) {
-				continue;
-			}
-		}
 		paths.push((name, path));
 	}
 	let entries = checkin_entries(paths).await?;

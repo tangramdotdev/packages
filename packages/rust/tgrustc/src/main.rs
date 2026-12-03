@@ -4,12 +4,10 @@ mod args;
 mod checkout;
 mod driver;
 mod launcher;
-mod lock;
 mod outer;
 mod passthrough;
 mod record;
 mod runner;
-mod sidecar;
 mod source;
 
 fn main() {
@@ -35,6 +33,12 @@ fn main_inner() -> tg::Result<()> {
 
 	let args = args::Args::parse()?;
 	if passthrough::applies(&args)? {
+		return passthrough::exec(&args);
+	}
+	if passthrough::uses_legacy_layout(&args) {
+		eprintln!(
+			"tgrustc: Cargo is using the legacy build-dir layout, so this compilation runs on the host without caching"
+		);
 		return passthrough::exec(&args);
 	}
 	tg::init()?;
