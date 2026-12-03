@@ -185,14 +185,6 @@ export async function self(unresolvedArg?: tg.Unresolved<ToolchainArg>) {
 		.env(env)
 		.then(tg.Directory.expect);
 
-	// Proxy rust-objcopy.
-	rustInstall = await proxyRustObjcopy({
-		build: host,
-		buildToolchain: env,
-		host,
-		rustInstall,
-	});
-
 	// Make LLVM's zlib dependency available to programs that load it from the sysroot.
 	const zlibArtifact = await zlib({ host });
 	const zlibName =
@@ -202,6 +194,14 @@ export async function self(unresolvedArg?: tg.Unresolved<ToolchainArg>) {
 			artifact: zlibArtifact,
 			path: `lib/${zlibName}`,
 		}),
+	});
+
+	// Proxy rust-objcopy with a library path that includes LLVM's zlib dependency.
+	rustInstall = await proxyRustObjcopy({
+		build: host,
+		buildToolchain: env,
+		host,
+		rustInstall,
 	});
 
 	// Wrap the Rust binaries.
@@ -252,11 +252,12 @@ export async function proxyRustObjcopy(
 		.get(rustObjcopySubpath)
 		.then(tg.File.expect);
 
-	// Produce the proxy wrapper.
+	// Produce the proxy wrapper, which puts the sysroot's lib directory on the library path because the rpath of rust-objcopy does not reach libLLVM.
 	const wrappedRustObjcopyExe = await std.stripProxy({
 		buildToolchain,
 		build,
 		host,
+		runtimeLibraryPath: tg`${rustInstall}/lib`,
 		stripCommand: rustObjcopyExe,
 	});
 
@@ -329,6 +330,7 @@ export async function test() {
 
 	tests.push(testHostToolchain());
 	tests.push(testLlvm());
+	tests.push(testRustObjcopy());
 	tests.push(testCargo());
 	tests.push(testCargoProxy());
 	tests.push(testNativeBuild());
@@ -360,6 +362,25 @@ export async function testLlvm() {
 		.env(std.sdk({ host }), toolchain)
 		.then(tg.File.expect);
 	tg.assert((await output.text).trim() === "LLVM loaded");
+	return true;
+}
+
+export async function testRustObjcopy() {
+	const host = std.triple.host();
+	if (std.triple.os(host) !== "darwin") {
+		console.log(
+			"testRustObjcopy: skipping because rustc strips with rust-objcopy only for Apple targets",
+		);
+		return true;
+	}
+	const toolchain = await self({ host });
+	await $`
+		echo 'fn main() { println!("stripped"); }' > main.rs
+		rustc -C debuginfo=full main.rs -o main
+		sysroot=$(rustc --print sysroot)
+		"$sysroot"/lib/rustlib/${rustTriple(host)}/bin/rust-objcopy --strip-debug main
+		test "$(./main)" = "stripped"
+	`.env(std.sdk({ host }), toolchain);
 	return true;
 }
 
