@@ -90,7 +90,6 @@ TG_VISIBILITY String render_object (Cx* cx, JsonValue* value);
 #define STORE_DIR "/.tangram/store"
 #define STORE_DIR_LEN 15
 #define OPT_STORE_DIR "/opt/tangram/store"
-#define OPT_STORE_DIR_LEN 18
 
 #define ARTIFACT_ID_LEN 58
 #define ARTIFACT_ID_PREFIX_LEN 6
@@ -118,29 +117,19 @@ TG_VISIBILITY bool starts_with_artifact_id (String path) {
 	return true;
 }
 
-TG_VISIBILITY void find_store_dir (Arena* arena, String* path) {
+// Find the store directory of an executable, or return a null string if there is none.
+TG_VISIBILITY String find_store_dir_of_executable (
+	Arena*			arena,
+	String			executable,
+	const char* const*	defaults,
+	size_t			num_defaults
+) {
 	struct stat statbuf;
 
-	// First check the root.
-	if (stat(STORE_DIR, &statbuf) == 0) {
-		path->ptr = (uint8_t*)STORE_DIR;
-		path->len = STORE_DIR_LEN;
-		return;
-	}
-
-	if (stat(OPT_STORE_DIR, &statbuf) == 0) {
-		path->ptr = (uint8_t*)OPT_STORE_DIR;
-		path->len = OPT_STORE_DIR_LEN;
-		return;
-	}
-
-	// Get the parent directory of the current executable.
-	*path = executable_path(arena);
-
-	// Locate an internal checkout in the installation's store before looking for a bundled store.
+	// Use the store that contains the executable, so that a default store directory that belongs to another installation does not take precedence.
 	String store = STRING_LITERAL("/store/");
-	for (uint64_t i = path->len; i-- > 0;) {
-		String rest = { .ptr = path->ptr + i, .len = path->len - i };
+	for (uint64_t i = executable.len; i-- > 0;) {
+		String rest = { .ptr = executable.ptr + i, .len = executable.len - i };
 		if (!starts_with(rest, store)) {
 			continue;
 		}
@@ -149,21 +138,38 @@ TG_VISIBILITY void find_store_dir (Arena* arena, String* path) {
 		if (!starts_with_artifact_id(rest)) {
 			continue;
 		}
-		path->len = i + store.len - 1;
-		return;
+		String path = { .ptr = executable.ptr, .len = i + store.len - 1 };
+		return path;
 	}
-	*path = parent_dir(*path);
 
-	// Walk the parent directory tree.
-	do {
-		path->ptr[path->len] = 0;
-		memcpy(path->ptr + path->len, STORE_DIR, STORE_DIR_LEN + 1);
-		if (stat((char*)path->ptr, &statbuf) == 0) {
-			path->len += STORE_DIR_LEN;
-			break;
+	// Use the first default store directory that exists.
+	for (size_t n = 0; n < num_defaults; n++) {
+		if (stat(defaults[n], &statbuf) == 0) {
+			String path = { .ptr = (uint8_t*)defaults[n], .len = tg_strlen(defaults[n]) };
+			return path;
 		}
-		*path = parent_dir(*path);
-	} while (path->len > 0);
+	}
+
+	// Walk the ancestors of the executable to find a bundled store.
+	String path = { .ptr = ALLOC_N(arena, executable.len + STORE_DIR_LEN + 1, uint8_t), .len = 0 };
+	String parent = parent_dir(executable);
+	while (parent.len > 0) {
+		memcpy(path.ptr, parent.ptr, parent.len);
+		memcpy(path.ptr + parent.len, STORE_DIR, STORE_DIR_LEN + 1);
+		if (stat((char*)path.ptr, &statbuf) == 0) {
+			path.len = parent.len + STORE_DIR_LEN;
+			return path;
+		}
+		parent = parent_dir(parent);
+	}
+	String none = {0};
+	return none;
+}
+
+TG_VISIBILITY void find_store_dir (Arena* arena, String* path) {
+	String executable = executable_path(arena);
+	const char* defaults[2] = { STORE_DIR, OPT_STORE_DIR };
+	*path = find_store_dir_of_executable(arena, executable, defaults, 2);
 	ABORT_IF(!path->ptr, "failed to find the store directory");
 }
 
@@ -858,6 +864,5 @@ TG_VISIBILITY String render_value (Cx* cx, JsonValue* value) {
 #undef STORE_DIR
 #undef STORE_DIR_LEN
 #undef OPT_STORE_DIR
-#undef OPT_STORE_DIR_LEN
 #undef PATH_MAX
 #endif
