@@ -1004,7 +1004,7 @@ export namespace wrap {
 		return output;
 	}
 
-	/** Narrow an ELF wrapper's library paths to the libraries required by the executable, loader, and preloads. Keep the original wrapper binary, and keep only the dependencies that each copied file refers to in its contents. */
+	/** Narrow an ELF wrapper's library paths to the libraries required by the executable, loader, and preloads. Keep their declared runtime dependencies and the original wrapper binary. */
 	export async function runtime(wrapper: tg.File): Promise<tg.File> {
 		// Read the manifest, and find its references among the wrapper's dependencies, which carry their authorization.
 		const manifest = await wrap.Manifest.read(wrapper);
@@ -1118,7 +1118,7 @@ export namespace wrap {
 			references.set(object.id, reference);
 		}
 
-		// Replace the manifest in the target's existing binary and retain the other dependencies that its contents refer to.
+		// Replace the manifest in the target's existing binary and retain its other declared dependencies.
 		const binary = await tg.file({
 			contents: wrapper.contents,
 			executable: true,
@@ -3914,37 +3914,17 @@ export async function testRuntimeBin() {
 
 export async function testRuntimeLibraryDependencies() {
 	const data = await tg.directory({ charset: tg.file("character map") });
-	const manifest = await tg.directory({ program: tg.file("program") });
 	const search = await tg.directory({ "libunused.a": tg.file("archive") });
-	const library = await tg.file(
-		`library loads ${data.id}/charset and ${manifest.id}/program`,
-		{
-			dependencies: {
-				[data.id]: data,
-				[manifest.id]: manifest,
-				[search.id]: search,
-			},
+	const library = await tg.file("library", {
+		dependencies: {
+			[data.id]: data,
+			[search.id]: { node: search, options: { name: "tgld-library-path" } },
 		},
-	);
-
-	// Keep only the dependencies that the contents refer to.
+	});
 	const trimmed = await runtimeFile(library);
 	const dependencies = await trimmed.dependencies;
 	tg.assert(dependencies[data.id]?.node?.id === data.id);
-	tg.assert(dependencies[manifest.id]?.node?.id === manifest.id);
 	tg.assert(dependencies[search.id] === undefined);
-
-	// Drop a replaced dependency even when the contents refer to it.
-	const replaced = await runtimeDependencies(library, new Set([manifest.id]));
-	tg.assert(replaced[data.id]?.node?.id === data.id);
-	tg.assert(replaced[manifest.id] === undefined);
-	tg.assert(replaced[search.id] === undefined);
-
-	// Keep every dependency of a file whose dependencies have no objects.
-	const unresolved = await runtimeDependencies(
-		await tg.file("library", { dependencies: { example: null } }),
-	);
-	tg.assert("example" in unresolved);
 
 	return true;
 }
@@ -4539,40 +4519,16 @@ async function resolveFile(artifact: tg.File | tg.Symlink): Promise<tg.File> {
 	return tg.File.expect(resolved);
 }
 
-/** Keep the dependencies that a file refers to by ID in its contents, such as glibc's gconv modules, and drop the others, such as the linker's search directories. Keep a dependency without an object, which has no ID to look for. */
+/** Keep a file's runtime dependencies, including unmarked dependencies from older linkers. */
 async function runtimeDependencies(file: tg.File, replaced?: Set<string>) {
 	const dependencies = Object.entries(await file.dependencies).filter(
-		([key]) => !replaced?.has(key),
+		([key, dependency]) =>
+			!replaced?.has(key) && dependency?.options?.name !== "tgld-library-path",
 	);
-	if (!dependencies.some(([_, dependency]) => tg.Object.is(dependency?.node))) {
-		return Object.fromEntries(dependencies);
-	}
-	const bytes = await file.bytes;
-	const kept = dependencies.filter(([_, dependency]) => {
-		const node = dependency?.node;
-		return !tg.Object.is(node) || containsAscii(bytes, node.id);
-	});
-	return Object.fromEntries(kept);
+	return Object.fromEntries(dependencies);
 }
 
-/** Check whether bytes contain an ASCII string. */
-function containsAscii(bytes: Uint8Array, text: string): boolean {
-	const pattern = Array.from(text, (character) => character.charCodeAt(0));
-	const first = pattern[0];
-	if (first === undefined) {
-		return true;
-	}
-	let index = bytes.indexOf(first);
-	while (index !== -1 && index + pattern.length <= bytes.length) {
-		if (pattern.every((byte, offset) => bytes[index + offset] === byte)) {
-			return true;
-		}
-		index = bytes.indexOf(first, index + 1);
-	}
-	return false;
-}
-
-/** Copy a file with only the dependencies that its contents refer to. */
+/** Remove the linker's search directories from a file. */
 async function runtimeFile(file: tg.File): Promise<tg.File> {
 	const output = await tg.file({
 		contents: await file.contents,
