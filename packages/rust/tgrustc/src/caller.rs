@@ -89,11 +89,11 @@ pub fn tracked() -> BTreeSet<String> {
 		.collect()
 }
 
-// Remove the tracked variables from the environment of a compilation or of a build script's run, and return the values that it held for them. Keep `PATH` and the variables that every compilation keeps, because rustc, the linker, or a tool of the SDK reads them without rustc naming them in the dependency information, or Cargo sets them.
+// Remove the tracked variables from the environment of a compilation or of a build script's run, and return the values that it held for them. Keep `PATH`, because every process needs it to find its tools. A listed name is removed even if it is one that the caller's filter always keeps, because the declaration says that it is read only where rustc records it.
 pub fn exclude_tracked(env: &mut tg::value::Map, tracked: &BTreeSet<String>) -> tg::value::Map {
 	tracked
 		.iter()
-		.filter(|name| name.as_str() != "PATH" && !is_kept(name))
+		.filter(|name| name.as_str() != "PATH")
 		.filter_map(|name| Some((name.clone(), env.remove(name)?)))
 		.collect()
 }

@@ -52,7 +52,7 @@ type CommonArg = {
 	/** Target triple for the build. */
 	target?: string;
 
-	/** The names of the variables, declared in `env` or from the caller's shell, that the build's code reads only with `env!` or `option_env!`, which rustc reports in a compilation's dependency information. Through the proxy, a compilation or a build script runs without the listed variables, and runs again with the ones that it reads, which rustc reports for a compilation and a build script reports with `cargo::rerun-if-env-changed`, so that a change to a value compiles again only the crates that read it. A procedural macro or a build script that reads a listed variable with `std::env::var` without reporting it sees it as unset. `PATH` and the variables that rustc, the linker, or Cargo read or set themselves, such as `MACOSX_DEPLOYMENT_TARGET`, reach every compilation. */
+	/** The names of the variables, declared in `env` or from the caller's shell, that the build's code reads only with `env!` or `option_env!`, which rustc reports in a compilation's dependency information. Through the proxy, a compilation or a build script runs without the listed variables, and runs again with the ones that it reads, which rustc reports for a compilation and a build script reports with `cargo::rerun-if-env-changed`, so that a change to a value compiles again only the crates that read it. A procedural macro or a build script that reads a listed variable with `std::env::var` without reporting it sees it as unset. `PATH` reaches every compilation even if it is listed. Do not list a variable that rustc, the linker, or Cargo reads without reporting it, such as `MACOSX_DEPLOYMENT_TARGET`. */
 	trackedEnv?: Array<string>;
 
 	/** Should the default features get disabled? Default: false. */

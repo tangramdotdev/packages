@@ -116,34 +116,34 @@ fn rerun_env_names_reads_the_variables_that_a_build_script_reports() {
 
 #[test]
 fn exclude_tracked_removes_the_tracked_variables() {
-	// Track a set variable, an unset one, `PATH`, and variables that every compilation keeps.
-	let kept = [
+	// Track a set variable, an unset one, `PATH`, and variables that the caller's filter always keeps.
+	let listed = [
 		"MACOSX_DEPLOYMENT_TARGET",
 		"PATH",
-		"RUSTC_FORCE_RUSTC_VERSION",
+		"TANGRAM_CLI_COMMIT_HASH",
+		"TRACKED",
 	];
-	let mut env = kept
+	let mut env = listed
 		.into_iter()
-		.chain(["TRACKED", "UNTRACKED"])
+		.chain(["UNTRACKED"])
 		.map(|name| (name.to_owned(), "value".to_owned().into()))
 		.collect::<tg::value::Map>();
-	let tracked = kept
+	let tracked = listed
 		.into_iter()
-		.chain(["TRACKED", "UNSET"])
+		.chain(["UNSET"])
 		.map(str::to_owned)
-		.collect();
+		.collect::<BTreeSet<_>>();
 	let excluded = exclude_tracked(&mut env, &tracked);
-	assert_eq!(excluded.keys().collect::<Vec<_>>(), ["TRACKED"]);
-	assert_eq!(render(&excluded["TRACKED"]), "value");
 	assert_eq!(
-		env.keys().collect::<Vec<_>>(),
+		excluded.keys().collect::<Vec<_>>(),
 		[
 			"MACOSX_DEPLOYMENT_TARGET",
-			"PATH",
-			"RUSTC_FORCE_RUSTC_VERSION",
-			"UNTRACKED"
+			"TANGRAM_CLI_COMMIT_HASH",
+			"TRACKED"
 		]
 	);
+	assert_eq!(render(&excluded["TRACKED"]), "value");
+	assert_eq!(env.keys().collect::<Vec<_>>(), ["PATH", "UNTRACKED"]);
 }
 
 #[test]
