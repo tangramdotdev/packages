@@ -1,7 +1,7 @@
 use {
 	super::{
-		LIMIT, build_script_env, config_env_names, digest, exclude, needed, parse, record,
-		rustc_env_names,
+		LIMIT, build_script_env, config_env_names, digest, exclude, exclude_tracked, needed, parse,
+		record, rerun_env_names, rustc_env_names,
 	},
 	crate::outer::is_denied_host_env,
 	std::{
@@ -102,6 +102,47 @@ fn build_script_env_reads_the_build_scripts_output() {
 	assert_eq!(
 		rustc_env_names(output),
 		BTreeSet::from(["TRIMMED".to_owned()])
+	);
+}
+
+#[test]
+fn rerun_env_names_reads_the_variables_that_a_build_script_reports() {
+	let output = b"cargo::rerun-if-env-changed=NEW_SYNTAX\n  cargo:rerun-if-env-changed=OLD_SYNTAX \ncargo::rerun-if-changed=build.rs\ncargo::rustc-env=SET=value\ncargo::rerun-if-env-changed-not=OTHER\nrerun-if-env-changed=NO_PREFIX\n\xff\n";
+	assert_eq!(
+		rerun_env_names(output),
+		BTreeSet::from(["NEW_SYNTAX".to_owned(), "OLD_SYNTAX".to_owned()])
+	);
+}
+
+#[test]
+fn exclude_tracked_removes_the_tracked_variables() {
+	// Track a set variable, an unset one, `PATH`, and variables that every compilation keeps.
+	let kept = [
+		"MACOSX_DEPLOYMENT_TARGET",
+		"PATH",
+		"RUSTC_FORCE_RUSTC_VERSION",
+	];
+	let mut env = kept
+		.into_iter()
+		.chain(["TRACKED", "UNTRACKED"])
+		.map(|name| (name.to_owned(), "value".to_owned().into()))
+		.collect::<tg::value::Map>();
+	let tracked = kept
+		.into_iter()
+		.chain(["TRACKED", "UNSET"])
+		.map(str::to_owned)
+		.collect();
+	let excluded = exclude_tracked(&mut env, &tracked);
+	assert_eq!(excluded.keys().collect::<Vec<_>>(), ["TRACKED"]);
+	assert_eq!(render(&excluded["TRACKED"]), "value");
+	assert_eq!(
+		env.keys().collect::<Vec<_>>(),
+		[
+			"MACOSX_DEPLOYMENT_TARGET",
+			"PATH",
+			"RUSTC_FORCE_RUSTC_VERSION",
+			"UNTRACKED"
+		]
 	);
 }
 

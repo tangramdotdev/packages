@@ -80,6 +80,24 @@ pub fn exclude(
 	Ok(excluded)
 }
 
+// Get the names of the variables that the build tracks, which its code reads only with `env!` and `option_env!`, from `TGRUSTC_TRACKED_ENV`, which separates them with spaces.
+pub fn tracked() -> BTreeSet<String> {
+	std::env::var("TGRUSTC_TRACKED_ENV")
+		.unwrap_or_default()
+		.split_whitespace()
+		.map(str::to_owned)
+		.collect()
+}
+
+// Remove the tracked variables from the environment of a compilation or of a build script's run, and return the values that it held for them. Keep `PATH` and the variables that every compilation keeps, because rustc, the linker, or a tool of the SDK reads them without rustc naming them in the dependency information, or Cargo sets them.
+pub fn exclude_tracked(env: &mut tg::value::Map, tracked: &BTreeSet<String>) -> tg::value::Map {
+	tracked
+		.iter()
+		.filter(|name| name.as_str() != "PATH" && !is_kept(name))
+		.filter_map(|name| Some((name.clone(), env.remove(name)?)))
+		.collect()
+}
+
 // Get the names of the excluded variables that the next spawn of a compilation needs. These are the variables that the compilation reads, as its dependency information names them, or all of them if it wrote none. A failed compilation whose dependency information names none of them needs all of them, because a variable that it reads without naming it can cause the failure.
 pub fn needed(
 	excluded: &tg::value::Map,
@@ -104,6 +122,13 @@ pub fn build_script_env(out_dir: &Path) -> BTreeSet<String> {
 	};
 	let output = std::fs::read(directory.join("run/stdout")).unwrap_or_default();
 	rustc_env_names(&output)
+}
+
+// Get the names of the variables that a build script's output reports that the build script reads, with `cargo::rerun-if-env-changed=NAME` or `cargo:rerun-if-env-changed=NAME`.
+pub fn rerun_env_names(output: &[u8]) -> BTreeSet<String> {
+	directives(output, "rerun-if-env-changed")
+		.map(str::to_owned)
+		.collect()
 }
 
 // Get the record of the variables other than the named ones, each as `NAME=DIGEST`, separated by spaces, or nothing if the record is longer than `LIMIT`. Leave out a variable whose name the record cannot hold, which then keeps its value in every compilation.
@@ -184,19 +209,22 @@ fn digest(value: &OsStr) -> tg::Checksum {
 	writer.finalize()
 }
 
-// Get the names of the variables that a build script's output sets with `cargo::rustc-env=NAME=VALUE` or `cargo:rustc-env=NAME=VALUE`, reading each line as Cargo does.
+// Get the names of the variables that a build script's output sets with `cargo::rustc-env=NAME=VALUE` or `cargo:rustc-env=NAME=VALUE`.
 fn rustc_env_names(output: &[u8]) -> BTreeSet<String> {
-	output
-		.split(|byte| *byte == b'\n')
-		.filter_map(|line| {
-			let line = std::str::from_utf8(line).ok()?.trim();
-			let directive = line
-				.strip_prefix("cargo::")
-				.or_else(|| line.strip_prefix("cargo:"))?;
-			let (name, _) = directive.strip_prefix("rustc-env=")?.split_once('=')?;
-			Some(name.to_owned())
-		})
+	directives(output, "rustc-env")
+		.filter_map(|directive| Some(directive.split_once('=')?.0.to_owned()))
 		.collect()
+}
+
+// Get the value of each of a build script's instructions with a key, as `cargo::KEY=VALUE` or `cargo:KEY=VALUE`, reading each line of its output as Cargo does.
+fn directives<'a>(output: &'a [u8], key: &'a str) -> impl Iterator<Item = &'a str> {
+	output.split(|byte| *byte == b'\n').filter_map(move |line| {
+		let line = std::str::from_utf8(line).ok()?.trim();
+		let directive = line
+			.strip_prefix("cargo::")
+			.or_else(|| line.strip_prefix("cargo:"))?;
+		directive.strip_prefix(key)?.strip_prefix('=')
+	})
 }
 
 // Whether every compilation keeps a variable, whatever its value, because rustc, the linker, or a tool of the SDK reads it without rustc naming it in the dependency information, or because Cargo sets it. Rustc reads variables whose names start with `RUSTC_` or `RUST_` without naming them, such as `RUSTC_FORCE_RUSTC_VERSION`, which changes a library's metadata, and it reads the deployment target and the SDK of an Apple target. The GCC and Clang drivers that rustc runs to link search the directories in `LIBRARY_PATH` for libraries after those of `-L`, and those in `COMPILER_PATH` for the linker, and the GCC driver finds the linker and the startup files under `GCC_EXEC_PREFIX`. GNU ld writes `LD_RUN_PATH` as the run path of an output that has none, and searches it and `LD_LIBRARY_PATH` for the libraries that a shared library needs. The SDK's linker, strip, and wrapper read their options from variables with the `TANGRAM_` prefix. Cargo sets the variables that its documentation lists for crates for each compilation of a unit, and a caller that runs inside Cargo for the same package can hold the same values.
