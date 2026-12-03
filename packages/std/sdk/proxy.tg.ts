@@ -407,11 +407,17 @@ async function ldProxy(arg: LdProxyArg) {
 		? await interpreterArgsTemplate(arg.interpreterArgs)
 		: undefined;
 
+	// Find the gconv modules in a glibc library directory.
+	const gconv = await arg.interpreterLibraryPath?.tryGet("gconv");
+
 	// Define environment for the linker proxy.
 	const env = {
 		TANGRAM_LINKER_COMMAND_PATH: tg.Mutation.setIfUnset<
 			tg.File | tg.Symlink | tg.Template
 		>(arg.linker),
+		...(gconv instanceof tg.Directory
+			? { TANGRAM_LINKER_GCONV_PATH: tg.Mutation.setIfUnset(gconv) }
+			: {}),
 		TANGRAM_LINKER_INJECTION_PATH: tg.Mutation.set(hostInjectionLibrary),
 		...(interpreterArgs
 			? {
@@ -1174,6 +1180,78 @@ export async function testBasic(target?: string) {
 		);
 	}
 	return tg.directory({ output });
+}
+
+/** Link a glibc executable whose wrapper sets GCONV_PATH to glibc's gconv modules, so that iconv loads a module wherever the store is. */
+export async function testGconvPath() {
+	if (std.triple.os(std.triple.host()) !== "linux") {
+		console.log("skipped sdk/proxy.tg.ts#testGconvPath: requires Linux");
+		return null;
+	}
+	const toolchain = await std.sdk();
+	const source = await tg.file`
+		#include <iconv.h>
+		#include <stdio.h>
+		#include <stdlib.h>
+		int main() {
+			const char *path = getenv("GCONV_PATH");
+			iconv_t cd = iconv_open("UTF-8", "ISO-8859-2");
+			printf("%s %s\\n", path ? path : "unset", cd == (iconv_t)-1 ? "failed" : "loaded");
+			return 0;
+		}
+	`;
+	const executable = await std
+		.build(std.sh`cc -xc ${source} -o ${tg.output}`)
+		.env(toolchain)
+		.then(tg.File.expect);
+
+	// Check that the manifest sets GCONV_PATH, unless it is already set, to a directory of gconv modules.
+	const manifest = await wrap.Manifest.read(executable);
+	tg.assert(
+		manifest?.interpreter?.kind === "ld-linux",
+		"expected a glibc executable",
+	);
+	const variables =
+		manifest.env?.kind === "set" ? manifest.env.value : undefined;
+	const value =
+		typeof variables === "object" &&
+		variables !== null &&
+		"kind" in variables &&
+		variables.kind === "map"
+			? variables.value.GCONV_PATH
+			: undefined;
+	tg.assert(
+		typeof value === "object" &&
+			value !== null &&
+			"kind" in value &&
+			value.kind === "mutation" &&
+			value.value.kind === "set_if_unset",
+		"expected the manifest to set GCONV_PATH if it is unset",
+	);
+	const [reference] = [...manifestValueDependencies(value)];
+	const dependencies = await executable.dependencyObjects;
+	const gconv = dependencies.find((object) => object.id === reference?.id);
+	tg.assert(
+		gconv instanceof tg.Directory,
+		"expected GCONV_PATH to refer to a directory",
+	);
+	tg.assert(
+		(await gconv.tryGet("gconv-modules")) !== undefined,
+		"expected GCONV_PATH to refer to a directory of gconv modules",
+	);
+
+	// Check that the executable runs with GCONV_PATH set and loads a module.
+	const output = await std
+		.build(std.shBootstrap`${executable} > ${tg.output}`)
+		.then(tg.File.expect)
+		.then((file) => file.text);
+	const [path, status] = output.trim().split(" ");
+	tg.assert(path !== "unset", "expected GCONV_PATH to be set");
+	tg.assert(
+		status === "loaded",
+		`expected iconv to load a gconv module, got ${output}`,
+	);
+	return true;
 }
 
 /** Embed a newly checked-in executable without reopening its store path. */

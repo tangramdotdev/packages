@@ -87,6 +87,9 @@ struct Options {
 	/// The component controls.
 	controls: controls::Settings,
 
+	/// The directory of gconv modules that glibc's iconv loads its character set conversions from.
+	gconv_path: Option<String>,
+
 	/// The path to the injection library.
 	injection_path: Option<String>,
 
@@ -122,6 +125,7 @@ fn read_options_with_args(
 	let command_path = lookup("TANGRAM_LINKER_COMMAND_PATH")
 		.ok_or_else(|| tg::error!("TANGRAM_LINKER_COMMAND_PATH must be set"))?
 		.into();
+	let gconv_path = lookup("TANGRAM_LINKER_GCONV_PATH").and_then(|value| value.into_string().ok());
 	let interpreter_path =
 		lookup("TANGRAM_LINKER_INTERPRETER_PATH").and_then(|value| value.into_string().ok());
 	let interpreter_args =
@@ -221,6 +225,7 @@ fn read_options_with_args(
 		command_args,
 		command_path,
 		controls,
+		gconv_path,
 		injection_path,
 		interpreter_args,
 		interpreter_library_path,
@@ -759,8 +764,15 @@ async fn create_manifest(
 	// Create the executable.
 	let executable = common::manifest::Executable::Path(common::template_from_artifact(ld_output));
 
-	// Create empty values for env and args.
+	// Create the env, with the gconv modules for a glibc interpreter, and the args.
 	let env = options.controls.wrapper_env_value.clone();
+	let env = match (&interpreter, &options.gconv_path) {
+		(Some(common::manifest::Interpreter::LdLinux(_)), Some(path)) => {
+			let gconv = common::template_from_path(path).await?;
+			Some(env_with_gconv_path(env, gconv))
+		},
+		_ => env,
+	};
 	let args = options.controls.wrapper_arg_value.clone();
 
 	// Create the manifest.
@@ -772,6 +784,30 @@ async fn create_manifest(
 	};
 
 	Ok(manifest)
+}
+
+/// Set `GCONV_PATH` to the gconv modules unless the env already sets it or unsets the whole environment, because the gconv path compiled into glibc names the store where glibc was built.
+fn env_with_gconv_path(env: Option<tg::Mutation>, gconv: tg::Template) -> tg::Mutation {
+	let value = tg::Value::Mutation(tg::Mutation::SetIfUnset {
+		value: Box::new(tg::Value::Template(gconv)),
+	});
+	match env {
+		None => {
+			let map = BTreeMap::from([("GCONV_PATH".to_owned(), value)]);
+			tg::Mutation::Set {
+				value: Box::new(tg::Value::Map(map)),
+			}
+		},
+		Some(tg::Mutation::Set {
+			value: mut variables,
+		}) => {
+			if let tg::Value::Map(map) = variables.as_mut() {
+				map.entry("GCONV_PATH".to_owned()).or_insert(value);
+			}
+			tg::Mutation::Set { value: variables }
+		},
+		Some(env) => env,
+	}
 }
 
 struct AnalyzeOutputFileOutput {
