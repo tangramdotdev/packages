@@ -1176,6 +1176,44 @@ export async function testBasic(target?: string) {
 	return tg.directory({ output });
 }
 
+/** Link a glibc executable whose wrapper sets GCONV_PATH to the gconv modules beside its interpreter, so that iconv loads a module. */
+export async function testGconvPath() {
+	if (std.triple.os(std.triple.host()) !== "linux") {
+		return true;
+	}
+	const toolchain = await bootstrap.sdk();
+	const source = await tg.file`
+		#include <iconv.h>
+		#include <stdio.h>
+		#include <stdlib.h>
+		int main() {
+			const char *path = getenv("GCONV_PATH");
+			iconv_t cd = iconv_open("UTF-8", "ISO-8859-2");
+			printf("%s %s\\n", path ? path : "unset", cd == (iconv_t)-1 ? "failed" : "loaded");
+			return 0;
+		}
+	`;
+	const executable = await std
+		.build(std.shBootstrap`cc -xc ${source} -o ${tg.output}`)
+		.env(toolchain)
+		.then(tg.File.expect);
+	const manifest = await wrap.Manifest.read(executable);
+	if (manifest?.interpreter?.kind !== "ld-linux") {
+		return true;
+	}
+	const output = await std
+		.build(std.shBootstrap`${executable} > ${tg.output}`)
+		.then(tg.File.expect)
+		.then((file) => file.text);
+	const [path, status] = output.trim().split(" ");
+	tg.assert(path !== "unset", "expected GCONV_PATH to be set");
+	tg.assert(
+		status === "loaded",
+		`expected iconv to load a gconv module, got ${output}`,
+	);
+	return true;
+}
+
 /** Embed a newly checked-in executable without reopening its store path. */
 export async function testEmbedInput() {
 	if (std.triple.os(std.triple.host()) !== "linux") {
