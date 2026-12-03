@@ -403,19 +403,14 @@ async fn create_wrapper(options: &Options) -> tg::Result<()> {
 		// Create a file with the new blob and references.
 		Some(new_wrapper)
 	} else if let Some(library_paths) = library_paths {
-		// Mark the linker's search directories so runtime packaging can discard them while keeping dependencies declared by the library.
+		// If the linker generated a library, then add the library paths to its references.
 		let mut dependencies = output_file.dependencies().await?;
 		for path in library_paths {
 			let directory = path.resolve().await?;
 			let reference = tg::Reference::with_object(directory.id().into());
 			let object = directory.into();
 			dependencies.entry(reference).or_insert_with(|| {
-				let options = tg::referent::Options {
-					name: Some("tgld-library-path".into()),
-					..Default::default()
-				};
-				let referent = tg::Referent::new(Some(object), options);
-				Some(tg::file::Dependency(referent))
+				Some(tg::file::Dependency(tg::Referent::with_node(Some(object))))
 			});
 		}
 		let output_file_contents = output_file.contents().await?;
