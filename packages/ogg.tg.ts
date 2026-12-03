@@ -27,7 +27,7 @@ export function source() {
 		.then(tg.Directory.expect);
 }
 
-export type Arg = cmake.Arg;
+export type Arg = cmake.BuildArg;
 
 export function build(...args: tg.Args<Arg>) {
 	return cmake.build(

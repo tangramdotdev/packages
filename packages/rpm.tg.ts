@@ -18,7 +18,7 @@ import * as zstd from "zstd" with { source: "./zstd.tg.ts" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build"],
+		exports: ["default", "build", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://rpm.org",
@@ -167,6 +167,13 @@ export async function build(...args: tg.Args<Arg>) {
 }
 
 export default build;
+
+/** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
+export async function runtime(...args: tg.Args<Arg>) {
+	const directory = await std.wrap.runtimeBin(await build(...args));
+
+	return directory;
+}
 
 /** Rewrite the paths in the installed macros and pkg-config files. The platform paths that packages install into become the usual `/usr`, `/etc`, and `/var` paths, where GNUInstallDirs puts the configuration of a prefix under `/opt` in `/etc/opt` and `/var/opt`, rpmuncompress is found relative to the configuration directory, the helper scripts find bash on the `PATH`, and the external tools that the build scripts run are found on the `PATH` instead of at absolute paths that the build machine may lack. */
 async function fixup() {

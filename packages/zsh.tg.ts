@@ -3,7 +3,7 @@ import * as pcre2 from "pcre2" with { source: "./pcre2.tg.ts" };
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "build", "runtime"] },
 	homepage: "https://www.zsh.org/",
 	license: "https://sourceforge.net/p/zsh/code/ci/master/tree/LICENCE",
 	name: "zsh",
@@ -59,6 +59,13 @@ export function build(...args: tg.Args<Arg>) {
 }
 
 export default build;
+
+/** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
+export async function runtime(...args: tg.Args<Arg>) {
+	const directory = await std.wrap.runtimeBin(await build(...args));
+
+	return directory;
+}
 
 /** Wrap a shebang'd bash script to use this package's bach as the interpreter.. */
 export async function wrapScript(script: tg.File) {

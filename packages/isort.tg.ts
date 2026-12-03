@@ -2,7 +2,7 @@ import * as python from "python" with { source: "./python" };
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "build", "runtime"] },
 	homepage: "https://pycqa.github.io/isort/",
 	license: "MIT",
 	name: "isort",
@@ -49,6 +49,13 @@ export async function build(...args: tg.Args<Arg>) {
 }
 
 export default build;
+
+/** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
+export async function runtime(...args: tg.Args<Arg>) {
+	const directory = await std.wrap.runtimeBin(await build(...args));
+
+	return directory;
+}
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);

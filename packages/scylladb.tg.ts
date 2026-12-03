@@ -2,7 +2,7 @@ import * as std from "std" with { source: "./std" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build"],
+		exports: ["default", "build", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://www.scylladb.com/",
@@ -51,15 +51,21 @@ export async function build(...args: tg.Args<Arg>) {
 		.get("libexec/iotune")
 		.then(tg.File.expect);
 
+	// Load the binaries with the bundled ld.so, because the bundled libc does not work with another version's loader.
+	const ldso = await libDir.get("ld.so").then(tg.File.expect);
+	const interpreter = { kind: "ld-linux" as const, executable: ldso };
 	const scylla = await std.wrap(scyllaBinary, {
+		interpreter,
 		libraryPaths: [libDir],
 	});
 	const iotune = await std.wrap(iotuneBinary, {
+		interpreter,
 		libraryPaths: [libDir],
 	});
 	const nodetool = await std.wrap(scyllaBinary, {
-		libraryPaths: [libDir],
 		args: ["nodetool"],
+		interpreter,
+		libraryPaths: [libDir],
 	});
 	const libexec = tg.directory({
 		scylla,
@@ -80,6 +86,13 @@ export async function build(...args: tg.Args<Arg>) {
 }
 
 export default build;
+
+/** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
+export async function runtime(...args: tg.Args<Arg>) {
+	const directory = await std.wrap.runtimeBin(await build(...args));
+
+	return directory;
+}
 
 const linuxChecksums: { [key: string]: tg.Checksum } = {
 	x86_64:
@@ -105,5 +118,6 @@ export async function test() {
 			nodetool: { testArgs: ["help"] },
 		}),
 	};
+	await std.assert.pkg(runtime, { binaries: spec.binaries });
 	return await std.assert.pkg(build, spec);
 }
