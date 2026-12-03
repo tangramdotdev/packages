@@ -3915,10 +3915,10 @@ export async function testRuntimeBin() {
 export async function testRuntimeLibraryDependencies() {
 	const data = await tg.directory({ charset: tg.file("character map") });
 	const search = await tg.directory({ "libunused.a": tg.file("archive") });
-	const library = await tg.file("library", {
+	const library = await tg.file(`library loads ${data.id}/charset`, {
 		dependencies: {
 			[data.id]: data,
-			[search.id]: { node: search, options: { name: "tgld-library-path" } },
+			[search.id]: search,
 		},
 	});
 	const trimmed = await runtimeFile(library);
@@ -4519,16 +4519,41 @@ async function resolveFile(artifact: tg.File | tg.Symlink): Promise<tg.File> {
 	return tg.File.expect(resolved);
 }
 
-/** Keep a file's runtime dependencies, including unmarked dependencies from older linkers. */
+/** Keep the dependencies that a file refers to by ID in its contents, such as glibc's gconv modules, and drop the others, such as the linker's search directories. */
 async function runtimeDependencies(file: tg.File, replaced?: Set<string>) {
 	const dependencies = Object.entries(await file.dependencies).filter(
-		([key, dependency]) =>
-			!replaced?.has(key) && dependency?.options?.name !== "tgld-library-path",
+		([key]) => !replaced?.has(key),
 	);
-	return Object.fromEntries(dependencies);
+	if (dependencies.length === 0) {
+		return {};
+	}
+	const bytes = await file.bytes;
+	const kept = dependencies.filter(([key, dependency]) => {
+		const node = dependency?.node;
+		const id = tg.Object.is(node) ? node.id : key;
+		return containsAscii(bytes, id);
+	});
+	return Object.fromEntries(kept);
 }
 
-/** Remove the linker's search directories from a file. */
+/** Check whether bytes contain an ASCII string. */
+function containsAscii(bytes: Uint8Array, text: string): boolean {
+	const pattern = Array.from(text, (character) => character.charCodeAt(0));
+	const first = pattern[0];
+	if (first === undefined) {
+		return true;
+	}
+	let index = bytes.indexOf(first);
+	while (index !== -1 && index + pattern.length <= bytes.length) {
+		if (pattern.every((byte, offset) => bytes[index + offset] === byte)) {
+			return true;
+		}
+		index = bytes.indexOf(first, index + 1);
+	}
+	return false;
+}
+
+/** Copy a file with only the dependencies that its contents refer to. */
 async function runtimeFile(file: tg.File): Promise<tg.File> {
 	const output = await tg.file({
 		contents: await file.contents,
