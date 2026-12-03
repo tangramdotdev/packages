@@ -1181,7 +1181,7 @@ export async function testGconvPath() {
 	if (std.triple.os(std.triple.host()) !== "linux") {
 		return true;
 	}
-	const toolchain = await bootstrap.sdk();
+	const toolchain = await std.sdk();
 	const source = await tg.file`
 		#include <iconv.h>
 		#include <stdio.h>
@@ -1194,13 +1194,14 @@ export async function testGconvPath() {
 		}
 	`;
 	const executable = await std
-		.build(std.shBootstrap`cc -xc ${source} -o ${tg.output}`)
+		.build(std.sh`cc -xc ${source} -o ${tg.output}`)
 		.env(toolchain)
 		.then(tg.File.expect);
 	const manifest = await wrap.Manifest.read(executable);
-	if (manifest?.interpreter?.kind !== "ld-linux") {
-		return true;
-	}
+	tg.assert(
+		manifest?.interpreter?.kind === "ld-linux",
+		"expected a glibc executable",
+	);
 	const output = await std
 		.build(std.shBootstrap`${executable} > ${tg.output}`)
 		.then(tg.File.expect)
