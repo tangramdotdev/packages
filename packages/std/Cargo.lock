@@ -469,6 +469,7 @@ dependencies = [
  "crossterm 0.28.1",
  "futures",
  "proxy",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tangram_client",
