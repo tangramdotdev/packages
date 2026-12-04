@@ -102,7 +102,9 @@ impl File {
 		let range = location.range();
 		let original_size: usize = self.file_size()?.try_into().unwrap();
 		match range.len().cmp(&bytes.len()) {
-			Ordering::Equal => {},
+			Ordering::Equal => {
+				self[range].copy_from_slice(bytes);
+			},
 			Ordering::Greater => {
 				self[range.start..(range.start + bytes.len())].copy_from_slice(bytes);
 				self.copy_within(range.end..original_size, range.start + bytes.len());
@@ -215,4 +217,47 @@ impl DerefMut for File {
 
 fn align(m: u64, n: u64) -> u64 {
 	(m + n - 1) & !(n - 1)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	// A replacement of the same length as the bytes it replaces writes the new bytes.
+	#[test]
+	fn replace_same_length() {
+		let temp = tempfile::NamedTempFile::new().unwrap();
+		std::fs::write(temp.path(), b"head:old:tail").unwrap();
+		let mut file = File::open(temp.path(), false).unwrap();
+		let location = FileLocation {
+			offset: 5,
+			length: 3,
+		};
+		file.replace(location, b"new").unwrap();
+		drop(file);
+		assert_eq!(std::fs::read(temp.path()).unwrap(), b"head:new:tail");
+	}
+
+	// A replacement that is shorter or longer than the bytes it replaces moves the rest of the file.
+	#[test]
+	fn replace_different_length() {
+		let temp = tempfile::NamedTempFile::new().unwrap();
+		std::fs::write(temp.path(), b"head:old:tail").unwrap();
+		let mut file = File::open(temp.path(), false).unwrap();
+		let location = FileLocation {
+			offset: 5,
+			length: 3,
+		};
+		file.replace(location, b"newer").unwrap();
+		drop(file);
+		assert_eq!(std::fs::read(temp.path()).unwrap(), b"head:newer:tail");
+		let mut file = File::open(temp.path(), false).unwrap();
+		let location = FileLocation {
+			offset: 5,
+			length: 5,
+		};
+		file.replace(location, b"n").unwrap();
+		drop(file);
+		assert_eq!(std::fs::read(temp.path()).unwrap(), b"head:n:tail");
+	}
 }
