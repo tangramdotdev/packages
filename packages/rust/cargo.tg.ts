@@ -1428,7 +1428,7 @@ export async function standaloneHostCommand(
 	return tg.Command.expect(command);
 }
 
-/** A standalone host build reuses its target directory. Cargo considers every unit fresh when nothing changed, rebuilds what a change affects, and compiles nothing new in another target directory, also when the caller's variables and the host entries of its `PATH` change. A test runs the current build of an executable. */
+/** A standalone host build reuses its target directory. Cargo considers every unit fresh when nothing changed, rebuilds what a change affects, and compiles nothing and runs no build script again in another target directory, also when the caller's variables and the host entries of its `PATH` change. A build script sees a variable of the caller's shell only if it reports reading it. A test runs the current build of an executable. */
 export async function testStandaloneHost() {
 	const command = await standaloneHostCommand();
 	const args = await command.args;
@@ -1449,6 +1449,7 @@ export async function testStandaloneHost() {
 		cd work
 		export HOME="$PWD"
 		export CALLER_VARIABLE=original
+		export CALLER_REPORTED_VARIABLE=reported
 
 		build() {
 			log="${tg.output}/$1"
@@ -1479,6 +1480,14 @@ export async function testStandaloneHost() {
 			exit 1
 		fi
 		echo "every compilation of a crate was cached after the caller's environment changed" >&2
+
+		# Require every run of a build script to be cached too. Cargo keeps what a build script writes to its stderr in a file beside its output directory.
+		runs="$(find "$PWD/target/caller" -name stderr -exec grep -h 'runner_complete' {} + || true)"
+		if [ -z "$runs" ] || printf '%s\n' "$runs" | grep -q 'cached=false'; then
+			echo "expected every run of a build script to be cached after the caller's environment changed" >&2
+			printf '%s\n' "$runs" >&2
+			exit 1
+		fi
 
 		build unchanged
 		echo resame > shared/same.txt

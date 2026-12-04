@@ -73,8 +73,8 @@ pub async fn run() -> tg::Result<()> {
 
 	let (mut env, files) = build_env(source_template, &manifest_subpath).await?;
 
-	// Leave the variables that the build tracks out of the build script's run, and give them back to a run whose output reports that it reads them.
-	let excluded = caller::exclude_tracked(&mut env, &caller::tracked());
+	// Leave out the variables that the run gets back only if its output reports that it reads them.
+	let excluded = exclude_env(&mut env)?;
 
 	let mut spawn_args: tg::value::Array = Vec::with_capacity(1 + extra_args.len());
 	spawn_args.push(tg::Value::Template(script_template));
@@ -394,6 +394,17 @@ fn replace_rerun_paths(stdout: &str, source_dir: &str) -> String {
 			}
 		})
 		.collect()
+}
+
+// Leave the variables that the build tracks and the caller's variables of a host build out of a build script's run, and return the values that it held for them.
+fn exclude_env(env: &mut tg::value::Map) -> tg::Result<tg::value::Map> {
+	let mut excluded = caller::exclude_tracked(env, &caller::tracked());
+	let Some(caller) = caller::read() else {
+		return Ok(excluded);
+	};
+	let caller = caller::exclude(env, &caller, |name| std::env::var_os(name))?;
+	excluded.extend(caller);
+	Ok(excluded)
 }
 
 // Read the names of the variables that a build script reports reading with `cargo::rerun-if-env-changed` from the stdout in its output, whether or not it succeeded, or return nothing if the output holds none.
