@@ -86,7 +86,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	)
 	.await?;
 
-	let excluded = exclude_caller_env(&args, &mut env)?;
+	let excluded = exclude_env(&args, &mut env)?;
 
 	let name = args
 		.crate_name
@@ -119,7 +119,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		command_id,
 		outcome,
 		process_id,
-	} = spawn_compilation(process_arg, excluded).await?;
+	} = spawn_excluding(process_arg, excluded, env_deps).await?;
 	timing.spawn = spawn_start.elapsed();
 	let display_name = display_crate_name(args.crate_name.as_deref());
 
@@ -151,10 +151,14 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	Ok(())
 }
 
-// Leave the caller's variables out of a host build's compilation, and return the values that it held for them. Leave them out only of a compilation that writes its dependency information to its output directory, because the proxy reads there which of the variables the compilation reads, so that it can give them back.
-fn exclude_caller_env(args: &Args, env: &mut tg::value::Map) -> tg::Result<tg::value::Map> {
-	let Some(mut caller) = caller::read().filter(|_| args.emits_dep_info()) else {
+// Leave the variables that the build tracks and the caller's variables of a host build out of a compilation, and return the values that it held for them. Leave them out only of a compilation that writes its dependency information to its output directory, because the proxy reads there which of the variables the compilation reads, so that it can give them back.
+fn exclude_env(args: &Args, env: &mut tg::value::Map) -> tg::Result<tg::value::Map> {
+	if !args.emits_dep_info() {
 		return Ok(tg::value::Map::new());
+	}
+	let mut excluded = caller::exclude_tracked(env, &caller::tracked());
+	let Some(mut caller) = caller::read() else {
+		return Ok(excluded);
 	};
 
 	// Keep the variables that the package's build script sets for the compilation, because their values can be the caller's.
@@ -164,13 +168,18 @@ fn exclude_caller_env(args: &Args, env: &mut tg::value::Map) -> tg::Result<tg::v
 		}
 	}
 
-	caller::exclude(env, &caller, |name| std::env::var_os(name))
+	// Leave out the caller's variables.
+	let caller = caller::exclude(env, &caller, |name| std::env::var_os(name))?;
+	excluded.extend(caller);
+
+	Ok(excluded)
 }
 
-// Spawn a compilation without the excluded variables, then again with the ones that its dependency information names, which rustc also writes when the compilation fails, or with all of them if it wrote none or failed without naming one. Return the last spawn, whose output the compilation uses, as a cache hit only if every spawn was one.
-async fn spawn_compilation(
+// Spawn a process without the excluded variables, then again with the ones that `read` finds that it reads in its outcome, such as the names in a compilation's dependency information, which rustc also writes when the compilation fails, or with all of them if `read` finds nothing or the process failed without reading one. Return the last spawn, whose output the caller uses, as a cache hit only if every spawn was one.
+pub(crate) async fn spawn_excluding(
 	mut arg: tg::process::Arg,
 	mut excluded: tg::value::Map,
+	read: impl AsyncFn(&tg::process::Outcome) -> tg::Result<Option<BTreeSet<String>>>,
 ) -> tg::Result<Spawned> {
 	let mut cached = true;
 	loop {
@@ -181,7 +190,7 @@ async fn spawn_compilation(
 		if excluded.is_empty() {
 			return Ok(spawned);
 		}
-		let read = env_deps(&spawned.outcome).await?;
+		let read = read(&spawned.outcome).await?;
 		let failed = spawned.outcome.exit != 0;
 		let names = caller::needed(&excluded, read.as_ref(), failed);
 		if names.is_empty() {

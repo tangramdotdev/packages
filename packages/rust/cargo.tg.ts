@@ -52,6 +52,9 @@ type CommonArg = {
 	/** Target triple for the build. */
 	target?: string;
 
+	/** The names of the variables, declared in `env` or from the caller's shell, that the build's code reads only with `env!` or `option_env!`, which rustc reports in a compilation's dependency information. Through the proxy, a compilation or a build script runs without the listed variables, and runs again with the ones that it reads, which rustc reports for a compilation and a build script reports with `cargo::rerun-if-env-changed`, so that a change to a value compiles again only the crates that read it. A procedural macro or a build script that reads a listed variable with `std::env::var` without reporting it sees it as unset. `PATH` reaches every compilation even if it is listed. Do not list a variable that rustc, the linker, or Cargo reads without reporting it, such as `MACOSX_DEPLOYMENT_TARGET`. */
+	trackedEnv?: Array<string>;
+
 	/** Should the default features get disabled? Default: false. */
 	disableDefaultFeatures?: boolean;
 
@@ -166,6 +169,7 @@ async function mergeArgs(...args: tg.Args<MergedArg>) {
 			sdk: (a, b) => std.sdk.mergeArg(a, b),
 			subtreeEnv: (a, b) => std.env.arg(a ?? null, b ?? null),
 			subtreeSdk: (a, b) => std.sdk.mergeArg(a, b),
+			trackedEnv: "append",
 		},
 	});
 
@@ -243,6 +247,7 @@ async function runCommand(resolved: ResolvedRunArg): Promise<tg.Command> {
 		source,
 		target: target_,
 		targetDir,
+		trackedEnv = [],
 		useCargoVendor = false,
 	} = resolved;
 	const rustHost = rustTriple(host);
@@ -317,6 +322,10 @@ VENDORCFG`;
 
 	if (parallelJobs !== undefined) {
 		exports["CARGO_BUILD_JOBS"] = `${parallelJobs}`;
+	}
+
+	if (trackedEnv.length > 0) {
+		exports["TGRUSTC_TRACKED_ENV"] = trackedEnvValue(trackedEnv);
 	}
 
 	exported.push(...Object.keys(exports));
@@ -506,6 +515,7 @@ export async function build(
 		subcommand = "build",
 		target: target_,
 		timings = false,
+		trackedEnv = [],
 		useCargoVendor = false,
 		verbose = false,
 	} = { ...resolved, env: depsEnv };
@@ -810,6 +820,10 @@ fi`
 			TGRUSTC_SANDBOX_SDK: sandboxSdk,
 		};
 		envs.push(proxyEnv);
+	}
+
+	if (trackedEnv.length > 0) {
+		envs.push({ TGRUSTC_TRACKED_ENV: trackedEnvValue(trackedEnv) });
 	}
 
 	// Filter the workspace once for all of its build scripts. An in-tree build copies the source out of the store, so its build scripts already see only their own crate. The build scripts of a host build read the workspace itself, which can change after this command is created.
@@ -1285,6 +1299,17 @@ function callerEnvScript(
 else
 	unset TGRUSTC_CALLER_ENV
 fi`;
+}
+
+/** The value of `TGRUSTC_TRACKED_ENV`, which gives the proxy the names of the tracked variables, sorted and separated by spaces. */
+function trackedEnvValue(names: Array<string>) {
+	for (const name of names) {
+		tg.assert(
+			/^[^\s=]+$/.test(name),
+			`the name of a tracked variable must not be empty or hold whitespace or "=": ${JSON.stringify(name)}`,
+		);
+	}
+	return [...new Set(names)].sort().join(" ");
 }
 
 /** Quote a string as one word of a shell script. */

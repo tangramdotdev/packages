@@ -1,6 +1,7 @@
-use crate::{checkout, driver, outer, source};
-use futures::{FutureExt as _, future};
+use crate::{caller, checkout, driver, outer, source};
+use futures::future;
 use std::{
+	collections::BTreeSet,
 	os::unix::process::CommandExt as _,
 	path::{Path, PathBuf},
 	time::Instant,
@@ -70,7 +71,10 @@ pub async fn run() -> tg::Result<()> {
 
 	let executable = outer::driver().await?;
 
-	let (env, files) = build_env(source_template, &manifest_subpath).await?;
+	let (mut env, files) = build_env(source_template, &manifest_subpath).await?;
+
+	// Leave the variables that the build tracks out of the build script's run, and give them back to a run whose output reports that it reads them.
+	let excluded = caller::exclude_tracked(&mut env, &caller::tracked());
 
 	let mut spawn_args: tg::value::Array = Vec::with_capacity(1 + extra_args.len());
 	spawn_args.push(tg::Value::Template(script_template));
@@ -97,7 +101,7 @@ pub async fn run() -> tg::Result<()> {
 		command_id,
 		outcome,
 		process_id,
-	} = outer::spawn(process_arg).boxed().await?;
+	} = outer::spawn_excluding(process_arg, excluded, rerun_env).await?;
 	let elapsed_ms = start.elapsed().as_millis();
 	eprintln!(
 		"runner_complete crate_name={crate_name} cached={cached} elapsed_ms={elapsed_ms} process_id={process_id} command_id={command_id}"
@@ -390,6 +394,27 @@ fn replace_rerun_paths(stdout: &str, source_dir: &str) -> String {
 			}
 		})
 		.collect()
+}
+
+// Read the names of the variables that a build script reports reading with `cargo::rerun-if-env-changed` from the stdout in its output, whether or not it succeeded, or return nothing if the output holds none.
+async fn rerun_env(outcome: &tg::process::Outcome) -> tg::Result<Option<BTreeSet<String>>> {
+	let Some(output) = outcome
+		.output
+		.clone()
+		.and_then(|output| output.try_unwrap_object().ok())
+		.and_then(|object| object.try_unwrap_directory().ok())
+	else {
+		return Ok(None);
+	};
+	let Some(stdout) = output
+		.try_get("log/stdout")
+		.await?
+		.and_then(|artifact| artifact.try_unwrap_file().ok())
+	else {
+		return Ok(None);
+	};
+	let names = caller::rerun_env_names(&stdout.bytes().await?);
+	Ok(Some(names))
 }
 
 // Whether a build script runs directly because its package is named in `TGRUSTC_RUNNER_PASSTHROUGH`, for a build script that writes outside of `OUT_DIR`.
