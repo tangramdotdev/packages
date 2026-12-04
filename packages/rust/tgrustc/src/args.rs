@@ -103,4 +103,32 @@ impl Args {
 			.any(|args| args[0] == "--crate-type" && args[1] == "bin");
 		name && executable && std::env::var_os("CARGO_BIN_NAME").is_none()
 	}
+
+	// Whether rustc writes the dependency information of the compilation to its output directory, where it names the variables that the compilation reads. Rustc writes a `dep-info` output that has a path of its own to that path instead.
+	pub fn emits_dep_info(&self) -> bool {
+		self.values("--emit").contains(&"dep-info")
+	}
+
+	// Get the comma-separated values of each occurrence of an option, as `OPTION VALUE` or `OPTION=VALUE`.
+	fn values(&self, option: &str) -> Vec<&str> {
+		let mut values = Vec::new();
+		let mut iter = self.passthrough.iter();
+		while let Some(arg) = iter.next() {
+			let value = if arg == option {
+				let Some(value) = iter.next() else {
+					break;
+				};
+				value.as_str()
+			} else if let Some(value) = arg
+				.strip_prefix(option)
+				.and_then(|value| value.strip_prefix('='))
+			{
+				value
+			} else {
+				continue;
+			};
+			values.extend(value.split(','));
+		}
+		values
+	}
 }

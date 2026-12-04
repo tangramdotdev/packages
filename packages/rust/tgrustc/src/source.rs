@@ -33,10 +33,10 @@ enum Node {
 	Directory(BTreeMap<String, Node>),
 }
 
-// The dependency information that rustc writes for a compilation: the files that it reads, and each environment variable that the code reads at compile time, with its value as rustc escapes it if the variable is set.
+// The dependency information that rustc writes for a compilation: the files that it reads, and each environment variable that the code reads at compile time, with its value if the variable is set.
 #[derive(Debug, PartialEq)]
-struct DepInfo {
-	env: Vec<(String, Option<String>)>,
+pub(crate) struct DepInfo {
+	pub(crate) env: Vec<(String, Option<String>)>,
 	files: Vec<PathBuf>,
 }
 
@@ -396,8 +396,8 @@ fn dep_info_args(passthrough: &[String], path: &Path) -> Option<Vec<String>> {
 	Some(arguments)
 }
 
-// Parse the dependency information that rustc writes: the prerequisites of its first rule, whose paths escape spaces with a backslash, and its `# env-dep:` lines.
-fn parse_dep_info(text: &str) -> Option<DepInfo> {
+// Parse the dependency information that rustc writes: the prerequisites of its first rule, whose paths escape spaces with a backslash, and its `# env-dep:` lines, which escape backslashes, newlines, and carriage returns in names and values. Return nothing if an `# env-dep:` line holds an escape that rustc does not write.
+pub(crate) fn parse_dep_info(text: &str) -> Option<DepInfo> {
 	// Split the prerequisites of the first rule at the spaces that are not escaped.
 	let rule = text
 		.lines()
@@ -422,18 +422,21 @@ fn parse_dep_info(text: &str) -> Option<DepInfo> {
 		files.push(PathBuf::from(file));
 	}
 
-	// Read each variable and its value, if it is set.
+	// Read each variable and its value, if it is set, undoing the escapes with which rustc writes them.
 	let env = text
 		.lines()
-		.filter_map(|line| {
-			let variable = line.strip_prefix("# env-dep:")?;
+		.filter_map(|line| line.strip_prefix("# env-dep:"))
+		.map(|variable| {
 			let entry = match variable.split_once('=') {
-				Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
-				None => (variable.to_owned(), None),
+				Some((name, value)) => (
+					outer::unescape_depfile_env_value(name)?,
+					Some(outer::unescape_depfile_env_value(value)?),
+				),
+				None => (outer::unescape_depfile_env_value(variable)?, None),
 			};
 			Some(entry)
 		})
-		.collect();
+		.collect::<Option<_>>()?;
 
 	let dep_info = DepInfo { env, files };
 	Some(dep_info)
@@ -446,7 +449,7 @@ fn build_script_files(
 	cwd: &Path,
 ) -> Option<BTreeMap<PathBuf, PathBuf>> {
 	// Check the variables that the build script reads.
-	let directory = outer::escape_depfile_env_value(&crate_directory.display().to_string());
+	let directory = crate_directory.display().to_string();
 	let reads_directory = dep_info.env.iter().any(|(name, value)| {
 		matches!(name.as_str(), "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH")
 			|| value

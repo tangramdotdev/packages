@@ -1,6 +1,7 @@
 use tangram_client::prelude::*;
 
 mod args;
+mod caller;
 mod checkout;
 mod driver;
 mod launcher;
@@ -23,6 +24,11 @@ fn main_inner() -> tg::Result<()> {
 	}
 	if std::env::var("TGRUSTC_RUNNER_DRIVER").is_ok() {
 		return runner::run_driver();
+	}
+	// Print the record of a host build's caller environment, whose arguments name the variables that the build sets.
+	if std::env::args().nth(1).as_deref() == Some("caller-env") {
+		let names = std::env::args().skip(2).collect::<Vec<_>>();
+		return caller::print(&names);
 	}
 	// The runner subcommand has its own argv shape; dispatch before parsing
 	// rustc args.

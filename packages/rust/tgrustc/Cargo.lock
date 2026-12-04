@@ -2542,6 +2542,7 @@ dependencies = [
  "tangram_client",
  "tempfile",
  "tokio",
+ "toml",
  "which",
 ]
 

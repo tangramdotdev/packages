@@ -140,12 +140,13 @@ fn placed_files_with_the_same_contents_are_distinct() {
 
 #[test]
 fn parse_dep_info_reads_files_and_variables() {
-	let text = "/tmp/out/dep-info.d: app/build.rs app/build/gen.rs app/build/data\\ dir.txt /registry/sys-1.0/build.rs\n\napp/build.rs:\napp/build/gen.rs:\napp/build/data\\ dir.txt:\n/registry/sys-1.0/build.rs:\n\n# env-dep:CARGO_PKG_NAME=app\n# env-dep:PATTERN=a=b\\\\c\n# env-dep:UNSET\n";
+	let text = "/tmp/out/dep-info.d: app/build.rs app/build/gen.rs app/build/data\\ dir.txt /registry/sys-1.0/build.rs\n\napp/build.rs:\napp/build/gen.rs:\napp/build/data\\ dir.txt:\n/registry/sys-1.0/build.rs:\n\n# env-dep:CARGO_PKG_NAME=app\n# env-dep:ESCAPED\\\\NAME=a\\nb\\rc\n# env-dep:PATTERN=a=b\\\\c\n# env-dep:UNSET\\\\NAME\n";
 	let expected = DepInfo {
 		env: vec![
 			("CARGO_PKG_NAME".to_owned(), Some("app".to_owned())),
-			("PATTERN".to_owned(), Some("a=b\\\\c".to_owned())),
-			("UNSET".to_owned(), None),
+			("ESCAPED\\NAME".to_owned(), Some("a\nb\rc".to_owned())),
+			("PATTERN".to_owned(), Some("a=b\\c".to_owned())),
+			("UNSET\\NAME".to_owned(), None),
 		],
 		files: vec![
 			PathBuf::from("app/build.rs"),
@@ -159,7 +160,14 @@ fn parse_dep_info_reads_files_and_variables() {
 
 #[test]
 fn parse_dep_info_rejects_an_empty_or_malformed_file() {
-	for text in ["", "\n\n", "# env-dep:NAME=value\n", "app/build.rs\n"] {
+	for text in [
+		"",
+		"\n\n",
+		"# env-dep:NAME=value\n",
+		"app/build.rs\n",
+		"/tmp/out/dep-info.d: \n# env-dep:NAME=a\\tb\n",
+		"/tmp/out/dep-info.d: \n# env-dep:NAME\\\n",
+	] {
 		assert_eq!(parse_dep_info(text), None, "{text:?}");
 	}
 	let expected = DepInfo {
