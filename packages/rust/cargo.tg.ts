@@ -72,6 +72,9 @@ export type Arg = CommonArg & {
 	/** If the build requires network access, provide a checksum or the string "any" to accept any result. */
 	checksum?: tg.Checksum;
 
+	/** Experimental. Include Cargo's target directory in the output as `target`, without the data of incremental compilation, so that a later build can start from it with `warmTargetDir`. The directory records the source and the environment of the build. The build compiles a copy of the source, as `buildInTree` does. Default: false. */
+	keepTargetDir?: boolean;
+
 	/** Should this build have network access? Must set a checksum to enable. Default: false. */
 	network?: boolean;
 
@@ -104,6 +107,9 @@ export type Arg = CommonArg & {
 
 	/** Whether to enable verbose logging. */
 	verbose?: boolean;
+
+	/** Experimental. Start from the `target` directory in the output of an earlier build with `keepTargetDir`, so that Cargo compiles only the units that the changes to the source affect. The build gives each file that differs from the earlier source a modification time after that of every file in the target directory, and every other file of the source a time before it. The build starts from an empty target directory when its environment differs from that of the earlier build. The build compiles a copy of the source, as `buildInTree` does. */
+	warmTargetDir?: tg.Directory;
 };
 
 /** The result of arg() - an Arg with build, host, and source guaranteed to be resolved. */
@@ -433,6 +439,16 @@ ${execLine}
 	});
 }
 
+/** The modification times, in seconds since the epoch, that a build with a warm target directory gives the unchanged files of the source, the files of the target directory, and the changed files of the source. Cargo compiles a unit again when a file that it read is newer than the unit's dependency information. */
+const warmSourceTime = 946684800;
+const warmTargetTime = warmSourceTime + 86400;
+const warmChangedTime = warmTargetTime + 86400;
+
+/** Format a time in seconds since the epoch for `touch -d`, whose BSD and GNU versions both accept an ISO 8601 time. */
+function touchTime(seconds: number) {
+	return new Date(seconds * 1000).toISOString();
+}
+
 /** Build with cargo. By default, this runs a sandboxed build and returns its output. Setting `targetDir` to `true` or a path returns a command to run Cargo on the host. Use `run` when the result must be typed as a command. */
 export function build(
 	...args: tg.Args<Arg & { targetDir?: false }>
@@ -471,6 +487,7 @@ export async function build(
 		env: env_,
 		features = [],
 		host,
+		keepTargetDir = false,
 		manifestSubdir,
 		network = false,
 		packages = [],
@@ -489,6 +506,7 @@ export async function build(
 		timings = false,
 		useCargoVendor = false,
 		verbose = false,
+		warmTargetDir,
 	} = { ...resolved, env: depsEnv };
 	const rustHost = rustTriple(host);
 	const os = std.triple.os(rustHost);
@@ -497,9 +515,17 @@ export async function build(
 	const crossCompiling = target !== rustHost;
 	const linuxToDarwin = os === "linux" && std.triple.os(target) === "darwin";
 
+	// Compile a copy of the source when the build keeps its target directory or starts from an earlier one, so that the build can set the modification time of each file.
+	const warm = keepTargetDir || warmTargetDir !== undefined;
+	const inTree = buildInTree || warm;
+
 	tg.assert(
 		!runOnHost || !captureStderr,
 		"host builds stream their diagnostics directly",
+	);
+	tg.assert(
+		!runOnHost || !warm,
+		"a host build keeps its target directory outside of Tangram",
 	);
 	if (linuxToDarwin && !standalone) {
 		throw new Error(
@@ -622,7 +648,7 @@ directory = "${vendoredDir}"`;
 
 	const prepareSource = runOnHost
 		? tg`export TGRUSTC_SOURCE_DIR="$(pwd -P)"\nexport TGRUSTC_RUNNER_WORKSPACE="$TGRUSTC_SOURCE_DIR"`
-		: buildInTree
+		: inTree
 			? tg`cp -R ${source}/. $PWD/work\nchmod -R u+w $PWD/work\nexport TGRUSTC_SOURCE_DIR="$PWD/work"`
 			: tg`export TGRUSTC_SOURCE_DIR=$(realpath ${source})`;
 
@@ -690,23 +716,16 @@ fi`
 		done
 	`
 			: null;
-	const buildScript = tg.Template.join(
-		"\n",
-		preparePaths,
-		prepareSource,
-		pre ?? null,
-		enterSource,
-		prepareBuildDir,
-		buildCommand,
-		// Append the stderr that Cargo captured from each build script, which holds the runner's statistics.
-		captureStderr
-			? tg`find "$SCRATCH_TARGET_DIR" -type f -name stderr -exec cat {} + >> "${tg.output}/cargo-stderr.log"`
-			: null,
-		install,
-		timings && !runOnHost
-			? tg`if [ -d "$SCRATCH_TARGET_DIR/cargo-timings" ]; then cp -R "$SCRATCH_TARGET_DIR/cargo-timings" "${tg.output}/cargo-timings"; fi`
-			: null,
-	);
+
+	// Give every file of a copied source the same modification time in each build that keeps or reuses a target directory, because Cargo runs a build script that does not name the files that it reads again when the most recent time in its package changes.
+	const prepareSourceTimes = warm
+		? tg`find "$TGRUSTC_SOURCE_DIR" -exec touch -h -d ${touchTime(warmSourceTime)} {} +`
+		: null;
+
+	// Move the target directory to the output without the data of incremental compilation.
+	const keepTarget = keepTargetDir
+		? tg`find "$SCRATCH_TARGET_DIR" -type d -name incremental -prune -exec rm -rf {} +\nmv "$SCRATCH_TARGET_DIR" "${tg.output}/target"`
+		: null;
 
 	// Use the SDK's `gcc` to enable Tangram linking on non-cross builds.
 	let compilerName = "gcc";
@@ -794,7 +813,7 @@ fi`
 	}
 
 	// Filter the workspace once for all of its build scripts. An in-tree build copies the source out of the store, so its build scripts already see only their own crate. The build scripts of a host build read the workspace itself, which can change after this command is created.
-	if (proxy && !buildInTree && !runOnHost) {
+	if (proxy && !inTree && !runOnHost) {
 		const runnerWorkspace = await tg
 			.build(filterRunnerWorkspace, source)
 			.then(tg.Directory.expect);
@@ -906,6 +925,75 @@ fi`
 		});
 	}
 
+	// Identify the environment and the script that runs before Cargo in a build that keeps or reuses a target directory, because Cargo does not track every input that they provide, such as the linker that it runs by name.
+	const environment = warm
+		? (
+				await tg.command({
+					args: [await tg`${pre ?? ""}`],
+					env,
+					executable: { path: "/bin/sh" },
+				})
+			).id
+		: undefined;
+
+	// Start from the earlier target directory when the earlier build had the same environment. Give its files a modification time after that of every unchanged file of the source and before that of every changed file.
+	let restoreTarget: tg.Template | null = null;
+	if (warmTargetDir !== undefined) {
+		const previousEnvironment = await warmTargetDir
+			.get(".tangram-environment")
+			.then(tg.File.expect)
+			.then((file) => file.text);
+		if (previousEnvironment === environment) {
+			const previousSource = await warmTargetDir
+				.get(".tangram-source")
+				.then(tg.Directory.expect);
+			const targetDirectory = await tg.directory(warmTargetDir, {
+				".tangram-environment": null,
+				".tangram-source": null,
+			});
+			const changed = await changedSourcePaths(previousSource, source);
+			// Copy the extended attributes that record the dependencies of each file, which the BSD `cp` copies by default, and do not preserve hard links, because Cargo writes some files in place. Do not preserve ownership, which a sandbox on Linux cannot set.
+			const copyFlags =
+				os === "darwin" ? "-R" : "-a --no-preserve=links,ownership";
+			const touchChanged =
+				changed.length > 0
+					? tg`(cd "$TGRUSTC_SOURCE_DIR" && xargs -d '\\n' touch -h -d ${touchTime(warmChangedTime)} -- < ${tg.file(`${changed.join("\n")}\n`)})`
+					: null;
+			restoreTarget = await tg.Template.join(
+				"\n",
+				tg`cp ${copyFlags} ${targetDirectory}/. "$SCRATCH_TARGET_DIR"`,
+				tg`chmod -R u+w "$SCRATCH_TARGET_DIR"`,
+				tg`find "$SCRATCH_TARGET_DIR" -exec touch -h -d ${touchTime(warmTargetTime)} {} +`,
+				touchChanged,
+			);
+		} else {
+			console.log(
+				"the environment differs from that of the warm target directory, so the build starts from an empty target directory",
+			);
+		}
+	}
+
+	const buildScript = tg.Template.join(
+		"\n",
+		preparePaths,
+		prepareSource,
+		prepareSourceTimes,
+		restoreTarget,
+		pre ?? null,
+		enterSource,
+		prepareBuildDir,
+		buildCommand,
+		// Append the stderr that Cargo captured from each build script, which holds the runner's statistics. A build that starts from an earlier target directory appends only the stderr of the build scripts that ran again.
+		captureStderr
+			? tg`find "$SCRATCH_TARGET_DIR" -type f -name stderr ${restoreTarget !== null ? `-newermt @${warmTargetTime} ` : ""}-exec cat {} + >> "${tg.output}/cargo-stderr.log"`
+			: null,
+		install,
+		timings && !runOnHost
+			? tg`if [ -d "$SCRATCH_TARGET_DIR/cargo-timings" ]; then cp -R "$SCRATCH_TARGET_DIR/cargo-timings" "${tg.output}/cargo-timings"; fi`
+			: null,
+		keepTarget,
+	);
+
 	if (runOnHost) {
 		if (typeof targetDir === "string") {
 			env = await std.env.arg(env, { CARGO_TARGET_DIR: targetDir });
@@ -975,6 +1063,18 @@ fi`
 		if (timingsDir) {
 			result["cargo-timings"] = timingsDir;
 		}
+	}
+
+	// Record the source and the environment of the build with its target directory.
+	if (keepTargetDir) {
+		tg.assert(environment !== undefined);
+		const targetDirectory = await artifact
+			.get("target")
+			.then(tg.Directory.expect);
+		result["target"] = await tg.directory(targetDirectory, {
+			".tangram-environment": tg.file(environment),
+			".tangram-source": source,
+		});
 	}
 
 	return tg.directory(result);
@@ -1109,6 +1209,54 @@ export async function filterRunnerWorkspace(
 	}
 
 	return filter(source);
+}
+
+/** Find the paths of the files in a source that differ from an earlier source. A removal from a directory adds the manifest of the package that contains the directory, so that Cargo runs the package's build script again when the script does not name the files that it reads. */
+async function changedSourcePaths(
+	previous: tg.Directory,
+	current: tg.Directory,
+): Promise<Array<string>> {
+	const paths: Array<string> = [];
+	const compare = async (
+		previous: tg.Directory | undefined,
+		current: tg.Directory,
+		path: string,
+		manifest: string | undefined,
+	): Promise<void> => {
+		const previousEntries =
+			previous !== undefined ? await previous.entries : {};
+		const currentEntries = await current.entries;
+		const join = (name: string) => (path === "" ? name : `${path}/${name}`);
+		if (currentEntries["Cargo.toml"] instanceof tg.File) {
+			manifest = join("Cargo.toml");
+		}
+		await Promise.all(
+			Object.entries(currentEntries).map(async ([name, artifact]) => {
+				const previousArtifact = previousEntries[name];
+				if (previousArtifact?.id === artifact.id) {
+					return;
+				}
+				if (artifact instanceof tg.Directory) {
+					const previousDirectory =
+						previousArtifact instanceof tg.Directory
+							? previousArtifact
+							: undefined;
+					await compare(previousDirectory, artifact, join(name), manifest);
+				} else {
+					paths.push(join(name));
+				}
+			}),
+		);
+		const removed = Object.keys(previousEntries).some(
+			(name) => !(name in currentEntries),
+		);
+		if (removed && manifest !== undefined) {
+			paths.push(manifest);
+		}
+	};
+	await compare(previous, current, "", undefined);
+
+	return [...new Set(paths)].sort();
 }
 
 /** Run `cargo vendor` to download dependencies. */
@@ -1290,6 +1438,7 @@ export async function test() {
 	tests.push(testUnproxiedWorkspace());
 	tests.push(testUnproxiedWorkspaceCross());
 	tests.push(testVendorDependencies());
+	tests.push(testWarmTargetDir());
 	await Promise.all(tests);
 
 	return true;
@@ -1618,6 +1767,230 @@ export async function testStandaloneHostTargets() {
 	}
 
 	return output;
+}
+
+/** Experimental. A build starts from the target directory of an earlier build, with the proxy and without it. */
+export async function testWarmTargetDir() {
+	await Promise.all([false, true].map((proxy) => warmTargetDirCase(proxy)));
+	return true;
+}
+
+/** Build a workspace, and build it again from the earlier target directory without a change, after an edit to a library, after an edit to a file that only the library's build script reads, after the edit to the library is undone, to run the tests, and with another environment. Cargo considers every unit fresh when nothing changed, and compiles exactly the units that an edit affects. */
+async function warmTargetDirCase(proxy: boolean) {
+	// Give the library a build script that reads a file of its package without naming it, so that Cargo runs the build script again when any file of the package changes.
+	const fixture = await tests.get("hello-workspace").then(tg.Directory.expect);
+	const source = await tg.directory(fixture, {
+		"packages/greeting/build.rs": tg.file`
+			fn main() {
+				let suffix = std::fs::read_to_string("suffix.txt").unwrap();
+				println!("cargo:rustc-env=GREETING_SUFFIX={}", suffix.trim());
+			}
+		`,
+		"packages/greeting/src/lib.rs": tg.file(
+			'pub const GREETING: &str = concat!("Hello from a workspace", env!("GREETING_SUFFIX"));\n',
+		),
+		"packages/greeting/suffix.txt": tg.file("!\n"),
+	});
+	const editedLibrary = await tg.directory(source, {
+		"packages/greeting/src/lib.rs": tg.file(
+			'pub const GREETING: &str = concat!("Hello from an edited workspace", env!("GREETING_SUFFIX"));\n',
+		),
+	});
+	const editedSuffix = await tg.directory(source, {
+		"packages/greeting/suffix.txt": tg.file("?\n"),
+	});
+	const arg = {
+		captureStderr: true,
+		env: { CARGO_TERM_VERBOSE: "true" },
+		profile: "dev",
+		proxy,
+	};
+
+	// Build the workspace and keep its target directory, which holds no data of incremental compilation.
+	const first = await build(arg, { keepTargetDir: true, source });
+	const target = await first.get("target").then(tg.Directory.expect);
+	tg.assert(
+		!(await containsDirectory(target, "incremental")),
+		"the target directory should not hold the data of incremental compilation",
+	);
+
+	// Build the workspace again from the target directory, without a change, after each edit, and after the edit to the library is undone.
+	const unchanged = await build(arg, { source, warmTargetDir: target });
+	const library = await build(arg, {
+		keepTargetDir: true,
+		source: editedLibrary,
+		warmTargetDir: target,
+	});
+	const suffix = await build(arg, {
+		source: editedSuffix,
+		warmTargetDir: target,
+	});
+	const undone = await build(arg, {
+		source,
+		warmTargetDir: await library.get("target").then(tg.Directory.expect),
+	});
+
+	// Run the tests of the default member from the target directory, which compiles only its test harness.
+	const test = await build(arg, {
+		source,
+		subcommand: "test",
+		warmTargetDir: target,
+	});
+
+	// Build from the target directory with another environment, which starts from an empty target directory.
+	const environment = await build(arg, {
+		env: { TANGRAM_WARM_TARGET_DIR_TEST: "1" },
+		source,
+		warmTargetDir: target,
+	});
+
+	// Check the output of each build, the units that Cargo compiled, and the compilations that went through the proxy.
+	const all = ["bytes", "cli", "greeting"];
+	const edited = ["cli", "greeting"];
+	const cases: Array<{
+		compiled: Array<string>;
+		crates: Array<string>;
+		message: string | undefined;
+		name: string;
+		output: tg.Directory;
+	}> = [
+		{
+			compiled: all,
+			crates: ["build_script_build", ...all],
+			message: "Hello from a workspace!",
+			name: "first",
+			output: first,
+		},
+		{
+			compiled: [],
+			crates: [],
+			message: "Hello from a workspace!",
+			name: "unchanged",
+			output: unchanged,
+		},
+		{
+			compiled: edited,
+			crates: edited,
+			message: "Hello from an edited workspace!",
+			name: "library",
+			output: library,
+		},
+		{
+			compiled: edited,
+			crates: edited,
+			message: "Hello from a workspace?",
+			name: "suffix",
+			output: suffix,
+		},
+		{
+			compiled: edited,
+			crates: edited,
+			message: "Hello from a workspace!",
+			name: "undone",
+			output: undone,
+		},
+		{
+			compiled: ["cli"],
+			crates: ["cli"],
+			message: undefined,
+			name: "test",
+			output: test,
+		},
+		{
+			compiled: all,
+			crates: ["build_script_build", ...all],
+			message: "Hello from a workspace!",
+			name: "environment",
+			output: environment,
+		},
+	];
+	const earlierLines = new Set<string>();
+	for (const { compiled, crates, message, name, output } of cases) {
+		const description = `the ${name} build with proxy=${proxy}`;
+		if (message !== undefined) {
+			const stdout = await $`${output}/bin/cli > ${tg.output}`.then(
+				tg.File.expect,
+			);
+			const text = (await stdout.text).trim();
+			tg.assert(text === message, `${description} printed "${text}"`);
+		}
+		const log = await output
+			.get("cargo-stderr.log")
+			.then(tg.File.expect)
+			.then((file) => file.text);
+		const lines = log.split("\n");
+
+		// Check the packages that Cargo compiled and those that it found fresh.
+		const packages = (status: string) =>
+			[...log.matchAll(new RegExp(`^ *${status} (\\S+) v`, "gm"))]
+				.map((match) => match[1])
+				.sort();
+		const fresh = all.filter((name) => !compiled.includes(name));
+		tg.assert(
+			JSON.stringify(packages("Compiling")) === JSON.stringify(compiled) &&
+				JSON.stringify(packages("Fresh")) === JSON.stringify(fresh),
+			`${description} should compile ${compiled} and find ${fresh} fresh: ${log}`,
+		);
+
+		// Check the crates that Cargo ran the compiler or the proxy for, which it reports with `Running`.
+		const running = lines
+			.filter((line) => /^ *Running `/.test(line))
+			.flatMap((line) => /--crate-name (\S+)/.exec(line)?.[1] ?? [])
+			.sort();
+		tg.assert(
+			JSON.stringify(running) === JSON.stringify(crates),
+			`${description} should run the compiler for ${crates}, but ran it for ${running}: ${log}`,
+		);
+		if (name === "unchanged") {
+			tg.assert(
+				!lines.some((line) => /^ *Running `/.test(line)),
+				`${description} should run no command: ${log}`,
+			);
+		}
+
+		// Check the crates that went through the proxy. Cargo replays the stderr of a fresh unit, so a line that an earlier build printed is a replay.
+		if (proxy) {
+			const proxied = lines
+				.filter(
+					(line) =>
+						line.startsWith("proxy_complete ") && !earlierLines.has(line),
+				)
+				.flatMap((line) => /crate_name=(\w+)/.exec(line)?.[1] ?? [])
+				.sort();
+			tg.assert(
+				JSON.stringify(proxied) === JSON.stringify(crates),
+				`${description} should compile ${crates} through the proxy, but compiled ${proxied}: ${log}`,
+			);
+		}
+		for (const line of lines) {
+			earlierLines.add(line);
+		}
+	}
+
+	// A build that finds every unit fresh installs the executable of the earlier build with its dependencies.
+	const executable = async (output: tg.Directory) =>
+		(await output.get("bin/cli").then(tg.File.expect)).id;
+	tg.assert(
+		(await executable(unchanged)) === (await executable(first)),
+		"a build that finds every unit fresh should install the same executable",
+	);
+
+	return true;
+}
+
+/** Whether a directory contains a directory with a name at any depth. */
+async function containsDirectory(
+	directory: tg.Directory,
+	name: string,
+): Promise<boolean> {
+	for await (const [entryName, artifact] of directory) {
+		if (artifact instanceof tg.Directory) {
+			if (entryName === name || (await containsDirectory(artifact, name))) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 export async function testStandaloneBuildScript() {
