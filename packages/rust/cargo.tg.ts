@@ -1471,6 +1471,12 @@ export async function testStandaloneHost() {
 		mkdir -p "${tg.output}"
 		build initial
 
+		# Require the build script to have read the caller's variable that it reports. Cargo keeps what a build script writes to its stderr in a file beside its output directory.
+		if ! find "$PWD/target" -name stderr -exec grep -h 'caller_reported_variable' {} + | grep -qx 'caller_reported_variable=reported'; then
+			echo "expected the build script to read the caller's variable that it reports" >&2
+			exit 1
+		fi
+
 		# Build again in a new target directory from a shell whose variable and PATH changed, and require every compilation of a crate to be cached before any later step. A probe of the compiler writes no dependency information, so it keeps the caller's variables.
 		CALLER_VARIABLE=changed PATH="$PATH:/changed" CARGO_TARGET_DIR="$PWD/target/caller" build caller
 		compilations="$(grep 'proxy_complete' "${tg.output}/caller" | grep -Ev ' crate_name=(___|unknown) ' || true)"
@@ -1481,7 +1487,7 @@ export async function testStandaloneHost() {
 		fi
 		echo "every compilation of a crate was cached after the caller's environment changed" >&2
 
-		# Require every run of a build script to be cached too. Cargo keeps what a build script writes to its stderr in a file beside its output directory.
+		# Require every run of a build script to be cached too.
 		runs="$(find "$PWD/target/caller" -name stderr -exec grep -h 'runner_complete' {} + || true)"
 		if [ -z "$runs" ] || printf '%s\n' "$runs" | grep -q 'cached=false'; then
 			echo "expected every run of a build script to be cached after the caller's environment changed" >&2
