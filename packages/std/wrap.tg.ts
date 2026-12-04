@@ -1004,7 +1004,7 @@ export namespace wrap {
 		return output;
 	}
 
-	/** Narrow an ELF wrapper's library paths to the libraries required by the executable, loader, and preloads. Keep their declared runtime dependencies and the original wrapper binary. */
+	/** Narrow an ELF wrapper's library paths to the libraries required by the executable, loader, and preloads, and keep only the dependencies that its manifest declares. The copies of the executable, the loader, the preloads, and the libraries carry no dependencies of their own, so anything that they load at run time, such as glibc's gconv modules through `GCONV_PATH`, must be declared in the manifest. */
 	export async function runtime(wrapper: tg.File): Promise<tg.File> {
 		// Read the manifest, and find its references among the wrapper's dependencies, which carry their authorization.
 		const manifest = await wrap.Manifest.read(wrapper);
@@ -1100,9 +1100,7 @@ export namespace wrap {
 				libraryPaths: await Promise.all(libraryDirectories.map(template)),
 				path: await template(await runtimeFile(loader)),
 				preloads: await Promise.all(
-					preloads.map(async (preload) =>
-						template(await runtimeFile(preload)),
-					),
+					preloads.map(async (preload) => template(await runtimeFile(preload))),
 				),
 			},
 		};
@@ -1118,23 +1116,16 @@ export namespace wrap {
 			references.set(object.id, reference);
 		}
 
-		// Replace the manifest in the target's existing binary and retain its other declared dependencies.
+		// Replace the manifest in a copy of the wrapper's binary without its dependencies, so that the copy depends only on what its manifest declares.
 		const binary = await tg.file({
 			contents: wrapper.contents,
 			executable: true,
 		});
-		const rewritten = await wrap.Manifest.write(
+		const output = await wrap.Manifest.write(
 			binary,
 			runtimeManifest,
 			references,
 		);
-		const original = new Set<string>(
-			[...manifestDependencies(manifest)].map((object) => object.id),
-		);
-		const output = await tg.file(rewritten, {
-			dependencies: await runtimeDependencies(wrapper, original),
-			executable: true,
-		});
 
 		return output;
 	}
@@ -3920,11 +3911,12 @@ export async function testRuntimeLibraryDependencies() {
 			[data.id]: data,
 			[search.id]: { node: search, options: { name: "tgld-library-path" } },
 		},
+		executable: true,
 	});
 	const trimmed = await runtimeFile(library);
-	const dependencies = await trimmed.dependencies;
-	tg.assert(dependencies[data.id]?.node?.id === data.id);
-	tg.assert(dependencies[search.id] === undefined);
+	tg.assert(Object.keys(await trimmed.dependencies).length === 0);
+	tg.assert((await trimmed.executable) === true);
+	tg.assert((await trimmed.contents).id === (await library.contents).id);
 
 	return true;
 }
@@ -3955,9 +3947,11 @@ EOF
 	const libraryPath = await files.get("lib").then(tg.Directory.expect);
 	const preload = await files.get("preload.so").then(tg.File.expect);
 	const program = await files.get("main").then(tg.File.expect);
+	const data = await tg.directory({ charset: tg.file("character map") });
 	const wrapper = await wrap(program, {
 		host,
 		buildToolchain,
+		env: { TEST_DATA: data },
 		libraryPaths: [{ path: libraryPath, preserve: true }],
 		preloads: [preload],
 	});
@@ -3966,6 +3960,37 @@ EOF
 		.build(std.shBootstrap`${runtime} > ${tg.output}`)
 		.then(tg.File.expect);
 	tg.assert((await output.text) === "42\n");
+
+	// Check that the copy depends on exactly what its manifest declares, including the data in its env, and that its libraries carry no dependencies.
+	const manifest = await wrap.Manifest.read(runtime);
+	tg.assert(manifest !== undefined, "expected a wrapper");
+	const declared = new Set(
+		[...manifestDependencies(manifest)].map((object) => object.id),
+	);
+	const dependencies = new Set(Object.keys(await runtime.dependencies));
+	tg.assert(declared.has(data.id), "expected the env's data to be declared");
+	tg.assert(
+		declared.size === dependencies.size &&
+			[...declared].every((id) => dependencies.has(id)),
+		"expected the copy to depend on exactly its manifest's references",
+	);
+	const interpreter = manifest.interpreter;
+	tg.assert(
+		interpreter?.kind === "ld-linux" || interpreter?.kind === "ld-musl",
+		"expected an ld-linux or ld-musl interpreter",
+	);
+	for (const libraryPath of interpreter.libraryPaths ?? []) {
+		const [component] = libraryPath.components;
+		tg.assert(component?.kind === "artifact");
+		const directory = tg.Directory.expect(tg.Artifact.withId(component.value));
+		for (const entry of Object.values(await directory.entries)) {
+			tg.assert(
+				!(entry instanceof tg.File) ||
+					Object.keys(await entry.dependencies).length === 0,
+				"expected the copied libraries to carry no dependencies",
+			);
+		}
+	}
 
 	return true;
 }
@@ -4519,20 +4544,10 @@ async function resolveFile(artifact: tg.File | tg.Symlink): Promise<tg.File> {
 	return tg.File.expect(resolved);
 }
 
-/** Keep a file's runtime dependencies, including unmarked dependencies from older linkers. */
-async function runtimeDependencies(file: tg.File, replaced?: Set<string>) {
-	const dependencies = Object.entries(await file.dependencies).filter(
-		([key, dependency]) =>
-			!replaced?.has(key) && dependency?.options?.name !== "tgld-library-path",
-	);
-	return Object.fromEntries(dependencies);
-}
-
-/** Remove the linker's search directories from a file. */
+/** Copy a file without its dependencies, which are the linker's search directories and paths compiled into the file, because a runtime wrapper's manifest declares what the file loads at run time. */
 async function runtimeFile(file: tg.File): Promise<tg.File> {
 	const output = await tg.file({
 		contents: await file.contents,
-		dependencies: await runtimeDependencies(file),
 		executable: await file.executable,
 	});
 
