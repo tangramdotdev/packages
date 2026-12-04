@@ -246,7 +246,7 @@ TG_VISIBILITY String executable_path (Arena* arena) {
 		path.ptr = ALLOC_N(arena, size + 1, uint8_t);
 		ABORT_IF(_NSGetExecutablePath((char*)path.ptr, &size) != 0, "failed to get executable path");
 	}
-	path.len = (uint64_t)size + 1;
+	path.len = tg_strlen((char*)path.ptr);
 #else
 #error "unsupported target"
 #endif

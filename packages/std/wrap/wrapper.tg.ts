@@ -10,6 +10,7 @@ import workspaceSrc from "../" with { type: "directory" };
 import dependencySource from "./test/libdependency.c" with { type: "file" };
 import innerSource from "./test/inner.c" with { type: "file" };
 import outerSource from "./test/outer.c" with { type: "file" };
+import storeDirSource from "./test/store_dir.c" with { type: "file" };
 
 type WorkspaceArg = {
 	host?: string;
@@ -1049,6 +1050,21 @@ export async function testControls() {
 		"incoming",
 		nested,
 	);
+	return true;
+}
+
+/** The wrapper uses the store that contains its executable before a default store directory. */
+export async function testStoreDir() {
+	const toolchain = await bootstrap.sdk();
+	const executable = await std
+		.build(
+			std.shBootstrap`cc -xc ${storeDirSource} -I${source}/include -o ${tg.output}`,
+		)
+		.env(toolchain)
+		.then(tg.File.expect);
+	await std
+		.build(std.shBootstrap`${executable} && touch ${tg.output}`)
+		.then(tg.File.expect);
 	return true;
 }
 
