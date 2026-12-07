@@ -1,12 +1,14 @@
 use crate::{
 	args::{self, Args},
-	caller, checkout, driver, launcher, record, source,
+	caller, checkout, driver, early, launcher, record, source,
 };
-use futures::{FutureExt as _, future};
+use futures::{FutureExt as _, StreamExt as _, future};
 use std::{
 	borrow::Cow,
 	collections::{BTreeMap, BTreeSet},
+	io::Write as _,
 	path::{Path, PathBuf},
+	sync::Mutex,
 	time::{Duration, Instant},
 };
 use tangram_client::prelude::*;
@@ -90,6 +92,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		&source.directory,
 		&cwd,
 		std::env::var_os("TGRUSTC_HOST_CARGO").is_some(),
+		args.links(),
 	)
 	.await?;
 
@@ -120,13 +123,20 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		..Timing::default()
 	};
 
+	// Materialize the metadata and report it to Cargo while the compilation runs, so that Cargo starts the crate's dependents before rustc generates code, as it does for a compilation that it runs itself.
+	let early = args
+		.out_dir
+		.as_ref()
+		.filter(|_| args.emits_metadata())
+		.map(|out_dir| Early::new(PathBuf::from(out_dir)));
+
 	let spawn_start = Instant::now();
 	let Spawned {
 		cached,
 		command_id,
 		outcome,
 		process_id,
-	} = spawn_excluding(process_arg, excluded, env_deps).await?;
+	} = spawn_excluding_with(process_arg, excluded, env_deps, early.as_ref()).await?;
 	timing.spawn = spawn_start.elapsed();
 	let display_name = display_crate_name(args.crate_name.as_deref());
 
@@ -138,12 +148,17 @@ pub async fn run(args: Args) -> tg::Result<()> {
 
 	let output_dir = process_output_or_exit(outcome, &process_id, "the sandbox").await?;
 
-	// Materialize outputs before forwarding logs. Cargo treats rustc's stdout
-	// as a pipelining readiness signal; releasing it before checkout completes
-	// races the next wrapper's `-L dependency=` directory snapshot.
+	// Materialize the outputs before forwarding the logs. Cargo starts the crate's dependents when rustc's stderr reports the metadata, and a dependent that starts before the outputs are in place reads an incomplete `-L dependency=` directory.
 	let materialize_start = Instant::now();
+	let reported = early.as_ref().and_then(Early::reported);
 	if let Some(out_dir) = &args.out_dir {
-		materialize_outputs(&output_dir, Path::new(out_dir), &host_dirs).await?;
+		materialize_outputs(
+			&output_dir,
+			Path::new(out_dir),
+			&host_dirs,
+			reported.as_ref(),
+		)
+		.await?;
 		// Leave a launcher in place of a build script's executable, so that Cargo runs the build script through the runner.
 		if build_script {
 			launcher::install(Path::new(out_dir), &args)?;
@@ -153,9 +168,96 @@ pub async fn run(args: Args) -> tg::Result<()> {
 
 	emit_proxy_complete(&display_name, cached, &timing, &process_id, &command_id);
 
-	forward_logs(&output_dir, &[]).await?;
+	// Leave out rustc's report of the metadata if the proxy already reported it, so that Cargo receives it once.
+	forward_logs_inner(&output_dir, &[], reported.is_some()).await?;
 
 	Ok(())
+}
+
+// The metadata of a compilation that the proxy materializes and reports to Cargo while the compilation runs.
+pub(crate) struct Early {
+	out_dir: PathBuf,
+	reported: Mutex<Option<(String, tg::Artifact)>>,
+}
+
+impl Early {
+	fn new(out_dir: PathBuf) -> Self {
+		Self {
+			out_dir,
+			reported: Mutex::new(None),
+		}
+	}
+
+	// Get the name and the artifact of the metadata that the proxy reported.
+	fn reported(&self) -> Option<(String, tg::Artifact)> {
+		self.reported.lock().unwrap().clone()
+	}
+
+	// Materialize the metadata that the driver reported and report it to Cargo, unless the proxy has reported the metadata already or will spawn the compilation again with variables that it left out, which can change the metadata.
+	async fn report(&self, report: early::Report, excluded: &tg::value::Map) -> tg::Result<()> {
+		if self.reported.lock().unwrap().is_some() {
+			return Ok(());
+		}
+		if !caller::needed(excluded, report.env.as_ref(), false).is_empty() {
+			return Ok(());
+		}
+		let artifact = tg::Artifact::with_referent(report.artifact);
+		let directory =
+			tg::Directory::with_entries([(report.name.clone(), artifact.clone())].into());
+		directory.store().await?;
+		checkout::entries(&directory, &self.out_dir, false).await?;
+		let path = self.out_dir.join(&report.name);
+		record::write(&path, &artifact)?;
+		self.reported
+			.lock()
+			.unwrap()
+			.replace((report.name, artifact));
+		let mut stderr = std::io::stderr().lock();
+		writeln!(stderr, "{}", early::metadata_notification(&path))
+			.and_then(|()| stderr.flush())
+			.map_err(|error| tg::error!(!error, "failed to report the metadata"))?;
+		Ok(())
+	}
+
+	// Read the reports on the stdout of a running process until the process finishes.
+	async fn read(
+		&self,
+		process: &tg::Process,
+		excluded: &tg::value::Map,
+		mut finished: tokio::sync::oneshot::Receiver<()>,
+	) {
+		let options = tg::process::stdio::read::Options {
+			streams: vec![tg::process::stdio::Stream::Stdout],
+			..Default::default()
+		};
+		let Ok(Some(mut stream)) = process.try_read_stdio(options).await else {
+			return;
+		};
+		let mut buffer = Vec::new();
+		loop {
+			let future::Either::Left((Some(Ok(chunk)), _)) =
+				future::select(stream.next(), &mut finished).await
+			else {
+				return;
+			};
+			buffer.extend_from_slice(&chunk.bytes);
+			while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+				let line = buffer.drain(..=position).collect::<Vec<_>>();
+				let Some(report) = std::str::from_utf8(&line)
+					.ok()
+					.and_then(early::Report::parse)
+				else {
+					continue;
+				};
+				if let Err(error) = self.report(report, excluded).await {
+					eprintln!(
+						"tgrustc: failed to report the metadata early: {}",
+						error.trace()
+					);
+				}
+			}
+		}
+	}
 }
 
 // Leave the variables that the build tracks and the caller's variables of a host build out of a compilation, and return the values that it held for them. Leave them out only of a compilation that writes its dependency information to its output directory, because the proxy reads there which of the variables the compilation reads, so that it can give them back.
@@ -184,13 +286,24 @@ fn exclude_env(args: &Args, env: &mut tg::value::Map) -> tg::Result<tg::value::M
 
 // Spawn a process without the excluded variables, then again with the ones that `read` finds that it reads in its outcome, such as the names in a compilation's dependency information, which rustc also writes when the compilation fails, or with all of them if `read` finds nothing or the process failed without reading one. Return the last spawn, whose output the caller uses, as a cache hit only if every spawn was one.
 pub(crate) async fn spawn_excluding(
+	arg: tg::process::Arg,
+	excluded: tg::value::Map,
+	read: impl AsyncFn(&tg::process::Outcome) -> tg::Result<Option<BTreeSet<String>>>,
+) -> tg::Result<Spawned> {
+	spawn_excluding_with(arg, excluded, read, None).await
+}
+
+// Spawn a process as `spawn_excluding` does, and report the metadata that the process reports while it runs.
+async fn spawn_excluding_with(
 	mut arg: tg::process::Arg,
 	mut excluded: tg::value::Map,
 	read: impl AsyncFn(&tg::process::Outcome) -> tg::Result<Option<BTreeSet<String>>>,
+	early: Option<&Early>,
 ) -> tg::Result<Spawned> {
 	let mut cached = true;
 	loop {
-		let mut spawned = spawn(arg.clone()).boxed().await?;
+		let early = early.map(|early| (early, &excluded));
+		let mut spawned = spawn_with(arg.clone(), early).boxed().await?;
 		append_spawn_log(&spawned.process_id);
 		cached &= spawned.cached;
 		spawned.cached = cached;
@@ -211,17 +324,32 @@ pub(crate) async fn spawn_excluding(
 	}
 }
 
-// Spawn a process and wait for it, getting its command while it runs.
-pub(crate) async fn spawn(arg: tg::process::Arg) -> tg::Result<Spawned> {
+// Spawn a process and wait for it, getting its command while it runs, and read the reports of its metadata while it runs, unless it is a cache hit, whose outputs are all ready.
+async fn spawn_with(
+	arg: tg::process::Arg,
+	early: Option<(&Early, &tg::value::Map)>,
+) -> tg::Result<Spawned> {
 	let process: tg::Process =
 		tg::Process::spawn(arg, tg::process::spawn::Options::default()).await?;
 	let process_id = process.id().unwrap_right().clone();
 	let cached = process.cached().unwrap_or(false);
-	let (command, outcome) = future::try_join(
+	let wait = future::try_join(
 		process.command(),
 		process.wait(tg::process::wait::Options::default()),
-	)
-	.await?;
+	);
+	let (command, outcome) = match early.filter(|_| !cached) {
+		Some((early, excluded)) => {
+			let (finished, receiver) = tokio::sync::oneshot::channel();
+			let wait = async move {
+				let output = wait.await;
+				let _ = finished.send(());
+				output
+			};
+			let (output, ()) = future::join(wait, early.read(&process, excluded, receiver)).await;
+			output?
+		},
+		None => wait.await?,
+	};
 	let command_id = match command {
 		tg::Either::Left(command) => command.id()?,
 		tg::Either::Right(command) => command.id(),
@@ -483,15 +611,34 @@ async fn materialize_outputs(
 	output_dir: &tg::Directory,
 	out_dir: &Path,
 	host_dirs: &DepfilePaths,
+	reported: Option<&(String, tg::Artifact)>,
 ) -> tg::Result<()> {
 	let build = output_dir
 		.get("build")
 		.await?
 		.try_unwrap_directory()
 		.map_err(|_| tg::error!("expected build/ to be a directory"))?;
+
+	// Leave the metadata that the proxy reported in place, because Cargo has started the crate's dependents, which can be reading it.
+	let materialized = match reported {
+		Some((name, artifact)) => {
+			let mut entries = build.entries().await?;
+			if let Some(output) = entries.remove(name)
+				&& output.id() != artifact.id()
+			{
+				eprintln!(
+					"tgrustc: the metadata {name} that the compilation reported differs from its output"
+				);
+			}
+			let directory = tg::Directory::with_entries(entries);
+			directory.store().await?;
+			directory
+		},
+		None => build.clone(),
+	};
 	let (producer_store, consumer_store) = future::try_join(
 		driver::store(output_dir),
-		checkout::entries(&build, out_dir, false),
+		checkout::entries(&materialized, out_dir, false),
 	)
 	.await?;
 	// Cargo's incremental fingerprint check `stat`s each depfile entry; the
@@ -517,7 +664,7 @@ async fn materialize_outputs(
 	.await?;
 
 	// Record the artifact of each output file other than the depfiles, whose contents no longer match their artifacts.
-	for (name, artifact) in build.entries().await? {
+	for (name, artifact) in materialized.entries().await? {
 		if artifact.is_file() && !depfiles.contains(&name) {
 			record::write(&out_dir.join(name), &artifact)?;
 		}
@@ -833,6 +980,7 @@ async fn build_spawn_args(
 	source_dir: &Path,
 	cwd: &Path,
 	host_cargo: bool,
+	links: bool,
 ) -> tg::Result<tg::value::Array> {
 	let rustc_template = tg::Template::with_components([
 		tg::template::Component::Artifact(toolchain_artifact.clone()),
@@ -855,7 +1003,7 @@ async fn build_spawn_args(
 			let value = iter
 				.next()
 				.ok_or_else(|| tg::error!("-L was the last argument; expected a value"))?;
-			futures.push(search_path_args(value).boxed_local());
+			futures.push(search_path_args(value, links).boxed_local());
 			continue;
 		}
 		if let Some(value) = arg.strip_prefix("--extern=") {
@@ -863,7 +1011,7 @@ async fn build_spawn_args(
 			continue;
 		}
 		if let Some(value) = arg.strip_prefix("-L") {
-			futures.push(search_path_args(value).boxed_local());
+			futures.push(search_path_args(value, links).boxed_local());
 			continue;
 		}
 		if arg == "--sysroot" || arg.starts_with("--sysroot=") {
@@ -1021,8 +1169,8 @@ async fn extern_args(value: &str) -> tg::Result<Vec<tg::Value>> {
 	Ok(vec!["--extern".to_owned().into(), value])
 }
 
-async fn search_path_args(value: &str) -> tg::Result<Vec<tg::Value>> {
-	let Some(value) = rewrite_search_path(value).await? else {
+async fn search_path_args(value: &str, links: bool) -> tg::Result<Vec<tg::Value>> {
+	let Some(value) = rewrite_search_path(value, links).await? else {
 		return Ok(Vec::new());
 	};
 	Ok(vec!["-L".to_owned().into(), value])
@@ -1045,7 +1193,7 @@ fn display_crate_name(crate_name: Option<&str>) -> String {
 // path (`.rlib`, `.rmeta`, `.so`, `.dylib`, `.a`). Anything else (notably
 // cargo's `.d` depfiles, whose content embeds per-process sandbox paths)
 // makes the checkin non-deterministic.
-async fn rewrite_search_path(value: &str) -> tg::Result<Option<tg::Value>> {
+async fn rewrite_search_path(value: &str, links: bool) -> tg::Result<Option<tg::Value>> {
 	let (prefix, path) = match value.split_once('=') {
 		Some((kind, p)) => (format!("{kind}="), p),
 		None => (String::new(), value),
@@ -1058,7 +1206,7 @@ async fn rewrite_search_path(value: &str) -> tg::Result<Option<tg::Value>> {
 	if !p.is_absolute() || !p.is_dir() {
 		return Ok(Some(tg::Value::String(value.to_owned())));
 	}
-	let artifact = checkin_loadable_search_path(p).await?;
+	let artifact = checkin_loadable_search_path(p, links).await?;
 	let template = tg::Template::with_components([
 		tg::template::Component::String(prefix),
 		tg::template::Component::Artifact(artifact),
@@ -1066,7 +1214,7 @@ async fn rewrite_search_path(value: &str) -> tg::Result<Option<tg::Value>> {
 	Ok(Some(tg::Value::Template(template)))
 }
 
-async fn checkin_loadable_search_path(p: &Path) -> tg::Result<tg::Artifact> {
+async fn checkin_loadable_search_path(p: &Path, links: bool) -> tg::Result<tg::Artifact> {
 	let loadable = |ext: &str| matches!(ext, "rlib" | "rmeta" | "so" | "dylib" | "a");
 	let mut dir = tokio::fs::read_dir(p)
 		.await
@@ -1090,6 +1238,7 @@ async fn checkin_loadable_search_path(p: &Path) -> tg::Result<tg::Artifact> {
 		let name = name.to_owned();
 		paths.push((name, path));
 	}
+	retain_search_path_entries(&mut paths, links);
 	let entries = checkin_entries(paths).await?;
 	let directory = tg::directory::Builder::with_entries(entries).build();
 	Ok(tg::Artifact::Directory(directory))
@@ -1136,7 +1285,7 @@ async fn rewrite_extern(value: &str) -> tg::Result<tg::Value> {
 			.file_stem()
 			.and_then(|s| s.to_str())
 			.unwrap_or(sibling_str);
-		if sibling_stem != stem {
+		if sibling_stem != stem || !is_extern_sibling(&filename, sibling_str) {
 			continue;
 		}
 		paths.push((sibling_str.to_owned(), entry.path()));
@@ -1151,6 +1300,29 @@ async fn rewrite_extern(value: &str) -> tg::Result<tg::Value> {
 		tg::template::Component::String(format!("/{filename}")),
 	]);
 	Ok(tg::Value::Template(template))
+}
+
+// Keep the entries of a search path that a compilation reads. For a compilation that does not link, leave out each library that has metadata beside it, because Cargo can start the compilation before the library is written, so that the directory does not vary with the order in which the compilations finish.
+fn retain_search_path_entries(paths: &mut Vec<(String, PathBuf)>, links: bool) {
+	if links {
+		return;
+	}
+	let metadata = paths
+		.iter()
+		.filter_map(|(name, _)| name.strip_suffix(".rmeta").map(ToOwned::to_owned))
+		.collect::<BTreeSet<_>>();
+	paths.retain(|(name, _)| {
+		name.strip_suffix(".rlib")
+			.is_none_or(|stem| !metadata.contains(stem))
+	});
+}
+
+// Whether to give a compilation a file beside the file that `--extern` names, which has the same stem. Give only the metadata when Cargo names it, for the reason that `retain_search_path_entries` gives.
+fn is_extern_sibling(filename: &str, sibling: &str) -> bool {
+	let metadata = Path::new(filename)
+		.extension()
+		.is_some_and(|extension| extension == "rmeta");
+	!metadata || sibling == filename
 }
 
 // Check in each path concurrently, and return the artifacts by name.
@@ -1257,6 +1429,15 @@ pub(crate) async fn forward_logs(
 	output_dir: &tg::Directory,
 	substitutions: &[(String, String)],
 ) -> tg::Result<()> {
+	forward_logs_inner(output_dir, substitutions, false).await
+}
+
+// Forward the logs as `forward_logs` does, and leave out of stderr rustc's reports of metadata if `without_metadata` is true.
+async fn forward_logs_inner(
+	output_dir: &tg::Directory,
+	substitutions: &[(String, String)],
+	without_metadata: bool,
+) -> tg::Result<()> {
 	if let Ok(artifact) = output_dir.get("log/stdout").await
 		&& let Ok(file) = artifact.try_unwrap_file()
 	{
@@ -1284,6 +1465,16 @@ pub(crate) async fn forward_logs(
 		&& let Ok(file) = artifact.try_unwrap_file()
 	{
 		let bytes = file.bytes().await?;
+		let bytes = if without_metadata {
+			bytes
+				.split_inclusive(|byte| *byte == b'\n')
+				.filter(|line| !early::is_metadata_notification(line))
+				.flatten()
+				.copied()
+				.collect()
+		} else {
+			bytes
+		};
 		let mut stderr = tokio::io::stderr();
 		stderr
 			.write_all(&bytes)
