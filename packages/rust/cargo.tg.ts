@@ -1340,6 +1340,7 @@ export async function test() {
 	const tests = [];
 
 	tests.push(testConfig());
+	tests.push(testInTreeOutsideImport());
 	tests.push(testNestedCargoOffline());
 	tests.push(testStandalone());
 	tests.push(testStandaloneProxy());
@@ -2051,6 +2052,23 @@ TANGRAM_CONFIG_MESSAGE = { value = "message.txt", relative = true }
 			);
 		}
 	}
+
+	return true;
+}
+
+/** A proxied build of a copy of the source compiles a source whose root module imports a path outside of the source, which the copy does not hold. */
+export async function testInTreeOutsideImport() {
+	const fixture = await tests.get("hello-workspace").then(tg.Directory.expect);
+	const outside = await tg.file("export default 1;\n");
+	const source = await tg.directory(fixture, {
+		"tangram.ts": tg.file({
+			contents:
+				'import value from "../outside.tg.ts";\nexport default value;\n',
+			dependencies: { "../outside.tg.ts": outside },
+		}),
+	});
+	const output = await build({ buildInTree: true, proxy: true, source });
+	tg.File.assert(await output.get("bin/cli"));
 
 	return true;
 }
