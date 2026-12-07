@@ -1,8 +1,8 @@
 use {
 	super::{
-		DepfilePaths, build_spawn_args, escape_depfile_env_value, host_codegen_option,
-		remove_denied_strings, rewrite_depfile_contents, rewrite_depfile_paths,
-		rewrite_dir_references, unescape_depfile_env_value,
+		DepfilePaths, build_spawn_args, disables_self_contained_lld, escape_depfile_env_value,
+		host_codegen_option, remove_denied_strings, rewrite_depfile_contents,
+		rewrite_depfile_paths, rewrite_dir_references, unescape_depfile_env_value,
 	},
 	std::{
 		collections::BTreeMap,
@@ -19,7 +19,10 @@ fn out_dir_references_respect_path_boundaries() {
 	let out_dir = "/tmp/build/out";
 	for (raw, expected) in [
 		(out_dir, "/checked-in-out"),
-		("/tmp/build/out/generated.rs", "/checked-in-out/generated.rs"),
+		(
+			"/tmp/build/out/generated.rs",
+			"/checked-in-out/generated.rs",
+		),
 		(
 			"/tmp/build/out:/tmp/build/out/generated.rs",
 			"/checked-in-out:/checked-in-out/generated.rs",
@@ -32,7 +35,10 @@ fn out_dir_references_respect_path_boundaries() {
 			"/backup/tmp/build/out/generated.rs",
 			"/backup/tmp/build/out/generated.rs",
 		),
-		("/tmp/build/out-other/file.rs", "/tmp/build/out-other/file.rs"),
+		(
+			"/tmp/build/out-other/file.rs",
+			"/tmp/build/out-other/file.rs",
+		),
 		(
 			"/tmp/build/out/tmp/build/out/file.rs",
 			"/checked-in-out/tmp/build/out/file.rs",
@@ -310,6 +316,10 @@ async fn host_linker_options_in_spawn_args() {
 				.await
 				.unwrap();
 			let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
+			let mut expected = expected.to_vec();
+			if host_cargo && SELF_CONTAINED_LLD {
+				expected.extend(LLD_OFF);
+			}
 			assert_eq!(actual, expected, "{args:?}");
 		}
 	}
@@ -353,7 +363,53 @@ async fn spawn_args_omit_the_incremental_directory() {
 			.await
 			.unwrap();
 		let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
+		let mut expected = expected.to_vec();
+		if host_cargo && SELF_CONTAINED_LLD {
+			expected.extend(LLD_OFF);
+		}
 		assert_eq!(actual, expected, "host_cargo={host_cargo}");
+	}
+}
+
+// Whether rustc selects its self-contained lld when it compiles for the machine that runs the tests.
+const SELF_CONTAINED_LLD: bool = cfg!(all(
+	target_arch = "x86_64",
+	target_os = "linux",
+	target_env = "gnu"
+));
+
+// The arguments that turn off the self-contained lld.
+const LLD_OFF: [&str; 2] = ["-C", "linker-features=-lld"];
+
+#[test]
+fn host_builds_turn_off_the_self_contained_lld_only_for_x86_64_gnu_linux() {
+	let args = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+	assert_eq!(
+		disables_self_contained_lld(&args(&["--crate-name", "probe"])),
+		SELF_CONTAINED_LLD,
+	);
+	for target in [
+		&["--target", "x86_64-unknown-linux-gnu"][..],
+		&["--target=x86_64-unknown-linux-gnu"],
+	] {
+		assert!(disables_self_contained_lld(&args(target)), "{target:?}");
+	}
+	for target in [
+		&["--target", "aarch64-unknown-linux-gnu"][..],
+		&["--target=x86_64-unknown-linux-musl"],
+		&["--target", "aarch64-apple-darwin"],
+	] {
+		assert!(!disables_self_contained_lld(&args(target)), "{target:?}");
+	}
+	for chosen in [
+		&["-C", "linker-features=+lld"][..],
+		&["-Clinker-features=-lld"],
+		&["--codegen", "linker_features=-lld"],
+		&["--codegen=linker-features=+lld"],
+	] {
+		let mut chosen = args(chosen);
+		chosen.extend(args(&["--target", "x86_64-unknown-linux-gnu"]));
+		assert!(!disables_self_contained_lld(&chosen), "{chosen:?}");
 	}
 }
 
