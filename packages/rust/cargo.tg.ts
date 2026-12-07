@@ -846,7 +846,7 @@ fi`
 	}
 
 	// Filter the workspace once for all of its build scripts. An in-tree build copies the source out of the store, so its build scripts already see only their own crate. The build scripts of a host build read the workspace itself, which can change after this command is created.
-	if (proxy && !inTree && !runOnHost) {
+	if (proxy && !buildInTree && !runOnHost) {
 		const runnerWorkspace = await tg
 			.build(filterRunnerWorkspace, source)
 			.then(tg.Directory.expect);
@@ -958,12 +958,14 @@ fi`
 		});
 	}
 
-	// Identify the environment and the script that runs before Cargo in a build that keeps or reuses a target directory, because Cargo does not track every input that they provide, such as the linker that it runs by name.
+	// Identify the environment and the script that runs before Cargo in a build that keeps or reuses a target directory, because Cargo does not track every input that they provide, such as the linker that it runs by name Leave out the workspace that the proxy gives to build scripts, which changes with the source.
 	const environment = warm
 		? (
 				await tg.command({
 					args: [await tg`${pre ?? ""}`],
-					env,
+					env: await std.env.arg(env, {
+						TGRUSTC_RUNNER_WORKSPACE: tg.Mutation.unset(),
+					}),
 					executable: { path: "/bin/sh" },
 				})
 			).id
