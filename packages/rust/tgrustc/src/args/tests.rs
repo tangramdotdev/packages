@@ -66,3 +66,46 @@ fn reads_source_requires_a_source_file() {
 		assert_eq!(args.reads_source(), expected, "{passthrough:?}");
 	}
 }
+
+#[test]
+fn emits_metadata_requires_the_output_directory() {
+	for (passthrough, expected) in [
+		(&["--emit=dep-info,metadata,link"][..], true),
+		(&["--emit", "metadata"], true),
+		(&["--emit=metadata=/tmp/libcrate.rmeta,link"], false),
+		(&["--emit=dep-info,link"], false),
+	] {
+		let args = Args {
+			crate_name: None,
+			extra_filename: None,
+			out_dir: None,
+			passthrough: passthrough.iter().map(|arg| (*arg).to_owned()).collect(),
+			rustc: "rustc".to_owned(),
+		};
+		assert_eq!(args.emits_metadata(), expected, "{passthrough:?}");
+	}
+}
+
+#[test]
+fn links_unless_every_crate_type_is_a_library() {
+	for (passthrough, expected) in [
+		(&["--crate-type", "lib"][..], false),
+		(&["--crate-type=rlib"], false),
+		(&["--crate-type", "lib", "--crate-type", "rlib"], false),
+		(&["--crate-type", "bin"], true),
+		(&["--crate-type", "proc-macro"], true),
+		(&["--crate-type", "lib,cdylib"], true),
+		(&["--crate-type", "lib", "--test"], true),
+		(&["--test"], true),
+		(&[], true),
+	] {
+		let args = Args {
+			crate_name: None,
+			extra_filename: None,
+			out_dir: None,
+			passthrough: passthrough.iter().map(|arg| (*arg).to_owned()).collect(),
+			rustc: "rustc".to_owned(),
+		};
+		assert_eq!(args.links(), expected, "{passthrough:?}");
+	}
+}

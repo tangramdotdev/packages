@@ -1,8 +1,9 @@
 use {
 	super::{
 		DepfilePaths, build_spawn_args, disables_self_contained_lld, escape_depfile_env_value,
-		host_codegen_option, remove_denied_strings, rewrite_depfile_contents,
-		rewrite_depfile_paths, rewrite_dir_references, unescape_depfile_env_value,
+		host_codegen_option, is_extern_sibling, remove_denied_strings, retain_search_path_entries,
+		rewrite_depfile_contents, rewrite_depfile_paths, rewrite_dir_references,
+		unescape_depfile_env_value,
 	},
 	std::{
 		collections::BTreeMap,
@@ -312,9 +313,10 @@ async fn host_linker_options_in_spawn_args() {
 	] {
 		let input = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
 		for (host_cargo, expected) in [(true, expected), (false, args)] {
-			let spawn = build_spawn_args(&input, &artifact, &artifact, path, path, host_cargo)
-				.await
-				.unwrap();
+			let spawn =
+				build_spawn_args(&input, &artifact, &artifact, path, path, host_cargo, true)
+					.await
+					.unwrap();
 			let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
 			let mut expected = expected.to_vec();
 			if host_cargo && SELF_CONTAINED_LLD {
@@ -359,7 +361,7 @@ async fn spawn_args_omit_the_incremental_directory() {
 		"--edition=2021",
 	];
 	for host_cargo in [false, true] {
-		let spawn = build_spawn_args(&input, &artifact, &artifact, path, path, host_cargo)
+		let spawn = build_spawn_args(&input, &artifact, &artifact, path, path, host_cargo, true)
 			.await
 			.unwrap();
 		let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
@@ -446,4 +448,35 @@ fn render(value: &tg::Value) -> String {
 			.unwrap(),
 		_ => panic!("expected a string or a template"),
 	}
+}
+
+#[test]
+fn search_paths_hold_only_the_metadata_of_a_library_for_a_compilation_that_does_not_link() {
+	let paths = [
+		"liba-1.rlib",
+		"liba-1.rmeta",
+		"libb-2.rlib",
+		"libc-3.rmeta",
+		"libd-4.so",
+	]
+	.map(|name| (name.to_owned(), PathBuf::from(name)));
+	let names = |links| {
+		let mut paths = paths.to_vec();
+		retain_search_path_entries(&mut paths, links);
+		paths.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+	};
+	assert_eq!(
+		names(false),
+		["liba-1.rmeta", "libb-2.rlib", "libc-3.rmeta", "libd-4.so"],
+	);
+	assert_eq!(names(true), paths.map(|(name, _)| name));
+}
+
+#[test]
+fn externs_hold_only_the_metadata_when_cargo_names_it() {
+	assert!(is_extern_sibling("liba-1.rmeta", "liba-1.rmeta"));
+	assert!(!is_extern_sibling("liba-1.rmeta", "liba-1.rlib"));
+	assert!(is_extern_sibling("liba-1.rlib", "liba-1.rlib"));
+	assert!(is_extern_sibling("liba-1.rlib", "liba-1.rmeta"));
+	assert!(is_extern_sibling("liba-1.so", "liba-1.so"));
 }
