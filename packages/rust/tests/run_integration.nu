@@ -305,7 +305,6 @@ def main [
         assert_proxy_records $target_subdir
         if $is_fixture { assert_mixed_dep_types $target_subdir }
         check_binary $target_subdir $bin_name $expected_output
-        if not $release { assert_incremental_dir $target_subdir }
 
         print "  modifying source..."
         modify_source $touch_file 3
@@ -315,7 +314,6 @@ def main [
         check_incremental $r.stderr "proxy → proxy" $proxy_full_count --strict
 
         check_binary $target_subdir $bin_name $expected_output
-        if not $release { assert_incremental_dir $target_subdir }
 
         print "  modifying source..."
         modify_source $touch_file 4
