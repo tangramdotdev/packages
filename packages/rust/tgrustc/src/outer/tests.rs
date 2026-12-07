@@ -1,9 +1,9 @@
 use {
 	super::{
 		DepfilePaths, build_spawn_args, disables_self_contained_lld, escape_depfile_env_value,
-		host_codegen_option, is_extern_sibling, remove_denied_strings, retain_search_path_entries,
-		rewrite_depfile_contents, rewrite_depfile_paths, rewrite_dir_references,
-		unescape_depfile_env_value,
+		host_codegen_option, is_extern_sibling, remove_denied_strings, remove_reported_metadata,
+		retain_search_path_entries, rewrite_depfile_contents, rewrite_depfile_paths,
+		rewrite_dir_references, unescape_depfile_env_value,
 	},
 	std::{
 		collections::BTreeMap,
@@ -479,4 +479,30 @@ fn externs_hold_only_the_metadata_when_cargo_names_it() {
 	assert!(is_extern_sibling("liba-1.rlib", "liba-1.rlib"));
 	assert!(is_extern_sibling("liba-1.rlib", "liba-1.rmeta"));
 	assert!(is_extern_sibling("liba-1.so", "liba-1.so"));
+}
+
+#[test]
+fn reported_metadata_stays_in_place_only_if_the_output_holds_the_same_metadata() {
+	let reported = tg::Artifact::from(tg::File::with_contents("reported"));
+	let other = tg::Artifact::from(tg::File::with_contents("other"));
+	let library = tg::Artifact::from(tg::File::with_contents("library"));
+	let entries = |metadata: Option<&tg::Artifact>| {
+		let mut entries = BTreeMap::from([("liba-1.rlib".to_owned(), library.clone())]);
+		if let Some(metadata) = metadata {
+			entries.insert("liba-1.rmeta".to_owned(), metadata.clone());
+		}
+		entries
+	};
+	for (metadata, same, names) in [
+		(Some(&reported), true, &["liba-1.rlib"][..]),
+		(Some(&other), false, &["liba-1.rlib", "liba-1.rmeta"]),
+		(None, true, &["liba-1.rlib"]),
+	] {
+		let mut entries = entries(metadata);
+		assert_eq!(
+			remove_reported_metadata(&mut entries, "liba-1.rmeta", &reported),
+			same,
+		);
+		assert_eq!(entries.into_keys().collect::<Vec<_>>(), names);
+	}
 }
