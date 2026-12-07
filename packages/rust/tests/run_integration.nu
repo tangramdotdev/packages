@@ -50,35 +50,44 @@ def assert_binary_output [profile: string, name: string, expected: string] {
     assert equal ($output.stdout | str trim) $expected "binary output mismatch"
 }
 
+# Cargo's build-dir layout gives each unit its own output directory, `target/<profile>/build/<package>/<hash>/out`.
+def unit_outputs [profile: string, pattern: string]: nothing -> list<string> {
+    glob $"target/($profile)/build/*/*/out/($pattern)"
+}
+
 def assert_target_structure [profile: string] {
-    let deps_dir = $"target/($profile)/deps"
-    assert ($deps_dir | path exists) $"deps directory not found: ($deps_dir)"
-    let count = (ls $deps_dir | length)
-    assert ($count > 0) $"deps directory is empty: ($deps_dir)"
+    let build_dir = $"target/($profile)/build"
+    assert ($build_dir | path exists) $"build directory not found: ($build_dir)"
+    let outputs = (unit_outputs $profile "*")
+    assert (($outputs | length) > 0) $"no unit outputs found in ($build_dir)"
 }
 
-def assert_no_externs [profile: string] {
-    let externs = $"target/($profile)/deps/.tangram-externs"
-    assert (not ($externs | path exists)) "unexpected .tangram-externs directory found in deps/ (proxy was not expected)"
+# The proxy records each output that it materializes in a `.tangram-outputs` directory beside the outputs.
+def proxy_records [profile: string]: nothing -> list<string> {
+    unit_outputs $profile ".tangram-outputs"
 }
 
-def assert_proxy_artifacts [profile: string] {
-    let externs = $"target/($profile)/deps/.tangram-externs"
-    assert ($externs | path exists) "no .tangram-externs directory found in deps/ (expected proxy involvement)"
+def assert_no_proxy_records [profile: string] {
+    let records = (proxy_records $profile)
+    assert equal ($records | length) 0 $"unexpected .tangram-outputs directories found \(proxy was not expected\): ($records)"
 }
 
-# tg run mode: run_proxy produces writable copies (not symlinks) so cargo
-# can fingerprint and overwrite them on subsequent builds.
+def assert_proxy_records [profile: string] {
+    let records = (proxy_records $profile)
+    assert (($records | length) > 0) "no .tangram-outputs directory found in a unit's output directory (expected proxy involvement)"
+}
+
+# In tg run mode, the proxy materializes writable copies of its outputs rather than symlinks, so that Cargo can fingerprint and overwrite them on later builds.
 def assert_mixed_dep_types [profile: string] {
-    let rlibs = (glob $"target/($profile)/deps/lib*.rlib")
+    let rlibs = (unit_outputs $profile "lib*.rlib")
     if ($rlibs | length) == 0 {
-        print "  (no .rlib files in deps/ to check)"
+        print "  (no .rlib files in the units' output directories to check)"
         return
     }
     let symlinks = ($rlibs | where { |f| ($f | path type) == "symlink" })
     let regulars = ($rlibs | where { |f| ($f | path type) != "symlink" })
-    print $"  deps/ has ($regulars | length) regular and ($symlinks | length) symlinked .rlib files"
-    assert equal ($symlinks | length) 0 $"expected no symlinks in deps/ but found ($symlinks | length)"
+    print $"  units' output directories have ($regulars | length) regular and ($symlinks | length) symlinked .rlib files"
+    assert equal ($symlinks | length) 0 $"expected no symlinked .rlib files but found ($symlinks | length)"
     let non_writable = ($regulars | where { |f| (^test -w $f | complete).exit_code != 0 })
     assert equal ($non_writable | length) 0 $"expected all .rlib files to be writable but ($non_writable | length) are not"
 }
@@ -249,7 +258,7 @@ def main [
     }
 
     assert_target_structure $target_subdir
-    assert_no_externs $target_subdir
+    assert_no_proxy_records $target_subdir
     check_binary $target_subdir $bin_name $expected_output
 
     print "  modifying source..."
@@ -260,7 +269,7 @@ def main [
     check_incremental $r.stderr "cargo → tg run" $full_count --strict
 
     assert_target_structure $target_subdir
-    assert_no_externs $target_subdir
+    assert_no_proxy_records $target_subdir
     check_binary $target_subdir $bin_name $expected_output
 
     print "  modifying source..."
@@ -272,7 +281,7 @@ def main [
     check_incremental $r.stderr "tg run → cargo" $full_count --strict
 
     assert_target_structure $target_subdir
-    assert_no_externs $target_subdir
+    assert_no_proxy_records $target_subdir
     check_binary $target_subdir $bin_name $expected_output
 
     # ── Mode 2: tg run with proxy + passthrough ──────────────────────
@@ -293,7 +302,7 @@ def main [
         let proxy_full_count = ($r.stderr | lines | where { |l| $l =~ "Compiling" } | length)
 
         assert_target_structure $target_subdir
-        assert_proxy_artifacts $target_subdir
+        assert_proxy_records $target_subdir
         if $is_fixture { assert_mixed_dep_types $target_subdir }
         check_binary $target_subdir $bin_name $expected_output
         if not $release { assert_incremental_dir $target_subdir }
@@ -343,7 +352,7 @@ def main [
         let nopt_full_count = ($r.stderr | lines | where { |l| $l =~ "Compiling" } | length)
 
         assert_target_structure $target_subdir
-        assert_proxy_artifacts $target_subdir
+        assert_proxy_records $target_subdir
         if $is_fixture { assert_mixed_dep_types $target_subdir }
         check_binary $target_subdir $bin_name $expected_output
 
