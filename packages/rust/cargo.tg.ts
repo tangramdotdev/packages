@@ -826,8 +826,8 @@ fi`
 		envs.push({ TGRUSTC_TRACKED_ENV: trackedEnvValue(trackedEnv) });
 	}
 
-	// Filter the workspace once for all of its build scripts. An in-tree build copies the source out of the store, so its build scripts already see only their own crate. The build scripts of a host build read the workspace itself, which can change after this command is created.
-	if (proxy && !buildInTree && !runOnHost) {
+	// Filter the workspace once for all of its build scripts. An in-tree build compiles a copy of the source, and each of its build scripts sees its own crate from the copy and every other crate from the source. The build scripts of a host build read the workspace itself, which can change after this command is created.
+	if (proxy && !runOnHost) {
 		const runnerWorkspace = await tg
 			.build(filterRunnerWorkspace, source)
 			.then(tg.Directory.expect);
@@ -1340,6 +1340,8 @@ export async function test() {
 	const tests = [];
 
 	tests.push(testConfig());
+	tests.push(testInTreeOutsideImport());
+	tests.push(testInTreeSiblingFile());
 	tests.push(testNestedCargoOffline());
 	tests.push(testStandalone());
 	tests.push(testStandaloneProxy());
@@ -2051,6 +2053,49 @@ TANGRAM_CONFIG_MESSAGE = { value = "message.txt", relative = true }
 			);
 		}
 	}
+
+	return true;
+}
+
+/** A proxied build of a copy of the source compiles a source whose root module imports a path outside of the source, which the copy does not hold. */
+export async function testInTreeOutsideImport() {
+	const fixture = await tests.get("hello-workspace").then(tg.Directory.expect);
+	const outside = await tg.file("export default 1;\n");
+	const source = await tg.directory(fixture, {
+		"tangram.ts": tg.file({
+			contents:
+				'import value from "../outside.tg.ts";\nexport default value;\n',
+			dependencies: { "../outside.tg.ts": outside },
+		}),
+	});
+	const output = await build({ buildInTree: true, proxy: true, source });
+	tg.File.assert(await output.get("bin/cli"));
+
+	return true;
+}
+
+/** A proxied build of a copy of the source runs a build script that reads a file from outside of its crate. */
+export async function testInTreeSiblingFile() {
+	const fixture = await tests.get("hello-workspace").then(tg.Directory.expect);
+	const source = await tg.directory(fixture, {
+		"packages/greeting/build.rs": tg.file`
+			fn main() {
+				let greeting = std::fs::read_to_string("../../greeting.txt").unwrap();
+				println!("cargo:rustc-env=GREETING={}", greeting.trim());
+			}
+		`,
+		"packages/greeting/src/lib.rs": tg.file(
+			'pub const GREETING: &str = env!("GREETING");\n',
+		),
+		"greeting.txt": tg.file("Hello from the workspace root!\n"),
+	});
+	const output = await build({ buildInTree: true, proxy: true, source });
+	const stdout = await $`${output}/bin/cli > ${tg.output}`.then(tg.File.expect);
+	const text = (await stdout.text).trim();
+	tg.assert(
+		text === "Hello from the workspace root!",
+		`unexpected output: ${text}`,
+	);
 
 	return true;
 }

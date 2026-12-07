@@ -1,3 +1,4 @@
+use std::path::Path;
 use tangram_client::prelude::*;
 
 #[cfg(test)]
@@ -102,6 +103,15 @@ impl Args {
 			.windows(2)
 			.any(|args| args[0] == "--crate-type" && args[1] == "bin");
 		name && executable && std::env::var_os("CARGO_BIN_NAME").is_none()
+	}
+
+	// Whether the compilation reads a source file, which rustc takes as an argument with the `.rs` extension. A probe of the compiler, such as `rustc -vV`, and a compilation of the standard input read none.
+	pub fn reads_source(&self) -> bool {
+		self.passthrough.iter().any(|arg| {
+			Path::new(arg)
+				.extension()
+				.is_some_and(|extension| extension == "rs")
+		})
 	}
 
 	// Whether rustc writes the dependency information of the compilation to its output directory, where it names the variables that the compilation reads. Rustc writes a `dep-info` output that has a path of its own to that path instead.

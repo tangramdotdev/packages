@@ -44,3 +44,25 @@ fn emits_dep_info_requires_the_output_directory() {
 		assert_eq!(args.emits_dep_info(), expected, "{passthrough:?}");
 	}
 }
+
+#[test]
+fn reads_source_requires_a_source_file() {
+	for (passthrough, expected) in [
+		(&["-vV"][..], false),
+		(
+			&["-", "--crate-name", "___", "--print=file-names"][..],
+			false,
+		),
+		(&["--crate-name", "main", "src/main.rs"][..], true),
+		(&["/workspace/build.rs", "--crate-type", "bin"][..], true),
+	] {
+		let args = Args {
+			crate_name: None,
+			extra_filename: None,
+			out_dir: None,
+			passthrough: passthrough.iter().map(|arg| (*arg).to_owned()).collect(),
+			rustc: "rustc".to_owned(),
+		};
+		assert_eq!(args.reads_source(), expected, "{passthrough:?}");
+	}
+}
