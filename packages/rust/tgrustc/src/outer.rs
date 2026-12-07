@@ -907,11 +907,52 @@ async fn build_spawn_args(
 		futures.push(future.boxed_local());
 	}
 	let values = future::try_join_all(futures).await?;
-	let mut spawn_args: tg::value::Array = Vec::with_capacity(passthrough.len() + 1);
+	let mut spawn_args: tg::value::Array = Vec::with_capacity(passthrough.len() + 3);
 	spawn_args.push(tg::Value::Template(rustc_template));
 	spawn_args.extend(values.into_iter().flatten());
 
+	// Link with the SDK's linker, because the toolchain's self-contained lld cannot run in the sandbox. Cargo does not see this option, so the compilations that it runs on the host keep the flags of a plain Cargo build.
+	if host_cargo && disables_self_contained_lld(&passthrough) {
+		spawn_args.push("-C".to_owned().into());
+		spawn_args.push("linker-features=-lld".to_owned().into());
+	}
+
 	Ok(spawn_args)
+}
+
+// Whether to turn off the self-contained lld for a compilation of a host build. Stable rustc accepts the option only for x86_64 GNU/Linux, so turn it off only for that target, and only when the compilation does not choose its linker features itself.
+fn disables_self_contained_lld(args: &[String]) -> bool {
+	let mut target = None;
+	let mut iter = args.iter();
+	while let Some(arg) = iter.next() {
+		if arg == "--target" {
+			target = iter.next().map(String::as_str);
+			continue;
+		}
+		if let Some(value) = arg.strip_prefix("--target=") {
+			target = Some(value);
+			continue;
+		}
+		let option = match arg.as_str() {
+			"-C" | "--codegen" => iter.next().map(String::as_str),
+			_ => ["-C", "--codegen="]
+				.into_iter()
+				.find_map(|prefix| arg.strip_prefix(prefix)),
+		};
+		if option.is_some_and(|option| {
+			option.starts_with("linker-features=") || option.starts_with("linker_features=")
+		}) {
+			return false;
+		}
+	}
+	match target {
+		Some(target) => target == "x86_64-unknown-linux-gnu",
+		None => cfg!(all(
+			target_arch = "x86_64",
+			target_os = "linux",
+			target_env = "gnu"
+		)),
+	}
 }
 
 // Let the SDK select the linker when Cargo passes a host linker to a sandboxed compilation.
