@@ -75,7 +75,7 @@ export type Arg = CommonArg & {
 	/** If the build requires network access, provide a checksum or the string "any" to accept any result. */
 	checksum?: tg.Checksum;
 
-	/** Experimental. Include Cargo's target directory in the output as `target`, without the data of incremental compilation, so that a later build can start from it with `warmTargetDir`. The directory records the source and the environment of the build. The build compiles a copy of the source, as `buildInTree` does. Default: false. */
+	/** Experimental. Include Cargo's target directory in the output as `target`, without the data of incremental compilation, so that a later build can start from it with `warmTargetDir`. The directory records the source and the environment of the build. The build compiles a copy of the source, as `buildInTree` does, so a source with a Tangram module that imports a path outside of the source requires `proxy: false`, because the proxy cannot check in the copy. Default: false. */
 	keepTargetDir?: boolean;
 
 	/** Should this build have network access? Must set a checksum to enable. Default: false. */
@@ -111,7 +111,7 @@ export type Arg = CommonArg & {
 	/** Whether to enable verbose logging. */
 	verbose?: boolean;
 
-	/** Experimental. Start from the `target` directory in the output of an earlier build with `keepTargetDir`, so that Cargo compiles only the units that the changes to the source affect. The build gives each file that differs from the earlier source a modification time after that of every file in the target directory, and every other file of the source a time before it. The build starts from an empty target directory when its environment differs from that of the earlier build. The build compiles a copy of the source, as `buildInTree` does. */
+	/** Experimental. Start from the `target` directory in the output of an earlier build with `keepTargetDir`, so that Cargo compiles only the units that the changes to the source affect. The build gives each file that differs from the earlier source a modification time after that of every file in the target directory, and every other file of the source a time before it. The build starts from an empty target directory when its environment differs from that of the earlier build. The build compiles a copy of the source, as `buildInTree` does, with the same requirement as `keepTargetDir`. On macOS, copying the directory out of the store can take longer than the compilation that it saves. */
 	warmTargetDir?: tg.Directory;
 };
 
