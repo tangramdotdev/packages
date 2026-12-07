@@ -122,3 +122,39 @@ fn the_store_contains_the_artifact_at_the_start_of_a_path() {
 	}
 	assert_eq!(store(Path::new("/target/debug/tgrustc")), None);
 }
+
+#[test]
+fn an_executable_that_cargo_copies_out_of_its_output_directory_finds_the_store() {
+	let directory = tempfile::tempdir().unwrap();
+	let store = directory.path().join("store");
+	let cached = store.join("cached");
+	fs::create_dir_all(&cached).unwrap();
+	fs::write(cached.join("app"), "executable").unwrap();
+	let root = directory.path().join("target");
+	fs::create_dir_all(&root).unwrap();
+	fs::write(
+		root.join("CACHEDIR.TAG"),
+		"Signature: 8a477f597d28d172789f06886806bc55",
+	)
+	.unwrap();
+	let output = root.join("debug/build/app/0123456789abcdef/out");
+	install(&cached, &output, &store, false).unwrap();
+	assert_eq!(fs::read_link(output.join(".tangram/store")).unwrap(), store);
+	assert_eq!(fs::read_link(root.join(".tangram/store")).unwrap(), store);
+
+	// A second compilation leaves the existing link in place.
+	install(
+		&cached,
+		&root.join("debug/build/other/0123456789abcdef/out"),
+		&store,
+		false,
+	)
+	.unwrap();
+	assert_eq!(fs::read_link(root.join(".tangram/store")).unwrap(), store);
+}
+
+#[test]
+fn an_output_directory_outside_of_a_target_directory_has_no_root() {
+	let directory = tempfile::tempdir().unwrap();
+	assert_eq!(target_root(&directory.path().join("out")), None);
+}

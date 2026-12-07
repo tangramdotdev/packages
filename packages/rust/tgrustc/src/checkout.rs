@@ -139,14 +139,35 @@ fn install(source: &Path, target: &Path, store: &Path, replace: bool) -> tg::Res
 
 	// Link the store beside the outputs of a compilation, so that an executable that runs from this directory finds a store at a custom path. Do not link it in an `OUT_DIR`, because a checkin of a directory also reads every entry of the store that the directory links.
 	if !replace {
-		let metadata = target.join(".tangram");
-		fs::create_dir_all(&metadata).map_err(|error| {
-			tg::error!(!error, "failed to create the output metadata directory")
-		})?;
-		link(store, &metadata.join("store"))?;
+		link_store(store, target)?;
+
+		// Link the store at the root of Cargo's target directory too, because Cargo copies an executable from the compilation's output directory to a directory such as `target/debug`, whose ancestors the executable searches for a store.
+		if let Some(root) = target_root(target) {
+			link_store(store, root)?;
+		}
 	}
 
 	Ok(())
+}
+
+// Link a store at `.tangram/store` in a directory, unless the directory already links it.
+fn link_store(store: &Path, directory: &Path) -> tg::Result<()> {
+	let metadata = directory.join(".tangram");
+	let path = metadata.join("store");
+	if fs::read_link(&path).is_ok_and(|existing| existing == store) {
+		return Ok(());
+	}
+	fs::create_dir_all(&metadata)
+		.map_err(|error| tg::error!(!error, "failed to create the output metadata directory"))?;
+	link(store, &path)
+}
+
+// Find the root of the Cargo target directory that contains a compilation's output directory, which is the nearest ancestor that holds Cargo's `CACHEDIR.TAG`.
+fn target_root(output: &Path) -> Option<&Path> {
+	output
+		.ancestors()
+		.skip(1)
+		.find(|path| path.join("CACHEDIR.TAG").is_file())
 }
 
 fn copy(source: &Path, target: &Path, root: &Path, store: &Path) -> tg::Result<()> {
