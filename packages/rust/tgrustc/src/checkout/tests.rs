@@ -158,3 +158,24 @@ fn an_output_directory_outside_of_a_target_directory_has_no_root() {
 	let directory = tempfile::tempdir().unwrap();
 	assert_eq!(target_root(&directory.path().join("out")), None);
 }
+
+#[test]
+fn an_executable_in_a_target_directory_without_a_tag_finds_the_store() {
+	let directory = tempfile::tempdir().unwrap();
+	let store = directory.path().join("store");
+	let cached = store.join("cached");
+	fs::create_dir_all(&cached).unwrap();
+	fs::write(cached.join("app"), "executable").unwrap();
+	let root = directory.path().join("target");
+	for profile in ["debug", "aarch64-apple-darwin/release"] {
+		let profile = root.join(profile);
+		let output = profile.join("build/app/0123456789abcdef/out");
+		install(&cached, &output, &store, false).unwrap();
+		assert_eq!(
+			fs::read_link(profile.join(".tangram/store")).unwrap(),
+			store
+		);
+	}
+	assert!(!root.join(".tangram").exists());
+	assert_eq!(profile_directory(&root.join("debug/deps")), None);
+}
