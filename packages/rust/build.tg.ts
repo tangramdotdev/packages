@@ -124,12 +124,18 @@ export async function build(...args: tg.Args<Arg>) {
 	const crateType = crateType_ ?? inferredCrateType;
 	const outputLocation = crateType === "bin" ? "bin" : "lib";
 
+	// Link an x86_64 GNU/Linux target with the SDK's linker rather than the Rust toolchain's self-contained lld. Stable rustc selects that lld, and accepts the flag that turns it off, only for that target.
+	const disablesSelfContainedLld =
+		std.triple.arch(target) === "x86_64" &&
+		std.triple.os(target) === "linux" &&
+		std.triple.environment(target) !== "musl";
+
 	// Set the common rustc flags.
 	let flags: tg.Unresolved<Array<tg.Template.Arg>> = [
 		tg`--out-dir=${tg.output}/${outputLocation}`,
 		`--edition=${edition}`,
 		`-C linker=${targetPrefix}cc`,
-		...(std.triple.os(target) === "darwin" ? [] : [`-C linker-features=-lld`]),
+		...(disablesSelfContainedLld ? [`-C linker-features=-lld`] : []),
 		`--crate-name=${crateName}`,
 		`--crate-type=${crateType}`,
 		`--target=${rustTarget}`,
