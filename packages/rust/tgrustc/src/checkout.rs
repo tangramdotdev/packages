@@ -141,9 +141,9 @@ fn install(source: &Path, target: &Path, store: &Path, replace: bool) -> tg::Res
 	if !replace {
 		link_store(store, target)?;
 
-		// Link the store at the root of Cargo's target directory too, because Cargo copies an executable from the compilation's output directory to a directory such as `target/debug`, whose ancestors the executable searches for a store.
-		if let Some(root) = target_root(target) {
-			link_store(store, root)?;
+		// Link the store at the root of Cargo's target directory too, because Cargo copies an executable from the compilation's output directory to a directory such as `target/debug`, whose ancestors the executable searches for a store. Link it in the profile directory if the root is not known, which is the case in a target directory that existed before Cargo used it, where Cargo writes no `CACHEDIR.TAG`.
+		if let Some(directory) = target_root(target).or_else(|| profile_directory(target)) {
+			link_store(store, directory)?;
 		}
 	}
 
@@ -168,6 +168,15 @@ fn target_root(output: &Path) -> Option<&Path> {
 		.ancestors()
 		.skip(1)
 		.find(|path| path.join("CACHEDIR.TAG").is_file())
+}
+
+// Find the profile directory that contains a compilation's output directory, such as `target/debug`, which is `<profile>/build/<package>/<hash>/out`. Cargo copies executables to the profile directory and to directories in it.
+fn profile_directory(output: &Path) -> Option<&Path> {
+	let build = output.ancestors().nth(3)?;
+	if build.file_name()? != "build" {
+		return None;
+	}
+	build.parent()
 }
 
 fn copy(source: &Path, target: &Path, root: &Path, store: &Path) -> tg::Result<()> {
