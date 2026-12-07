@@ -619,16 +619,13 @@ async fn materialize_outputs(
 		.try_unwrap_directory()
 		.map_err(|_| tg::error!("expected build/ to be a directory"))?;
 
-	// Leave the metadata that the proxy reported in place, because Cargo has started the crate's dependents, which can be reading it.
+	// Leave the metadata that the proxy reported in place, because Cargo has started the crate's dependents, which can be reading it. Replace it if the output holds other metadata, as when the proxy spawned a failed compilation again with the variables that it left out, so that the metadata matches the library beside it.
+	let mut stale = None;
 	let materialized = match reported {
 		Some((name, artifact)) => {
 			let mut entries = build.entries().await?;
-			if let Some(output) = entries.remove(name)
-				&& output.id() != artifact.id()
-			{
-				eprintln!(
-					"tgrustc: the metadata {name} that the compilation reported differs from its output"
-				);
+			if !remove_reported_metadata(&mut entries, name, artifact) {
+				stale = Some(name);
 			}
 			let directory = tg::Directory::with_entries(entries);
 			directory.store().await?;
@@ -670,7 +667,32 @@ async fn materialize_outputs(
 		}
 	}
 
+	// Fail the compilation whose reported metadata was replaced, because Cargo started the crate's dependents with the metadata that the proxy reported, which the outputs no longer match.
+	if let Some(name) = stale {
+		return Err(tg::error!(
+			%name,
+			"the metadata that the proxy reported to Cargo differs from the metadata of the compilation's output, so build again"
+		));
+	}
+
 	Ok(())
+}
+
+// Remove the metadata that the proxy reported from the outputs to materialize if the output holds the same metadata, and return whether it does. An output without the metadata has nothing to replace it with.
+fn remove_reported_metadata(
+	entries: &mut BTreeMap<String, tg::Artifact>,
+	name: &str,
+	artifact: &tg::Artifact,
+) -> bool {
+	let Some(output) = entries.get(name) else {
+		return true;
+	};
+	if output.id() != artifact.id() {
+		return false;
+	}
+	entries.remove(name);
+
+	true
 }
 
 // Replace the sandbox path of each artifact in the depfiles that this compilation produced with its host directory, both in the paths of files and in the values of environment variables, such as `# env-dep:OUT_DIR=`, which Cargo compares with the values that it sets. Rewrite only this compilation's depfiles, because Cargo can share its output directory between compilations, and the directories of two compilations with the same contents are one artifact.
