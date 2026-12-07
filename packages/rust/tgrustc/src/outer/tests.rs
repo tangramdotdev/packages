@@ -371,7 +371,7 @@ async fn spawn_args_omit_the_incremental_directory() {
 	}
 }
 
-// Whether rustc selects its self-contained lld when it compiles for the machine that runs the tests.
+// Whether a compilation that names no target is for x86_64 GNU/Linux.
 const SELF_CONTAINED_LLD: bool = cfg!(all(
 	target_arch = "x86_64",
 	target_os = "linux",

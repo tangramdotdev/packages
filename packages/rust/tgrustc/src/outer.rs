@@ -911,7 +911,7 @@ async fn build_spawn_args(
 	spawn_args.push(tg::Value::Template(rustc_template));
 	spawn_args.extend(values.into_iter().flatten());
 
-	// Link with the SDK's linker rather than the toolchain's self-contained lld, which the sandbox's toolchain does not have, as a sandboxed build does. Add the option only in the sandbox, so that the compilations that Cargo runs on the host keep the flags of a plain Cargo build.
+	// Link with the SDK's linker, because the toolchain's self-contained lld cannot run in the sandbox. Cargo does not see this option, so the compilations that it runs on the host keep the flags of a plain Cargo build.
 	if host_cargo && disables_self_contained_lld(&passthrough) {
 		spawn_args.push("-C".to_owned().into());
 		spawn_args.push("linker-features=-lld".to_owned().into());
@@ -920,7 +920,7 @@ async fn build_spawn_args(
 	Ok(spawn_args)
 }
 
-// Whether to turn off the self-contained lld for a compilation of a host build. Rustc selects that lld, and stable rustc accepts the option that turns it off, only for x86_64 GNU/Linux, so turn it off only for a compilation for that target that does not choose its linker features itself.
+// Whether to turn off the self-contained lld for a compilation of a host build. Stable rustc accepts the option only for x86_64 GNU/Linux, so turn it off only for that target, and only when the compilation does not choose its linker features itself.
 fn disables_self_contained_lld(args: &[String]) -> bool {
 	let mut target = None;
 	let mut iter = args.iter();
