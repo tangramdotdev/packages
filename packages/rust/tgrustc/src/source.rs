@@ -100,6 +100,20 @@ pub async fn checkin(crate_directory: &Path) -> tg::Result<Source> {
 	Ok(source)
 }
 
+// Create an empty source for a compilation that reads no source file and runs in `directory`, so that the directory is not checked in.
+pub async fn empty(directory: &Path) -> tg::Result<Source> {
+	let artifact = build(BTreeMap::new());
+	artifact.store().await?;
+	let source = Source {
+		artifact,
+		directory: directory.to_owned(),
+		path: None,
+		relative_out_dir: None,
+	};
+
+	Ok(source)
+}
+
 // Check in the source of a build script in `crate_directory`. When rustc's dependency information names every file that the compilation reads, the source holds only those files at their paths in the crate's directory, so that an edit to another file in the crate's directory does not change the compilation's key. Otherwise, it is the source that `checkin` returns.
 pub async fn checkin_build_script(
 	crate_directory: &Path,

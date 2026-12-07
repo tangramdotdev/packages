@@ -56,13 +56,20 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	let run_start = Instant::now();
 	let cwd = std::env::current_dir().map_err(|error| tg::error!("failed to read cwd: {error}"))?;
 	// Scope the source to the crate's directory and the files that it includes from elsewhere in the Cargo source, so that a sibling crate's edits do not change this crate's key. Fall back to the current directory when Cargo is absent.
-	let source_dir =
-		std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| cwd.clone(), PathBuf::from);
-	// Scope a build script's source further, to the files that rustc reads to compile it, so that an edit to another file in the crate's directory does not change its key.
-	let source = if args.is_build_script() {
-		source::checkin_build_script(&source_dir, &args, &cwd).left_future()
-	} else {
-		source::checkin(&source_dir).right_future()
+	let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+	let source = async {
+		// Give a compilation that reads no source file outside of a crate, such as Cargo's probe of the compiler, an empty source, because the current directory can be a whole workspace.
+		if manifest_dir.is_none() && !args.reads_source() {
+			return source::empty(&cwd).await;
+		}
+		let source_dir = manifest_dir.unwrap_or_else(|| cwd.clone());
+
+		// Scope a build script's source further, to the files that rustc reads to compile it, so that an edit to another file in the crate's directory does not change its key.
+		if args.is_build_script() {
+			source::checkin_build_script(&source_dir, &args, &cwd).await
+		} else {
+			source::checkin(&source_dir).await
+		}
 	};
 	let (source, executable) = future::try_join(source, driver()).await?;
 
