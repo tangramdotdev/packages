@@ -126,8 +126,14 @@ export async function standalone(
 			manifest.env,
 			references,
 		);
+		// Allow the gconv modules that the linker sets for a glibc executable, because a standalone executable uses the gconv modules of the system's glibc.
+		const { GCONV_PATH: gconvPath, ...variables } = env;
 		tg.assert(
-			Object.keys(env).length === 0 && (manifest.args?.length ?? 0) === 0,
+			Object.keys(variables).length === 0 &&
+				(gconvPath === undefined ||
+					(gconvPath instanceof tg.Mutation &&
+						gconvPath.inner.kind === "set_if_unset")) &&
+				(manifest.args?.length ?? 0) === 0,
 			"a standalone executable cannot require wrapper arguments or environment",
 		);
 		const interpreter = await std.wrap.interpreterFromManifestInterpreter(
