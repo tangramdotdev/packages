@@ -1315,7 +1315,6 @@ async fn rewrite_extern(value: &str) -> tg::Result<tg::Value> {
 	let entries = checkin_entries(paths).await?;
 
 	let wrapper = tg::Directory::with_entries(entries);
-	wrapper.store().await?;
 	let template = tg::Template::with_components([
 		tg::template::Component::String(format!("{name}=")),
 		tg::template::Component::Artifact(wrapper.into()),
