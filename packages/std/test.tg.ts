@@ -130,6 +130,7 @@ const testModules: Record<
 const testTiers: Record<string, Tier> = {
 	"autotools.tg.ts#testStandaloneCross": "extended",
 	"autotools.tg.ts#testStandaloneLinuxToDarwin": "extended",
+	"command.tg.ts#testArchiveModificationTimes": "bootstrap",
 	"command.tg.ts#testCommandArgs": "bootstrap",
 	"command.tg.ts#testSourceDateEpoch": "bootstrap",
 	// The large layer tests each build a 3 GiB layer, so they run only in the extended tier.
