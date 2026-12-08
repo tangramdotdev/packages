@@ -336,6 +336,10 @@ VENDORCFG`;
 
 	exported.push(...Object.keys(exports));
 
+	// Give the build scripts that Cargo runs on the host a fixed source date, unless the caller sets one, so that a C compiler expands `__DATE__` and `__TIME__` to the same text in every build. A library that a build script compiles, such as mimalloc, otherwise differs between builds, and so does the key of each compilation that links it.
+	const sourceDateSetup = `export SOURCE_DATE_EPOCH="\${SOURCE_DATE_EPOCH:-${sourceDateEpoch}}"`;
+	exported.push("SOURCE_DATE_EPOCH");
+
 	// Lets the proxy detect workspace members and route them to passthrough;
 	// cargo sets cwd per-crate so current_dir alone is insufficient.
 	let passthroughSetup = "";
@@ -451,6 +455,7 @@ fi
 set -euo pipefail
 ${proxyDir !== undefined ? await callerEnvScript(proxyDir, exported) : ""}
 ${exportsBlock}
+${sourceDateSetup}
 ${envSetup}
 ${vendorSetup}
 ${proxySetup}
@@ -466,6 +471,9 @@ ${execLine}
 		executable: { path: "/bin/bash" },
 	});
 }
+
+/** The value of `SOURCE_DATE_EPOCH` in a host build whose caller sets none, which is the value in every std shell: midnight UTC on January 1, 2000, in seconds. */
+const sourceDateEpoch = 946684800;
 
 /** The modification times, in seconds since the epoch, that a build with a warm target directory gives the unchanged files of the source, the files of the target directory, and the changed files of the source. Cargo compiles a unit again when a file that it read is newer than the unit's dependency information. */
 const warmSourceTime = 946684800;
