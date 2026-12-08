@@ -1,5 +1,5 @@
 use {
-	super::{replace_rerun_paths, substitutions},
+	super::{replace_rerun_paths, substitutions, workspace_subpath},
 	std::path::{Path, PathBuf},
 };
 
@@ -40,4 +40,25 @@ fn logs_name_the_files_of_the_source_and_the_store_by_their_host_paths() {
 			),
 		);
 	}
+}
+
+#[test]
+fn a_crate_in_the_source_is_in_the_workspace() {
+	let source = Path::new("/project");
+	assert_eq!(
+		workspace_subpath(Path::new("/project/packages/app"), source, false),
+		Some(Path::new("packages/app"))
+	);
+	assert_eq!(workspace_subpath(source, source, false), None);
+	assert_eq!(
+		workspace_subpath(Path::new("/registry/app"), source, false),
+		None
+	);
+}
+
+#[test]
+fn a_crate_in_a_store_in_the_source_is_not_in_the_workspace() {
+	let source = Path::new("/project");
+	let manifest = Path::new("/project/data/store/dir_01/app");
+	assert_eq!(workspace_subpath(manifest, source, true), None);
 }
