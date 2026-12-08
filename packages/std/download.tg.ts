@@ -20,18 +20,19 @@ export async function download(arg: Arg): Promise<tg.Blob | tg.Artifact> {
 		}
 	}
 	let output: tg.Blob | tg.Artifact | undefined;
-	let lastError: Error | undefined;
+	// Report the failure of the primary URL, because the later URLs are fallbacks that often do not hold the file.
+	let primaryError: Error | undefined;
 	for (const url of urls) {
 		try {
 			output = await tg.download(url, checksum, { mode });
 			break;
 		} catch (e) {
-			lastError = e as Error;
+			primaryError ??= e as Error;
 			continue;
 		}
 	}
 	if (output === undefined) {
-		throw lastError;
+		throw primaryError;
 	}
 	return output;
 }
