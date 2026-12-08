@@ -19,26 +19,47 @@ export async function download(arg: Arg): Promise<tg.Blob | tg.Artifact> {
 			urls.push(url);
 		}
 	}
-	let output: tg.Blob | tg.Artifact | undefined;
-	let lastError: Error | undefined;
+	const failures: Array<[string, unknown]> = [];
 	for (const url of urls) {
 		try {
-			output = await tg.download(url, checksum, { mode });
-			break;
-		} catch (e) {
-			lastError = e as Error;
-			continue;
+			return await tg.download(url, checksum, { mode });
+		} catch (error) {
+			failures.push([url, error]);
 		}
 	}
-	if (output === undefined) {
-		throw lastError;
+	if (failures.length === 1) {
+		throw failures[0]![1];
 	}
-	return output;
+	const values: { [key: string]: string } = {};
+	for (const [url, error] of failures) {
+		values[url] = await download.errorMessages(error);
+	}
+	throw await tg.error({
+		message: "failed to download from every URL",
+		values,
+	});
 }
 
 export default download;
 
 export namespace download {
+	/** Join the messages of an error and its sources. */
+	export async function errorMessages(error: unknown): Promise<string> {
+		const messages: Array<string> = [];
+		let current: unknown = error;
+		while (current instanceof tg.Error) {
+			const message = await current.message;
+			if (message !== null) {
+				messages.push(message);
+			}
+			current = (await current.source)?.node;
+		}
+		if (current instanceof Error) {
+			messages.push(current.message);
+		}
+		return messages.join(": ");
+	}
+
 	/** Source caches that keep upstream release archives byte for byte, tried after the primary URL and any explicit mirrors. */
 	export function sourceCacheUrls(url: string): Array<string> {
 		const path = url.replace(/^[a-z]+:\/\/[^/]*/, "").replace(/[?#].*$/, "");
