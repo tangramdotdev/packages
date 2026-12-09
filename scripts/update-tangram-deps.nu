@@ -4,10 +4,13 @@ def main [
     hash?: string # The commit hash to use. Defaults to HEAD of tangramdotdev/tangram.
     --auto-commit # Commit changes without prompting.
 ] {
-    let root = $env.FILE_PWD | path dirname
+    cd ($env.FILE_PWD | path dirname)
     let hash = $hash | default (git ls-remote https://github.com/tangramdotdev/tangram HEAD | split row "\t" | first)
 
-    let files = glob $"($root)/**/Cargo.toml" | where { open $in --raw | str contains "tangramdotdev/tangram" }
+    let files = git ls-files -z --cached --others --exclude-standard -- ':(glob)**/Cargo.toml'
+        | split row (char nul)
+        | where { ($in | path type) == "file" }
+        | where { open $in --raw | str contains "tangramdotdev/tangram" }
     if ($files | is-empty) { return }
 
     for f in $files {
@@ -20,7 +23,6 @@ def main [
         cargo clippy --manifest-path $r --all-targets --all-features -- -D warnings
     }
 
-    cd $root
     if (git status --porcelain | lines | where { $in =~ 'Cargo\.(toml|lock)$' } | is-empty) { return }
     git diff --stat -- "*.toml" "*.lock"
     if $auto_commit or ((input "Commit? [y/N] " | str trim | str lowercase) == "y") {

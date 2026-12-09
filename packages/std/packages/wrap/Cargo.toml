@@ -20,7 +20,7 @@ zerocopy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-[target.'cfg(all(target_os = "linux", target_endian = "little", target_pointer_width = "64"))'.dev-dependencies]
+[dev-dependencies]
 tempfile = { workspace = true }
 
 [lints]

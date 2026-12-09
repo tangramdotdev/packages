@@ -47,9 +47,9 @@ rustix = { version = "1", features = ["all-apis"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shlex = "2"
-tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "28781a1c9e5b0e3de5ca21f8d6930e9b080d4635" }
-tangram_either = { git = "https://github.com/tangramdotdev/tangram", rev = "28781a1c9e5b0e3de5ca21f8d6930e9b080d4635" }
-tangram_serialize = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "28781a1c9e5b0e3de5ca21f8d6930e9b080d4635" }
+tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "81f97292c2c3017d2f81a465a41085d631c98f07" }
+tangram_either = { git = "https://github.com/tangramdotdev/tangram", rev = "81f97292c2c3017d2f81a465a41085d631c98f07" }
+tangram_serialize = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "81f97292c2c3017d2f81a465a41085d631c98f07" }
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = [
   "rt",
