@@ -140,9 +140,15 @@ const shArg = async (
 	} else if (utils === "shell") {
 		env = await envMapper(await defaultShellDir());
 	}
+	// Set `ZERO_AR_DATE` on Darwin, because Apple's `ar` and `libtool` ignore `SOURCE_DATE_EPOCH` and record the modification time of each member of an archive without it.
+	const darwin = std.triple.os(host) === "darwin";
 	return {
 		args: [...flags, "-c", template],
-		env: { SOURCE_DATE_EPOCH: `${sourceDateEpoch}`, ...env },
+		env: {
+			SOURCE_DATE_EPOCH: `${sourceDateEpoch}`,
+			...(darwin ? { ZERO_AR_DATE: "1" } : {}),
+			...env,
+		},
 		executable: bootstrap ? "/bin/sh" : await defaultBash(),
 		host,
 	};
@@ -151,7 +157,7 @@ const shArg = async (
 /** std's bootstrap shell: raw `/bin/sh` with the bootstrap utils and no pipefail. */
 export const shBootstrap = sh({ bootstrap: true });
 
-/** Run the tagged-template form under std's shell, which carries the std env and `SOURCE_DATE_EPOCH`. Every other form passes through to tg untouched, so a bootstrap build never evaluates `stdEnv`. */
+/** Run the tagged-template form under std's shell, which carries the std env, `SOURCE_DATE_EPOCH`, and on Darwin `ZERO_AR_DATE`. Every other form passes through to tg untouched, so a bootstrap build never evaluates `stdEnv`. */
 export const stdArgs = (args: Array<any>): Array<any> =>
 	isTemplate(args[0]) ? [sh(args[0], ...args.slice(1))] : args;
 
@@ -248,5 +254,38 @@ export async function testSourceDateEpoch() {
 		.then(tg.File.expect)
 		.then((file) => file.text);
 	tg.assert(overridden === "1\n", `expected 1 but got ${overridden}`);
+	return true;
+}
+
+/** Test that an archive that `ar` or `libtool` creates in a std shell on Darwin does not record the modification times of its members, so that two builds of the same command produce the same archive. */
+export async function testArchiveModificationTimes() {
+	if (std.triple.os(std.triple.host()) !== "darwin") {
+		console.log(
+			"skipped command.tg.ts#testArchiveModificationTimes: requires Darwin",
+		);
+		return null;
+	}
+	const output = await std
+		.build(shBootstrap`
+			printf 'int f(void) { return 1; }\n' > f.c
+			cc -c f.c -o f.o
+			mkdir -p ${tg.output}
+			touch -t 200001010000 f.o
+			ar rcs ${tg.output}/ar-first.a f.o
+			libtool -static -o ${tg.output}/libtool-first.a f.o
+			touch -t 200101010000 f.o
+			ar rcs ${tg.output}/ar-second.a f.o
+			libtool -static -o ${tg.output}/libtool-second.a f.o
+		`)
+		.env(std.bootstrap.sdk())
+		.then(tg.Directory.expect);
+	for (const tool of ["ar", "libtool"]) {
+		const first = await output.get(`${tool}-first.a`).then(tg.File.expect);
+		const second = await output.get(`${tool}-second.a`).then(tg.File.expect);
+		tg.assert(
+			first.id === second.id,
+			`expected the archives that ${tool} created to be identical`,
+		);
+	}
 	return true;
 }
