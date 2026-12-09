@@ -42,23 +42,41 @@ fn logs_name_the_files_of_the_source_and_the_store_by_their_host_paths() {
 	}
 }
 
+// An artifact in the store at `/opt/tangram`, which the proxy always recognizes.
+const ARTIFACT: &str =
+	"/opt/tangram/store/dir_010000000000000000000000000000000000000000000000000000";
+
 #[test]
 fn a_crate_in_the_source_is_in_the_workspace() {
 	let source = Path::new("/project");
 	assert_eq!(
-		workspace_subpath(Path::new("/project/packages/app"), source, false),
+		workspace_subpath(Path::new("/project/packages/app"), source).unwrap(),
 		Some(Path::new("packages/app"))
 	);
-	assert_eq!(workspace_subpath(source, source, false), None);
+	assert_eq!(workspace_subpath(source, source).unwrap(), None);
 	assert_eq!(
-		workspace_subpath(Path::new("/registry/app"), source, false),
+		workspace_subpath(Path::new("/registry/app"), source).unwrap(),
 		None
 	);
 }
 
 #[test]
+fn a_crate_in_a_source_in_a_store_is_in_the_workspace() {
+	let source = PathBuf::from(ARTIFACT);
+	let manifest = source.join("packages/app");
+	assert_eq!(
+		workspace_subpath(&manifest, &source).unwrap(),
+		Some(Path::new("packages/app"))
+	);
+	let vendored = Path::new(
+		"/opt/tangram/store/dir_011111111111111111111111111111111111111111111111111111/app",
+	);
+	assert_eq!(workspace_subpath(vendored, &source).unwrap(), None);
+}
+
+#[test]
 fn a_crate_in_a_store_in_the_source_is_not_in_the_workspace() {
-	let source = Path::new("/project");
-	let manifest = Path::new("/project/data/store/dir_01/app");
-	assert_eq!(workspace_subpath(manifest, source, true), None);
+	let source = Path::new("/opt");
+	let manifest = Path::new(ARTIFACT).join("app");
+	assert_eq!(workspace_subpath(&manifest, source).unwrap(), None);
 }

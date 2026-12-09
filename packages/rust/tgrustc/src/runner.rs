@@ -183,8 +183,7 @@ async fn source(manifest_dir: &Path) -> tg::Result<(tg::Artifact, PathBuf)> {
 		tg::error!("TGRUSTC_SOURCE_DIR must be set with TGRUSTC_RUNNER_WORKSPACE")
 	})?;
 	let source_dir = PathBuf::from(source_dir);
-	let in_store = proxy::is_artifact_path(manifest_dir)?;
-	let Some(subpath) = workspace_subpath(manifest_dir, &source_dir, in_store) else {
+	let Some(subpath) = workspace_subpath(manifest_dir, &source_dir)? else {
 		return Ok((crate_artifact, manifest_dir.to_owned()));
 	};
 	let workspace = workspace
@@ -195,20 +194,21 @@ async fn source(manifest_dir: &Path) -> tg::Result<(tg::Artifact, PathBuf)> {
 	Ok((workspace.into(), source_dir))
 }
 
-// Get the path of a crate in the Cargo source, if the crate is a part of it. A crate in a store is not, even when the store is in the source's directory, as when a server keeps its data in the project, because the workspace does not hold the store.
+// Get the path of a crate in the Cargo source, if the crate is a part of it. A crate in a store that the source is not in is not a part of it, even when the store is in the source's directory, as when a server keeps its data in the project, because the workspace does not hold the store.
 fn workspace_subpath<'a>(
 	manifest_dir: &'a Path,
 	source_dir: &Path,
-	in_store: bool,
-) -> Option<&'a Path> {
-	if in_store {
-		return None;
+) -> tg::Result<Option<&'a Path>> {
+	if proxy::is_artifact_path(manifest_dir)? && !proxy::is_artifact_path(source_dir)? {
+		return Ok(None);
 	}
-	let subpath = manifest_dir.strip_prefix(source_dir).ok()?;
+	let Ok(subpath) = manifest_dir.strip_prefix(source_dir) else {
+		return Ok(None);
+	};
 	if subpath.as_os_str().is_empty() {
-		return None;
+		return Ok(None);
 	}
-	Some(subpath)
+	Ok(Some(subpath))
 }
 
 // Replace the entry at `path` with `artifact`, rebuilding each directory along the path.
