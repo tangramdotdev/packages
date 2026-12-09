@@ -140,7 +140,7 @@ const shArg = async (
 	} else if (utils === "shell") {
 		env = await envMapper(await defaultShellDir());
 	}
-	// Apple's `ar` and `libtool` ignore `SOURCE_DATE_EPOCH` and record the modification time of each member of an archive unless `ZERO_AR_DATE` is set.
+	// Set `ZERO_AR_DATE` on Darwin, because Apple's `ar` and `libtool` ignore `SOURCE_DATE_EPOCH` and record the modification time of each member of an archive without it.
 	const darwin = std.triple.os(host) === "darwin";
 	return {
 		args: [...flags, "-c", template],
