@@ -1,6 +1,6 @@
 use crate::{
 	args::{self, Args},
-	caller, checkout, driver, early, launcher, record, source,
+	caller, checkout, driver, early, launcher, record, source, sources,
 };
 use futures::{FutureExt as _, StreamExt as _, future};
 use std::{
@@ -77,6 +77,16 @@ pub async fn run(args: Args) -> tg::Result<()> {
 
 	let (mut env, toolchain_artifact, files) = build_env(&args.rustc, &source).await?;
 	let host_dirs = host_dirs(&env, &source, files);
+
+	// Give the compilation the sources of the crates from outside of the workspace that it depends on, which rustc reads for the macros that the crate uses, and record them with the crate's own source for the crate's dependents. Record them before the spawn, because Cargo starts the dependents when the proxy reports the metadata.
+	let mut dependency_sources = sources::dependencies(args.externs());
+	sources::insert_env(&mut env, &dependency_sources);
+	if let (Some(out_dir), Some(stem)) = (&args.out_dir, args.library_stem()) {
+		if args.is_upstream() {
+			dependency_sources.insert(source.artifact.id().to_string(), source.artifact.clone());
+		}
+		sources::write(Path::new(out_dir), &stem, &dependency_sources)?;
+	}
 
 	// When the runner is in use, link a build script with a Tangram wrapper even when the build links its other executables without one, so that the build script runs in the runner's sandbox.
 	let build_script =

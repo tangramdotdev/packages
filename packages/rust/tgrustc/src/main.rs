@@ -11,6 +11,7 @@ mod passthrough;
 mod record;
 mod runner;
 mod source;
+mod sources;
 
 fn main() {
 	if let Err(error) = main_inner() {

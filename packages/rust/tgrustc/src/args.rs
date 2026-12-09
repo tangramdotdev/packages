@@ -134,6 +134,23 @@ impl Args {
 				.any(|crate_type| !matches!(*crate_type, "lib" | "rlib"))
 	}
 
+	// Get the value of each `--extern` option, which is a crate's name and the path of its file, or only its name.
+	pub fn externs(&self) -> Vec<&str> {
+		self.values("--extern")
+	}
+
+	// Whether the crate is from outside of the workspace, such as one from a registry. Cargo caps the lints of such a crate, and does not for a workspace member or a path dependency.
+	pub fn is_upstream(&self) -> bool {
+		!self.values("--cap-lints").is_empty()
+	}
+
+	// Get the stem of the files that the compilation writes for a library, such as `libfoo-0123abcd`.
+	pub fn library_stem(&self) -> Option<String> {
+		let name = self.crate_name.as_deref()?;
+		let extra = self.extra_filename.as_deref().unwrap_or_default();
+		Some(format!("lib{name}{extra}"))
+	}
+
 	// Get the comma-separated values of each occurrence of an option, as `OPTION VALUE` or `OPTION=VALUE`.
 	fn values(&self, option: &str) -> Vec<&str> {
 		let mut values = Vec::new();
