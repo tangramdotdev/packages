@@ -134,14 +134,29 @@ impl Args {
 				.any(|crate_type| !matches!(*crate_type, "lib" | "rlib"))
 	}
 
-	// Get the value of each `--extern` option, which is a crate's name and the path of its file, or only its name.
+	// Get the value of each `--extern` option, which is a crate's name and the path of its file, or only its name, and can start with options. A value is not a list, so a comma in a path does not separate it.
 	pub fn externs(&self) -> Vec<&str> {
-		self.values("--extern")
+		self.occurrences("--extern")
 	}
 
-	// Whether the crate is from outside of the workspace, such as one from a registry. Cargo caps the lints of such a crate, and does not for a workspace member or a path dependency.
-	pub fn is_upstream(&self) -> bool {
-		!self.values("--cap-lints").is_empty()
+	// Whether the compilation caps the crate's lints, which Cargo does for a crate that is not a workspace member or a path dependency.
+	pub fn caps_lints(&self) -> bool {
+		!self.occurrences("--cap-lints").is_empty()
+	}
+
+	// Whether the compilation writes a library that another compilation can name with `--extern`.
+	pub fn is_library(&self) -> bool {
+		let test = self.passthrough.iter().any(|arg| arg == "--test");
+		let library = self
+			.values("--crate-type")
+			.iter()
+			.any(|crate_type| matches!(*crate_type, "dylib" | "lib" | "proc-macro" | "rlib"));
+		library && !test
+	}
+
+	// Whether the compilation writes a procedural macro.
+	pub fn is_proc_macro(&self) -> bool {
+		self.values("--crate-type").contains(&"proc-macro")
 	}
 
 	// Get the stem of the files that the compilation writes for a library, such as `libfoo-0123abcd`.
@@ -153,6 +168,14 @@ impl Args {
 
 	// Get the comma-separated values of each occurrence of an option, as `OPTION VALUE` or `OPTION=VALUE`.
 	fn values(&self, option: &str) -> Vec<&str> {
+		self.occurrences(option)
+			.into_iter()
+			.flat_map(|value| value.split(','))
+			.collect()
+	}
+
+	// Get the value of each occurrence of an option, as `OPTION VALUE` or `OPTION=VALUE`.
+	fn occurrences(&self, option: &str) -> Vec<&str> {
 		let mut values = Vec::new();
 		let mut iter = self.passthrough.iter();
 		while let Some(arg) = iter.next() {
@@ -169,7 +192,7 @@ impl Args {
 			} else {
 				continue;
 			};
-			values.extend(value.split(','));
+			values.push(value);
 		}
 		values
 	}

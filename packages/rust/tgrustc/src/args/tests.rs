@@ -109,3 +109,47 @@ fn links_unless_every_crate_type_is_a_library() {
 		assert_eq!(args.links(), expected, "{passthrough:?}");
 	}
 }
+
+#[test]
+fn externs_keeps_a_path_with_a_comma() {
+	let args = Args {
+		crate_name: None,
+		extra_filename: None,
+		out_dir: None,
+		passthrough: [
+			"--extern",
+			"a=/one, two/liba.rmeta",
+			"--extern=noprelude,nounused:b=/libb.rlib",
+		]
+		.map(str::to_owned)
+		.to_vec(),
+		rustc: "rustc".to_owned(),
+	};
+	assert_eq!(
+		args.externs(),
+		["a=/one, two/liba.rmeta", "noprelude,nounused:b=/libb.rlib"]
+	);
+}
+
+#[test]
+fn is_library_requires_a_library_that_a_compilation_can_name() {
+	for (passthrough, library, proc_macro) in [
+		(&["--crate-type", "lib"][..], true, false),
+		(&["--crate-type=rlib,dylib"], true, false),
+		(&["--crate-type", "proc-macro"], true, true),
+		(&["--crate-type", "bin"], false, false),
+		(&["--crate-type", "cdylib"], false, false),
+		(&["--crate-type", "lib", "--test"], false, false),
+		(&[], false, false),
+	] {
+		let args = Args {
+			crate_name: None,
+			extra_filename: None,
+			out_dir: None,
+			passthrough: passthrough.iter().map(|arg| (*arg).to_owned()).collect(),
+			rustc: "rustc".to_owned(),
+		};
+		assert_eq!(args.is_library(), library, "{passthrough:?}");
+		assert_eq!(args.is_proc_macro(), proc_macro, "{passthrough:?}");
+	}
+}

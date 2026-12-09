@@ -602,6 +602,98 @@ export async function testHostTrackedVariable() {
 	});
 }
 
+/** A compilation of a host build can read the sources of the crates from outside of the workspace that it depends on, also the source of a crate whose macro it uses through another crate, so that rustc shows the line of the macro in an error. Rustc does not see the variables that name the sources. A source that the server does not have is left out of the compilation and of the record that named it, and a dependency that has no record is named in a message. */
+export async function testDependencySources() {
+	const fixture = await tests
+		.get("dependency-sources")
+		.then(tg.Directory.expect);
+	const source = await fixture.get("app").then(tg.Directory.expect);
+
+	// Give each crate of the vendor directory the checksum that the lockfile records for it.
+	const checksums = {
+		inner: "33bf6fbd7cd8379785a21e233d8e09f824e7bab459168a96312c1c882c1d7e1f",
+		upstream:
+			"1581e27de87bffae0bd4d745cd7964e68528d7a83e2e4c259a782d275df6f558",
+	};
+	const vendor = await tg.directory(
+		await fixture.get("vendor").then(tg.Directory.expect),
+		...Object.entries(checksums).map(([name, checksum]) => ({
+			[`${name}/.cargo-checksum.json`]: tg.file(
+				JSON.stringify({ files: {}, package: checksum }),
+			),
+		})),
+	);
+
+	// Create the sources of the executable that the later builds compile.
+	const main = (argument: string, comment: string) =>
+		tg.file(
+			`fn main() {\n\t// ${comment}\n\tprintln!("{} {}", upstream::value!(${argument}), option_env!("TGRUSTC_DEPENDENCY_SOURCES_0").unwrap_or("unset"));\n}\n`,
+		);
+	const command = await cargo.run({ passthrough: false, source });
+	const script = tg.Template.expect((await command.args)[1]?.value);
+	const message = "The line of the macro in the source of the inner crate.";
+
+	// Require the proxy to remove a source that the server does not have from the record on macOS, where the server cannot start a process whose command names one. On Linux the server starts the process, which then cannot read the source.
+	const removed =
+		std.triple.os(std.triple.host()) === "darwin"
+			? `if grep -Eq '^dir_[a-z0-9]*000000' "$upstream"; then fail "expected the record not to name the source that the server does not have" missing; fi; [ "$(wc -l < "$upstream")" -eq 2 ] || fail "expected the record to keep the sources that the server has" missing`
+			: "";
+	return await std.build`
+		cp -R ${source} work
+		cp -R ${vendor} vendor
+		chmod -R u+w work vendor
+		vendor="$PWD/vendor"
+		cd work
+		export HOME="$PWD"
+		mkdir -p .cargo "${tg.output}"
+		printf '[source.crates-io]\\nreplace-with = "vendored"\\n\\n[source.vendored]\\ndirectory = "%s"\\n' "$vendor" > .cargo/config.toml
+
+		build() {
+			bash -c "$HOST_CARGO" -- build --offline -v 2> "${tg.output}/$1"
+		}
+
+		fail() {
+			echo "$1" >&2
+			cat "${tg.output}/$2" >&2
+			exit 1
+		}
+
+		record() {
+			find target -path "*/.tangram-sources/lib$1-*"
+		}
+
+		# Build, and require the library of each crate from outside of the workspace to record its own source and the sources of its dependencies, and the executable to record nothing.
+		build first || fail "expected the first build to succeed" first
+		[ "$(target/debug/app)" = "42 unset" ] || fail "expected rustc not to see the variables that name the sources" first
+		[ "$(wc -l < "$(record inner)")" -eq 1 ] || fail "expected the inner crate to record its source" first
+		[ "$(wc -l < "$(record upstream)")" -eq 2 ] || fail "expected the upstream crate to record its source and the inner crate's" first
+		[ -z "$(record app)" ] || fail "expected the executable to record nothing" first
+
+		# Give the inner crate's macro an argument that it does not take, and require rustc to show the line of the macro that it tried to match, which it reads from the inner crate's source.
+		cp ${main("1", "mismatched")} src/main.rs
+		if build mismatched; then
+			fail "expected the build to fail" mismatched
+		fi
+		grep -q "${message}" "${tg.output}/mismatched" || fail "expected rustc to show the line of the macro" mismatched
+
+		# Name a source that the server does not have in the upstream crate's record, and require the build to succeed.
+		upstream="$(record upstream)"
+		head -n 1 "$upstream" | sed -E 's/^(dir_[a-z0-9]*)[a-z0-9]{6}/\\1000000/' >> "$upstream"
+		cp ${main("answer", "missing")} src/main.rs
+		build missing || fail "expected the build to succeed without the source that the server does not have" missing
+		[ "$(target/debug/app)" = "42 unset" ] || fail "expected the executable to run" missing
+		${removed}
+
+		# Remove the upstream crate's record, and require the build to succeed and to name the crate.
+		rm "$upstream"
+		cp ${main("answer", "unrecorded")} src/main.rs
+		build unrecorded || fail "expected the build to succeed without the record" unrecorded
+		grep -q "no record of the sources of upstream" "${tg.output}/unrecorded" || fail "expected a message that names the crate without a record" unrecorded
+	`
+		.env(self(), { HOST_CARGO: script })
+		.then(tg.Directory.expect);
+}
+
 /** The workspace of three crates in which only the executable `top` reads variables, with the given statement as the body of its `main`. The source of `leaf` names the test, so that no other test that runs at the same time compiles the same crates, because rustc writes the path of its sandbox into a library's metadata, and two compilations of one command that both miss the cache produce different libraries. */
 async function trackedSource(test: string, statement: string) {
 	const fixture = await tests
@@ -1884,6 +1976,7 @@ export async function test() {
 		testUntrackedVariable(),
 		testTrackedBuildScriptVariable(),
 		testHostTrackedVariable(),
+		testDependencySources(),
 		testWorkspace(),
 		testCodegen(),
 		testCodegenEnv(),

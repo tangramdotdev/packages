@@ -1,0 +1,7 @@
+[package]
+name = "upstream"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+inner = "0.1.0"

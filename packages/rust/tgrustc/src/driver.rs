@@ -1,4 +1,4 @@
-use crate::{early, source};
+use crate::{early, source, sources};
 use std::{
 	ffi::OsString,
 	fs::{self, File},
@@ -53,8 +53,18 @@ pub fn run() -> tg::Result<()> {
 		.ok_or_else(|| tg::error!("driver: expected rustc path as first argument"))?;
 	let rest: Vec<String> = argv.collect();
 
+	// Leave the variables that name the sources of the crate's dependencies out of rustc's environment, because they only make the sandbox hold the sources, and rustc gives its environment to the procedural macros and the linker that it runs.
+	let variables = std::env::vars_os()
+		.map(|(name, _)| name)
+		.filter(|name| name.as_bytes().starts_with(sources::VARIABLE.as_bytes()))
+		.collect::<Vec<_>>();
+
 	let remap = format!("{}=/build", build.display());
-	let mut child = Command::new(&rustc)
+	let mut command = Command::new(&rustc);
+	for variable in variables {
+		command.env_remove(variable);
+	}
+	let mut child = command
 		.args(&rest)
 		.arg("--out-dir")
 		.arg(&build)
