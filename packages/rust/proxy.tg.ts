@@ -602,7 +602,7 @@ export async function testHostTrackedVariable() {
 	});
 }
 
-/** A compilation of a host build can read the sources of the crates from outside of the workspace that it depends on, also the source of a crate whose macro it uses through another crate, so that rustc shows the line of the macro in an error. Rustc does not see the variables that name the sources. A source that the server does not have is left out of the compilation and of the record that named it, and a dependency that has no record is named in a message. */
+/** A compilation of a host build can read the sources of the crates from outside of the workspace that it depends on, also the source of a crate whose macro it uses through another crate, so that rustc shows the line of the macro in an error. Rustc does not see the variables that name the sources. On macOS a sandbox can read every artifact that is checked out, so only Linux shows that the proxy names the sources. */
 export async function testDependencySources() {
 	const fixture = await tests
 		.get("dependency-sources")
@@ -624,20 +624,14 @@ export async function testDependencySources() {
 		})),
 	);
 
-	// Create the sources of the executable that the later builds compile.
-	const main = (argument: string, comment: string) =>
-		tg.file(
-			`fn main() {\n\t// ${comment}\n\tprintln!("{} {}", upstream::value!(${argument}), option_env!("TGRUSTC_DEPENDENCY_SOURCES_0").unwrap_or("unset"));\n}\n`,
-		);
+	// Create an executable that gives the inner crate's macro an argument that it does not take.
+	const mismatched = tg.file(
+		'fn main() {\n\tprintln!("{}", upstream::value!(1));\n}\n',
+	);
 	const command = await cargo.run({ passthrough: false, source });
 	const script = tg.Template.expect((await command.args)[1]?.value);
 	const message = "The line of the macro in the source of the inner crate.";
 
-	// Require the proxy to remove a source that the server does not have from the record on macOS, where the server cannot start a process whose command names one. On Linux the server starts the process, which then cannot read the source.
-	const removed =
-		std.triple.os(std.triple.host()) === "darwin"
-			? `if grep -Eq '^dir_[a-z0-9]*000000' "$upstream"; then fail "expected the record not to name the source that the server does not have" missing; fi; [ "$(wc -l < "$upstream")" -eq 2 ] || fail "expected the record to keep the sources that the server has" missing`
-			: "";
 	return await std.build`
 		cp -R ${source} work
 		cp -R ${vendor} vendor
@@ -670,25 +664,11 @@ export async function testDependencySources() {
 		[ -z "$(record app)" ] || fail "expected the executable to record nothing" first
 
 		# Give the inner crate's macro an argument that it does not take, and require rustc to show the line of the macro that it tried to match, which it reads from the inner crate's source.
-		cp ${main("1", "mismatched")} src/main.rs
+		cp ${mismatched} src/main.rs
 		if build mismatched; then
 			fail "expected the build to fail" mismatched
 		fi
 		grep -q "${message}" "${tg.output}/mismatched" || fail "expected rustc to show the line of the macro" mismatched
-
-		# Name a source that the server does not have in the upstream crate's record, and require the build to succeed.
-		upstream="$(record upstream)"
-		head -n 1 "$upstream" | sed -E 's/^(dir_[a-z0-9]*)[a-z0-9]{6}/\\1000000/' >> "$upstream"
-		cp ${main("answer", "missing")} src/main.rs
-		build missing || fail "expected the build to succeed without the source that the server does not have" missing
-		[ "$(target/debug/app)" = "42 unset" ] || fail "expected the executable to run" missing
-		${removed}
-
-		# Remove the upstream crate's record, and require the build to succeed and to name the crate.
-		rm "$upstream"
-		cp ${main("answer", "unrecorded")} src/main.rs
-		build unrecorded || fail "expected the build to succeed without the record" unrecorded
-		grep -q "no record of the sources of upstream" "${tg.output}/unrecorded" || fail "expected a message that names the crate without a record" unrecorded
 	`
 		.env(self(), { HOST_CARGO: script })
 		.then(tg.Directory.expect);

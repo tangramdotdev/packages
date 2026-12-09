@@ -79,7 +79,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	let host_dirs = host_dirs(&env, &source, files);
 
 	// Give the compilation the sources of the crates from outside of the workspace that it depends on, and record them for the crate's dependents before the spawn, because Cargo starts the dependents when the proxy reports the metadata.
-	let mut dependencies = dependency_sources(&args, &source, &mut env)?;
+	dependency_sources(&args, &source, &mut env)?;
 
 	// When the runner is in use, link a build script with a Tangram wrapper even when the build links its other executables without one, so that the build script runs in the runner's sandbox.
 	let build_script =
@@ -127,7 +127,11 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	};
 
 	// Materialize the metadata and report it to Cargo while the compilation runs, so that Cargo starts the crate's dependents before rustc generates code, as it does for a compilation that it runs itself.
-	let early = Early::with_args(&args);
+	let early = args
+		.out_dir
+		.as_ref()
+		.filter(|_| args.emits_metadata())
+		.map(|out_dir| Early::new(PathBuf::from(out_dir)));
 
 	let spawn_start = Instant::now();
 	let Spawned {
@@ -135,15 +139,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		command_id,
 		outcome,
 		process_id,
-	} = spawn_compilation(
-		process_arg,
-		excluded,
-		early.as_ref(),
-		&args,
-		&source,
-		&mut dependencies,
-	)
-	.await?;
+	} = spawn_excluding_with(process_arg, excluded, env_deps, early.as_ref()).await?;
 	timing.spawn = spawn_start.elapsed();
 	let display_name = display_crate_name(args.crate_name.as_deref());
 
@@ -186,35 +182,10 @@ fn dependency_sources(
 	args: &Args,
 	source: &source::Source,
 	env: &mut tg::value::Map,
-) -> tg::Result<sources::Dependencies> {
+) -> tg::Result<()> {
 	let dependencies = sources::dependencies(args.externs())?;
-	if !dependencies.unrecorded.is_empty() {
-		eprintln!(
-			"tgrustc: no record of the sources of {}, which this proxy did not compile, so the compilation cannot read the sources of the macros that come through them",
-			dependencies.unrecorded.join(", ")
-		);
-	}
-	sources::insert_env(env, &dependencies.sources);
-	record_sources(args, source, &dependencies.sources)?;
-	Ok(dependencies)
-}
-
-// Spawn a compilation, and spawn it again without the sources that the server does not have if it failed with an error and a source is missing, because the server cannot start a process whose command names an artifact that it does not have.
-async fn spawn_compilation(
-	mut arg: tg::process::Arg,
-	excluded: tg::value::Map,
-	early: Option<&Early>,
-	args: &Args,
-	source: &source::Source,
-	dependencies: &mut sources::Dependencies,
-) -> tg::Result<Spawned> {
-	let spawned = spawn_excluding_with(arg.clone(), excluded.clone(), env_deps, early).await?;
-	if spawned.outcome.error.is_none() || !sources::remove_missing(dependencies).await? {
-		return Ok(spawned);
-	}
-	sources::insert_env(&mut arg.env, &dependencies.sources);
-	record_sources(args, source, &dependencies.sources)?;
-	spawn_excluding_with(arg, excluded, env_deps, early).await
+	sources::insert_env(env, &dependencies);
+	record_sources(args, source, &dependencies)
 }
 
 // Record the sources behind the crate of a compilation that writes a library, for the crate's dependents. They are the sources of its dependencies and its own source if the crate is from outside of the workspace. A source that holds the output of the crate's build script is left out, because it is not the same for every build of one version of the crate.
@@ -238,8 +209,7 @@ fn record_sources(
 	);
 	let own = (upstream && source.relative_out_dir.is_none()).then_some(&source.artifact);
 	let recorded = sources::recorded(dependencies, own, args.is_proc_macro());
-	sources::write(Path::new(out_dir), &stem, &recorded)?;
-	Ok(())
+	sources::write(Path::new(out_dir), &stem, &recorded)
 }
 
 // The metadata of a compilation that the proxy materializes and reports to Cargo while the compilation runs.
@@ -249,12 +219,6 @@ pub(crate) struct Early {
 }
 
 impl Early {
-	// Create the early metadata of a compilation that writes metadata to an output directory.
-	fn with_args(args: &Args) -> Option<Self> {
-		let out_dir = args.out_dir.as_ref().filter(|_| args.emits_metadata())?;
-		Some(Self::new(PathBuf::from(out_dir)))
-	}
-
 	fn new(out_dir: PathBuf) -> Self {
 		Self {
 			out_dir,
