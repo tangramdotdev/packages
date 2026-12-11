@@ -1,6 +1,6 @@
 use crate::{
 	args::{self, Args},
-	caller, checkout, driver, early, launcher, record, source,
+	cache, caller, checkout, driver, early, launcher, record, source,
 };
 use futures::{FutureExt as _, StreamExt as _, future};
 use std::{
@@ -54,7 +54,7 @@ fn emit_proxy_complete(
 	);
 }
 
-pub async fn run(args: Args) -> tg::Result<()> {
+pub async fn run(args: &Args) -> tg::Result<()> {
 	let run_start = Instant::now();
 	let cwd = std::env::current_dir().map_err(|error| tg::error!("failed to read cwd: {error}"))?;
 	// Scope the source to the crate's directory and the files that it includes from elsewhere in the Cargo source, so that a sibling crate's edits do not change this crate's key. Fall back to the current directory when Cargo is absent.
@@ -68,7 +68,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 
 		// Scope a build script's source further, to the files that rustc reads to compile it, so that an edit to another file in the crate's directory does not change its key.
 		if args.is_build_script() {
-			source::checkin_build_script(&source_dir, &args, &cwd).await
+			source::checkin_build_script(&source_dir, args, &cwd).await
 		} else {
 			source::checkin(&source_dir).await
 		}
@@ -96,7 +96,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	)
 	.await?;
 
-	let excluded = exclude_env(&args, &mut env)?;
+	let excluded = exclude_env(args, &mut env)?;
 
 	let name = args
 		.crate_name
@@ -108,7 +108,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		executable: Some(executable),
 		host: Some(crate::host().to_owned()),
 		name: Some(name),
-		retry: std::env::var("TGRUSTC_RETRY").is_ok_and(|value| value == "1"),
+		retry: retry(),
 		sandbox: Some(tg::process::SandboxArg::Bool(true)),
 		stderr: tg::process::Stdio::Log,
 		stdin: tg::process::Stdio::Null,
@@ -161,7 +161,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		.await?;
 		// Leave a launcher in place of a build script's executable, so that Cargo runs the build script through the runner.
 		if build_script {
-			launcher::install(Path::new(out_dir), &args)?;
+			launcher::install(Path::new(out_dir), args)?;
 		}
 	}
 	timing.materialize = materialize_start.elapsed();
@@ -212,6 +212,9 @@ impl Early {
 			.lock()
 			.unwrap()
 			.replace((report.name, artifact));
+
+		// Do not run the invocation again once Cargo can have received the report, so that Cargo receives it once.
+		cache::disable_retry();
 		let mut stderr = std::io::stderr().lock();
 		writeln!(stderr, "{}", early::metadata_notification(&path))
 			.and_then(|()| stderr.flush())
@@ -305,6 +308,15 @@ async fn spawn_excluding_with(
 		let early = early.map(|early| (early, &excluded));
 		let mut spawned = spawn_with(arg.clone(), early).boxed().await?;
 		append_spawn_log(&spawned.process_id);
+
+		// Fail with the error of a process that failed to run with an artifact that an earlier invocation recorded, so that the invocation runs again with fresh check-ins. Otherwise, do not run the invocation again once a process has run.
+		if let Some(error) = &spawned.outcome.error
+			&& cache::can_retry()
+		{
+			return Err(error.clone());
+		}
+		cache::disable_retry();
+
 		cached &= spawned.cached;
 		spawned.cached = cached;
 		if excluded.is_empty() {
@@ -324,20 +336,33 @@ async fn spawn_excluding_with(
 	}
 }
 
-// Spawn a process and wait for it, getting its command while it runs, and read the reports of its metadata while it runs, unless it is a cache hit, whose outputs are all ready.
+// Spawn a process and wait for it, and read the reports of its metadata while it runs, unless it is a cache hit, whose outputs are all ready.
 async fn spawn_with(
 	arg: tg::process::Arg,
 	early: Option<(&Early, &tg::value::Map)>,
 ) -> tg::Result<Spawned> {
+	let command_id = command_id(&arg)?;
 	let process: tg::Process =
 		tg::Process::spawn(arg, tg::process::spawn::Options::default()).await?;
 	let process_id = process.id().unwrap_right().clone();
 	let cached = process.cached().unwrap_or(false);
+
+	// Get the ID of the process's command from the server while the process runs if the proxy cannot compute it.
+	let command_id = async {
+		if let Some(command_id) = command_id {
+			return Ok(command_id);
+		}
+		let command_id = match process.command().await? {
+			tg::Either::Left(command) => command.id()?,
+			tg::Either::Right(command) => command.id(),
+		};
+		Ok(command_id)
+	};
 	let wait = future::try_join(
-		process.command(),
+		command_id,
 		process.wait(tg::process::wait::Options::default()),
 	);
-	let (command, outcome) = match early.filter(|_| !cached) {
+	let (command_id, outcome) = match early.filter(|_| !cached) {
 		Some((early, excluded)) => {
 			let (finished, receiver) = tokio::sync::oneshot::channel();
 			let wait = async move {
@@ -350,10 +375,6 @@ async fn spawn_with(
 		},
 		None => wait.await?,
 	};
-	let command_id = match command {
-		tg::Either::Left(command) => command.id()?,
-		tg::Either::Right(command) => command.id(),
-	};
 	let spawned = Spawned {
 		cached,
 		command_id,
@@ -361,6 +382,40 @@ async fn spawn_with(
 		process_id,
 	};
 	Ok(spawned)
+}
+
+// Get the ID of the command that the client creates to spawn a sandboxed process with an arg, as `tg::Process::spawn` builds it, so that the proxy does not read the process from the server to get it. Return nothing for an arg whose command the client builds in another way.
+fn command_id(arg: &tg::process::Arg) -> tg::Result<Option<tg::command::Id>> {
+	let (None, None, None, Some(executable), Some(host)) = (
+		&arg.command,
+		&arg.cwd,
+		&arg.user,
+		&arg.executable,
+		&arg.host,
+	) else {
+		return Ok(None);
+	};
+	if !matches!(arg.sandbox, Some(tg::process::SandboxArg::Bool(true)))
+		|| arg.stdin.is_blob()
+		|| arg.env.values().any(tg::Value::is_mutation)
+	{
+		return Ok(None);
+	}
+	let args = arg.args.iter().cloned().map(tg::command::Value::String);
+	let env = arg
+		.env
+		.iter()
+		.map(|(name, value)| (name.clone(), tg::command::Value::String(value.clone())));
+	let command = tg::Command::builder()
+		.args(args)
+		.env(env)
+		.executable(executable.clone())
+		.host(host.clone())
+		.build_spawn_arg()?;
+	let command = tg::process::data::Command::new(command, host.clone());
+	let id = command.id()?;
+
+	Ok(Some(id))
 }
 
 pub(crate) async fn driver() -> tg::Result<tg::command::Executable> {
@@ -551,6 +606,11 @@ async fn resolve_toolchain(rustc: &str) -> tg::Result<tg::Artifact> {
 	Ok(tg::Artifact::with_referent(
 		checkin(&toolchain_dir).await?.artifact,
 	))
+}
+
+// Whether a spawn skips a cached process that failed, which it does when `TGRUSTC_RETRY` is `1` and when the invocation runs again after a failure, whose process the server would otherwise return.
+pub(crate) fn retry() -> bool {
+	cache::fresh() || std::env::var("TGRUSTC_RETRY").is_ok_and(|value| value == "1")
 }
 
 // `TGRUSTC_SPAWN_LOG` is read by `test-remote-cache.nu` to enumerate sandbox
@@ -1237,31 +1297,18 @@ async fn rewrite_search_path(value: &str, links: bool) -> tg::Result<Option<tg::
 }
 
 async fn checkin_loadable_search_path(p: &Path, links: bool) -> tg::Result<tg::Artifact> {
-	let loadable = |ext: &str| matches!(ext, "rlib" | "rmeta" | "so" | "dylib" | "a");
-	let mut dir = tokio::fs::read_dir(p)
-		.await
-		.map_err(|error| tg::error!("failed to read search-path dir {}: {error}", p.display()))?;
-	let mut paths: Vec<(String, PathBuf)> = Vec::new();
-	while let Some(entry) = dir
-		.next_entry()
-		.await
-		.map_err(|error| tg::error!("failed to iterate search-path dir: {error}"))?
-	{
-		let path = entry.path();
-		let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-			continue;
-		};
-		if !loadable(ext) {
-			continue;
-		}
-		let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-			continue;
-		};
-		let name = name.to_owned();
-		paths.push((name, path));
-	}
-	retain_search_path_entries(&mut paths, links);
-	let entries = checkin_entries(paths).await?;
+	let entries = read_entries(p, move |paths| {
+		let loadable = |ext: &str| matches!(ext, "rlib" | "rmeta" | "so" | "dylib" | "a");
+		paths.retain(|(_, path)| {
+			path.extension()
+				.and_then(|ext| ext.to_str())
+				.is_some_and(loadable)
+		});
+		retain_search_path_entries(paths, links);
+	})
+	.await
+	.map_err(|error| tg::error!(!error, path = %p.display(), "failed to read the search path"))?;
+	let entries = checkin_entries(entries).await?;
 	let directory = tg::directory::Builder::with_entries(entries).build();
 	Ok(tg::Artifact::Directory(directory))
 }
@@ -1288,31 +1335,26 @@ async fn rewrite_extern(value: &str) -> tg::Result<tg::Value> {
 	let stem = file_path
 		.file_stem()
 		.and_then(|s| s.to_str())
-		.ok_or_else(|| tg::error!("--extern path has no stem: {path}"))?;
+		.ok_or_else(|| tg::error!("--extern path has no stem: {path}"))?
+		.to_owned();
 
-	let mut paths: Vec<(String, PathBuf)> = Vec::new();
-	let mut dir_iter = tokio::fs::read_dir(parent).await.map_err(|error| {
-		tg::error!("failed to scan extern parent {}: {error}", parent.display())
-	})?;
-	while let Some(entry) = dir_iter
-		.next_entry()
-		.await
-		.map_err(|error| tg::error!("failed to iterate {}: {error}", parent.display()))?
-	{
-		let sibling = entry.file_name();
-		let Some(sibling_str) = sibling.to_str() else {
-			continue;
-		};
-		let sibling_stem = Path::new(sibling_str)
-			.file_stem()
-			.and_then(|s| s.to_str())
-			.unwrap_or(sibling_str);
-		if sibling_stem != stem || !is_extern_sibling(&filename, sibling_str) {
-			continue;
+	let entries = read_entries(parent, {
+		let filename = filename.clone();
+		move |paths| {
+			paths.retain(|(sibling, _)| {
+				let sibling_stem = Path::new(sibling)
+					.file_stem()
+					.and_then(|s| s.to_str())
+					.unwrap_or(sibling);
+				sibling_stem == stem && is_extern_sibling(&filename, sibling)
+			});
 		}
-		paths.push((sibling_str.to_owned(), entry.path()));
-	}
-	let entries = checkin_entries(paths).await?;
+	})
+	.await
+	.map_err(
+		|error| tg::error!(!error, path = %parent.display(), "failed to scan the extern's parent"),
+	)?;
+	let entries = checkin_entries(entries).await?;
 
 	let wrapper = tg::Directory::with_entries(entries);
 	let template = tg::Template::with_components([
@@ -1346,18 +1388,64 @@ fn is_extern_sibling(filename: &str, sibling: &str) -> bool {
 	!metadata || sibling == filename
 }
 
-// Check in each path concurrently, and return the artifacts by name.
+// Read the names and paths of the entries of a directory that `select` keeps, with the artifact that an earlier compilation recorded for each, on a blocking thread, so that the directories of a compilation's arguments are read concurrently. Leave out an entry whose name is not UTF-8.
+async fn read_entries(
+	directory: &Path,
+	select: impl FnOnce(&mut Vec<(String, PathBuf)>) + Send + 'static,
+) -> tg::Result<Vec<(String, PathBuf, Option<tg::Artifact>)>> {
+	// Bound the number of directories that are read at once, so that a compilation with many search paths does not start a thread for each.
+	static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+	let _permit = PERMITS
+		.acquire()
+		.await
+		.map_err(|error| tg::error!(!error, "failed to acquire a permit to read a directory"))?;
+
+	let directory = directory.to_owned();
+	let fresh = cache::fresh();
+	tokio::task::spawn_blocking(move || {
+		let mut paths = Vec::new();
+		let entries = std::fs::read_dir(&directory)
+			.map_err(|error| tg::error!(!error, "failed to read the directory"))?;
+		for entry in entries {
+			let entry = entry.map_err(|error| tg::error!(!error, "failed to read an entry"))?;
+			let Ok(name) = entry.file_name().into_string() else {
+				continue;
+			};
+			paths.push((name, entry.path()));
+		}
+		select(&mut paths);
+
+		// Get the artifact that an earlier compilation recorded for each file, unless the invocation checks in every path again.
+		let entries = paths
+			.into_iter()
+			.map(|(name, path)| {
+				let artifact = if fresh { None } else { record::read(&path) };
+				(name, path, artifact)
+			})
+			.collect();
+
+		Ok(entries)
+	})
+	.await
+	.map_err(|error| tg::error!(!error, "the directory task panicked"))?
+}
+
+// Check in each path that has no recorded artifact concurrently, and return the artifacts by name.
 async fn checkin_entries(
-	paths: Vec<(String, PathBuf)>,
+	entries: Vec<(String, PathBuf, Option<tg::Artifact>)>,
 ) -> tg::Result<BTreeMap<String, tg::Artifact>> {
-	let entries = future::try_join_all(paths.into_iter().map(|(name, path)| async move {
-		// Use the artifact that an earlier compilation recorded for the file, and check the file in otherwise.
-		let artifact = match record::read(&path) {
-			Some(artifact) => artifact,
-			None => tg::Artifact::with_referent(checkin(&path).await?.artifact),
-		};
-		Ok::<_, tg::Error>((name, artifact))
-	}))
+	let entries = future::try_join_all(entries.into_iter().map(
+		|(name, path, artifact)| async move {
+			let artifact = match artifact {
+				Some(artifact) => {
+					cache::set_used();
+					artifact
+				},
+				None => tg::Artifact::with_referent(checkin(&path).await?.artifact),
+			};
+			Ok::<_, tg::Error>((name, artifact))
+		},
+	))
 	.await?;
 	Ok(entries.into_iter().collect())
 }
@@ -1401,7 +1489,21 @@ pub(crate) fn prepend_sdk_to_path(env: &mut tg::value::Map, sdk: tg::Artifact) {
 	);
 }
 
+// Check in a path, or get the answer of an earlier check-in of it from the cache.
 pub(crate) async fn checkin(path: &Path) -> tg::Result<tg::checkin::Output> {
+	let entry = cache::entry(path);
+	if let Some(artifact) = entry.as_ref().and_then(cache::Entry::read) {
+		return Ok(tg::checkin::Output { artifact });
+	}
+	let output = checkin_uncached(path).await?;
+	if let Some(entry) = entry {
+		entry.write(&output.artifact);
+	}
+	Ok(output)
+}
+
+// Check in a path without the cache, such as an output that a compilation just wrote.
+pub(crate) async fn checkin_uncached(path: &Path) -> tg::Result<tg::checkin::Output> {
 	tg::checkin(tg::checkin::Arg {
 		options: tg::checkin::Options {
 			deterministic: true,

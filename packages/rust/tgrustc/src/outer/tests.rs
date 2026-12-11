@@ -1,9 +1,9 @@
 use {
 	super::{
-		DepfilePaths, build_spawn_args, disables_self_contained_lld, escape_depfile_env_value,
-		host_codegen_option, is_extern_sibling, remove_denied_strings, remove_reported_metadata,
-		retain_search_path_entries, rewrite_depfile_contents, rewrite_depfile_paths,
-		rewrite_dir_references, unescape_depfile_env_value,
+		DepfilePaths, build_spawn_args, command_id, disables_self_contained_lld,
+		escape_depfile_env_value, host_codegen_option, is_extern_sibling, remove_denied_strings,
+		remove_reported_metadata, retain_search_path_entries, rewrite_depfile_contents,
+		rewrite_depfile_paths, rewrite_dir_references, unescape_depfile_env_value,
 	},
 	std::{
 		collections::BTreeMap,
@@ -505,4 +505,70 @@ fn reported_metadata_stays_in_place_only_if_the_output_holds_the_same_metadata()
 		);
 		assert_eq!(entries.into_keys().collect::<Vec<_>>(), names);
 	}
+}
+
+// Get the arg of a sandboxed compilation, as the proxy spawns it.
+fn compilation_arg() -> tg::process::Arg {
+	let toolchain: tg::Artifact = tg::Directory::with_entries(BTreeMap::new()).into();
+	let source: tg::Artifact = tg::Directory::with_entries(BTreeMap::from([(
+		"lib.rs".to_owned(),
+		tg::File::with_contents("pub fn f() {}").into(),
+	)]))
+	.into();
+	let rustc = tg::Template::with_components([
+		tg::template::Component::Artifact(toolchain),
+		tg::template::Component::String("/bin/rustc".to_owned()),
+	]);
+	let lib = tg::Template::with_components([
+		tg::template::Component::Artifact(source.clone()),
+		tg::template::Component::String("/lib.rs".to_owned()),
+	]);
+	let manifest_dir = tg::Template::with_components([tg::template::Component::Artifact(source)]);
+	let driver = tg::File::with_contents("driver");
+	tg::process::Arg {
+		args: vec![
+			rustc.into(),
+			"--crate-name".to_owned().into(),
+			"foo".to_owned().into(),
+			lib.into(),
+		],
+		env: tg::value::Map::from([
+			("CARGO_MANIFEST_DIR".to_owned(), manifest_dir.into()),
+			("CARGO_PKG_NAME".to_owned(), "foo".to_owned().into()),
+		]),
+		executable: Some(driver.into()),
+		host: Some("x86_64-linux".to_owned()),
+		sandbox: Some(tg::process::SandboxArg::Bool(true)),
+		stderr: tg::process::Stdio::Log,
+		stdin: tg::process::Stdio::Null,
+		stdout: tg::process::Stdio::Log,
+		..Default::default()
+	}
+}
+
+#[test]
+fn a_compilation_has_the_id_of_its_command() {
+	let arg = compilation_arg();
+	let command = tg::Command::builder()
+		.args(arg.args.iter().cloned().map(tg::command::Value::String))
+		.env(
+			arg.env
+				.iter()
+				.map(|(name, value)| (name.clone(), tg::command::Value::String(value.clone()))),
+		)
+		.executable(arg.executable.clone().unwrap())
+		.host(arg.host.clone().unwrap())
+		.build()
+		.unwrap();
+	assert_eq!(command_id(&arg).unwrap().unwrap(), command.id());
+}
+
+#[test]
+fn a_process_whose_command_the_client_builds_otherwise_has_no_command_id() {
+	let mut arg = compilation_arg();
+	arg.cwd = Some("/work".into());
+	assert!(command_id(&arg).unwrap().is_none());
+	let mut arg = compilation_arg();
+	arg.sandbox = None;
+	assert!(command_id(&arg).unwrap().is_none());
 }
