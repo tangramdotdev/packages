@@ -24,6 +24,7 @@ export {
 	testCcRs,
 	testCodegen,
 	testCodegenEnv,
+	testDependencyMacroSource,
 	testExternalTsImport,
 	testHello,
 	testIndirectWorkspaceDependency,

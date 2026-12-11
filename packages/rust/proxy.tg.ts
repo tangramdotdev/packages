@@ -1162,12 +1162,15 @@ export async function testDependencyMacroSource() {
 	return result;
 }
 
-/** Find a file in a directory and its subdirectories whose name matches. */
+/** Find a file in a directory and its subdirectories whose name matches, skipping the records that the proxy writes beside a compilation's outputs under the outputs' names. */
 async function findFile(
 	directory: tg.Directory,
 	matches: (name: string) => boolean,
 ): Promise<tg.File | undefined> {
 	for (const [name, artifact] of Object.entries(await directory.entries)) {
+		if (name === ".tangram-outputs") {
+			continue;
+		}
 		if (artifact instanceof tg.File && matches(name)) {
 			return artifact;
 		}
