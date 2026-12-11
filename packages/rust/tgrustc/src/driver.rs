@@ -1,5 +1,6 @@
-use crate::{early, source};
+use crate::{checkout, early, source};
 use std::{
+	collections::BTreeSet,
 	ffi::OsString,
 	fs::{self, File},
 	io::{BufRead as _, BufReader, Write as _},
@@ -15,8 +16,17 @@ use std::{
 };
 use tangram_client::prelude::*;
 
+#[cfg(test)]
+mod tests;
+
 // The name of the file in the output of a sandboxed process that holds the path at which the process saw the store.
 const STORE: &str = "store";
+
+// The source of a crate from outside of the workspace, at its path in the store.
+struct Source {
+	artifact: Option<tg::Artifact>,
+	path: PathBuf,
+}
 
 pub fn run() -> tg::Result<()> {
 	let output =
@@ -53,6 +63,20 @@ pub fn run() -> tg::Result<()> {
 		.ok_or_else(|| tg::error!("driver: expected rustc path as first argument"))?;
 	let rest: Vec<String> = argv.collect();
 
+	// Find the source of a crate from outside of the workspace.
+	let mut source = checkout::executable_store().ok().and_then(|store| {
+		let id = dependency_source(&rest, &store)?;
+		let path = store.join(id.to_string());
+		Some(Source {
+			artifact: None,
+			path,
+		})
+	});
+	let mut attached = BTreeSet::new();
+
+	// Create the runtime on which the driver calls the server.
+	let runtime = crate::runtime()?;
+
 	let remap = format!("{}=/build", build.display());
 	let mut child = Command::new(&rustc)
 		.args(&rest)
@@ -84,9 +108,24 @@ pub fn run() -> tg::Result<()> {
 		match early::notification(&line) {
 			Some((path, "dep-info")) => dep_info = Some(path),
 			Some((path, "metadata")) => {
-				if let Some(mut file) = report.take() {
-					// Report nothing if the report fails, so that the proxy materializes the metadata with the other outputs.
-					let _ = report_metadata(&mut file, &path, dep_info.as_deref());
+				let Some(mut file) = report.take() else {
+					continue;
+				};
+
+				// Name the source as a dependency of the metadata and report that file, or report nothing if either fails.
+				let artifact = match &mut source {
+					Some(source) => {
+						let result = source.attach(&runtime, &path);
+						if result.is_ok() {
+							attached.insert(path.clone());
+						}
+						result.map(Some)
+					},
+					None => Ok(None),
+				};
+				if let Ok(artifact) = artifact {
+					let _ =
+						report_metadata(&runtime, &mut file, &path, artifact, dep_info.as_deref());
 				}
 			},
 			_ => {},
@@ -100,14 +139,144 @@ pub fn run() -> tg::Result<()> {
 	// and the output artifact id varies across runs.
 	rewrite_depfiles(&build)?;
 
+	// Name the source as a dependency of the libraries and of the unreported metadata.
+	if let Some(source) = &mut source {
+		source.attach_all(&runtime, &build, &attached);
+	}
+
 	let code = status
 		.code()
 		.unwrap_or_else(|| status.signal().map_or(1, |s| 128 + s));
 	std::process::exit(code);
 }
 
-// Check in the metadata that rustc wrote and report it, with the variables that the compilation reads, which rustc wrote to the dependency information before it wrote the metadata.
-fn report_metadata(output: &mut File, path: &Path, dep_info: Option<&Path>) -> tg::Result<()> {
+// Get the source of a crate from outside of the workspace, which Cargo marks with `--cap-lints`, from the path of one of its Rust files in the store.
+pub(crate) fn dependency_source(args: &[String], store: &Path) -> Option<tg::artifact::Id> {
+	let external = args
+		.iter()
+		.any(|arg| arg == "--cap-lints" || arg.starts_with("--cap-lints="));
+	if !external {
+		return None;
+	}
+	args.iter()
+		.filter(|arg| {
+			Path::new(arg)
+				.extension()
+				.is_some_and(|extension| extension == "rs")
+		})
+		.find_map(|arg| {
+			let path = Path::new(arg).strip_prefix(store).ok()?;
+			let component = path.components().next()?;
+			component.as_os_str().to_str()?.parse().ok()
+		})
+}
+
+// Whether an output is metadata or a library.
+pub(crate) fn is_library_output(name: &str) -> bool {
+	Path::new(name)
+		.extension()
+		.is_some_and(|extension| extension == "rmeta" || extension == "rlib")
+}
+
+impl Source {
+	// Replace the file at a path with the same file that names the source as its dependency.
+	fn attach(
+		&mut self,
+		runtime: &tokio::runtime::Runtime,
+		path: &Path,
+	) -> tg::Result<tg::Referent<tg::artifact::Id>> {
+		tg::init()?;
+		runtime.block_on(async {
+			let source = self.artifact().await?;
+			attach_source(path, &source).await
+		})
+	}
+
+	// Replace each library and metadata in the build directory that does not name the source yet, leaving a file as it is if the replacement fails.
+	fn attach_all(
+		&mut self,
+		runtime: &tokio::runtime::Runtime,
+		build: &Path,
+		attached: &BTreeSet<PathBuf>,
+	) {
+		let Ok(entries) = fs::read_dir(build) else {
+			return;
+		};
+		for entry in entries.flatten() {
+			let path = entry.path();
+			let library = path
+				.file_name()
+				.and_then(|name| name.to_str())
+				.is_some_and(is_library_output);
+			if library && !attached.contains(&path) {
+				self.attach(runtime, &path).ok();
+			}
+		}
+	}
+
+	// Check in the source from its path in the store once.
+	async fn artifact(&mut self) -> tg::Result<tg::Artifact> {
+		if let Some(artifact) = &self.artifact {
+			return Ok(artifact.clone());
+		}
+		let referent = crate::outer::checkin(&self.path).await?.artifact;
+		let artifact = tg::Artifact::with_referent(referent);
+		self.artifact = Some(artifact.clone());
+		Ok(artifact)
+	}
+}
+
+// Replace the file at a path, through the server, with the same file that names the source as its dependency.
+async fn attach_source(
+	path: &Path,
+	source: &tg::Artifact,
+) -> tg::Result<tg::Referent<tg::artifact::Id>> {
+	// Check in the file.
+	let referent = crate::outer::checkin(path).await?.artifact;
+	let file = tg::Artifact::with_referent(referent)
+		.try_unwrap_file()
+		.map_err(|_| tg::error!(path = %path.display(), "expected a file"))?;
+
+	// Create the file with the source as its dependency, and store it.
+	let contents = file.contents().await?;
+	let executable = file.executable().await?;
+	let reference = tg::Reference::with_object(source.id().into());
+	let object = tg::Object::from(source.clone());
+	let dependency = tg::file::Dependency(tg::Referent::new(
+		Some(object),
+		tg::referent::Options::default(),
+	));
+	let file = tg::File::builder()
+		.contents(contents)
+		.executable(executable)
+		.dependencies([(reference, Some(dependency))])
+		.build()?;
+	file.store().await?;
+
+	// Check out the file over the path.
+	let artifact = tg::Artifact::from(file);
+	let referent = artifact.to_referent();
+	let arg = tg::checkout::Arg {
+		dependencies: false,
+		extension: None,
+		force: true,
+		lock: Some(tg::checkout::Lock::Attr),
+		nodes: vec![referent.clone().map(Into::into)],
+		path: Some(path.to_owned()),
+	};
+	tg::checkout(arg).await?;
+
+	Ok(referent)
+}
+
+// Report the metadata that rustc wrote with the variables that the compilation reads, checking in the metadata unless it is given.
+fn report_metadata(
+	runtime: &tokio::runtime::Runtime,
+	output: &mut File,
+	path: &Path,
+	artifact: Option<tg::Referent<tg::artifact::Id>>,
+	dep_info: Option<&Path>,
+) -> tg::Result<()> {
 	let name = path
 		.file_name()
 		.and_then(|name| name.to_str())
@@ -117,10 +286,12 @@ fn report_metadata(output: &mut File, path: &Path, dep_info: Option<&Path>) -> t
 		.and_then(|path| fs::read_to_string(path).ok())
 		.and_then(|text| source::parse_dep_info(&text))
 		.map(|dep_info| dep_info.env.into_iter().map(|(name, _)| name).collect());
-	tg::init()?;
-	let artifact = crate::runtime()?
-		.block_on(crate::outer::checkin(path))?
-		.artifact;
+	let artifact = if let Some(artifact) = artifact {
+		artifact
+	} else {
+		tg::init()?;
+		runtime.block_on(crate::outer::checkin(path))?.artifact
+	};
 	let report = early::Report {
 		artifact,
 		env,

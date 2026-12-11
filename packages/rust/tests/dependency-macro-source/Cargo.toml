@@ -1,0 +1,14 @@
+[package]
+name = "dependency-macro-source"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "dependency-macro-source"
+path = "src/main.rs"
+
+[dependencies]
+# smallvec is a dependency without macros that read their source.
+smallvec = "=1.15.1"
+# tracing's `info!` reads the dependency's source of the macro while the binary compiles.
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
