@@ -22,7 +22,7 @@ mod tests;
 // The name of the file in the output of a sandboxed process that holds the path at which the process saw the store.
 const STORE: &str = "store";
 
-// The source of a crate from outside of the workspace, at its path in the store, which the driver checks in when it first needs it.
+// The source of a crate from outside of the workspace, at its path in the store.
 struct Source {
 	artifact: Option<tg::Artifact>,
 	path: PathBuf,
@@ -63,7 +63,7 @@ pub fn run() -> tg::Result<()> {
 		.ok_or_else(|| tg::error!("driver: expected rustc path as first argument"))?;
 	let rest: Vec<String> = argv.collect();
 
-	// Find the source of a crate from outside of the workspace, which its metadata and library name as a dependency.
+	// Find the source of a crate from outside of the workspace.
 	let mut source = checkout::executable_store().ok().and_then(|store| {
 		let id = dependency_source(&rest, &store)?;
 		let path = store.join(id.to_string());
@@ -112,7 +112,7 @@ pub fn run() -> tg::Result<()> {
 					continue;
 				};
 
-				// Replace the metadata with the file that names the source as its dependency, and report that file, so that the reported metadata is the metadata of the output. Report nothing if either fails, so that the proxy materializes the metadata with the other outputs.
+				// Name the source as a dependency of the metadata and report that file, or report nothing if either fails.
 				let artifact = match &mut source {
 					Some(source) => {
 						let result = source.attach(&runtime, &path);
@@ -139,7 +139,7 @@ pub fn run() -> tg::Result<()> {
 	// and the output artifact id varies across runs.
 	rewrite_depfiles(&build)?;
 
-	// Name the source as a dependency of the libraries and of the metadata that was not reported.
+	// Name the source as a dependency of the libraries and of the unreported metadata.
 	if let Some(source) = &mut source {
 		source.attach_all(&runtime, &build, &attached);
 	}
@@ -150,7 +150,7 @@ pub fn run() -> tg::Result<()> {
 	std::process::exit(code);
 }
 
-// Get the source of a compilation of a crate from outside of the workspace, which Cargo marks with `--cap-lints`, from the path of a Rust file of the crate in the store. The metadata of the crate records the paths of its files in the source, and a dependent compilation reads the files that define the macros that it expands, so a file dependency on the source lets the dependent read them by store path.
+// Get the source of a crate from outside of the workspace, which Cargo marks with `--cap-lints`, from the path of one of its Rust files in the store.
 pub(crate) fn dependency_source(args: &[String], store: &Path) -> Option<tg::artifact::Id> {
 	let external = args
 		.iter()
@@ -171,7 +171,7 @@ pub(crate) fn dependency_source(args: &[String], store: &Path) -> Option<tg::art
 		})
 }
 
-// Whether a compilation's output is metadata or a library that a dependent compilation reads.
+// Whether an output is metadata or a library.
 pub(crate) fn is_library_output(name: &str) -> bool {
 	Path::new(name)
 		.extension()
@@ -179,7 +179,7 @@ pub(crate) fn is_library_output(name: &str) -> bool {
 }
 
 impl Source {
-	// Replace the file at a path with the same file that names the source as its dependency, and return the file.
+	// Replace the file at a path with the same file that names the source as its dependency.
 	fn attach(
 		&mut self,
 		runtime: &tokio::runtime::Runtime,
@@ -192,7 +192,7 @@ impl Source {
 		})
 	}
 
-	// Replace each library and metadata in the build directory that does not name the source yet. Leave a file as it is if the replacement fails, because the output is still correct, and a dependent compilation then only fails to read the source.
+	// Replace each library and metadata in the build directory that does not name the source yet, leaving a file as it is if the replacement fails.
 	fn attach_all(
 		&mut self,
 		runtime: &tokio::runtime::Runtime,
@@ -214,7 +214,7 @@ impl Source {
 		}
 	}
 
-	// Get the source, which the driver checks in from its path in the store once, so that the server gives the source with the token of the sandbox, which the sandbox holds because the command names the source.
+	// Check in the source from its path in the store once.
 	async fn artifact(&mut self) -> tg::Result<tg::Artifact> {
 		if let Some(artifact) = &self.artifact {
 			return Ok(artifact.clone());
@@ -226,7 +226,7 @@ impl Source {
 	}
 }
 
-// Replace the file at a path with the same file that names the source as its dependency, through the server, so that the server writes the dependency with the token that authorizes it, and return the file with its token.
+// Replace the file at a path, through the server, with the same file that names the source as its dependency.
 async fn attach_source(
 	path: &Path,
 	source: &tg::Artifact,
@@ -269,7 +269,7 @@ async fn attach_source(
 	Ok(referent)
 }
 
-// Report the metadata that rustc wrote, with the variables that the compilation reads, which rustc wrote to the dependency information before it wrote the metadata. Check in the metadata unless it is given.
+// Report the metadata that rustc wrote with the variables that the compilation reads, checking in the metadata unless it is given.
 fn report_metadata(
 	runtime: &tokio::runtime::Runtime,
 	output: &mut File,

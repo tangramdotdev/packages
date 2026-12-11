@@ -1111,7 +1111,7 @@ export async function testVendoredPubUse() {
 	return result;
 }
 
-/** A crate from outside of the workspace names its source as a dependency of its metadata, so that a dependent that expands one of its macros reads the macro's source by its path in the store, and a rebuild after an edit to the workspace reuses every compilation of a dependency. */
+/** A crate from outside of the workspace names its source as a dependency of its metadata and library, so that a dependent reads the source of its macros by store path. */
 export async function testDependencyMacroSource() {
 	const source = await tests
 		.get("dependency-macro-source")
@@ -1131,7 +1131,7 @@ export async function testDependencyMacroSource() {
 		`unexpected output: ${await out.text}`,
 	);
 
-	// The metadata and the library of tracing name the source of tracing, which holds the file that defines its macros.
+	// The metadata and the library of tracing name the source of tracing.
 	const target = await result.get("target").then(tg.Directory.expect);
 	for (const extension of [".rmeta", ".rlib"]) {
 		const file = await findFile(
@@ -1162,7 +1162,7 @@ export async function testDependencyMacroSource() {
 	return result;
 }
 
-/** Find a file in a directory and its subdirectories whose name matches, skipping the records that the proxy writes beside a compilation's outputs under the outputs' names. */
+/** Find a file in a directory and its subdirectories whose name matches, skipping the proxy's records. */
 async function findFile(
 	directory: tg.Directory,
 	matches: (name: string) => boolean,
