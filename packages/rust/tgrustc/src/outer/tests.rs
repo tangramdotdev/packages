@@ -1,9 +1,9 @@
 use {
 	super::{
-		DepfilePaths, build_spawn_args, disables_self_contained_lld, escape_depfile_env_value,
-		host_codegen_option, is_extern_sibling, remove_denied_strings, remove_reported_metadata,
-		retain_search_path_entries, rewrite_depfile_contents, rewrite_depfile_paths,
-		rewrite_dir_references, unescape_depfile_env_value,
+		DepfilePaths, artifact_dependencies, build_spawn_args, disables_self_contained_lld,
+		escape_depfile_env_value, host_codegen_option, is_extern_sibling, remove_denied_strings,
+		remove_reported_metadata, retain_search_path_entries, rewrite_depfile_contents,
+		rewrite_depfile_paths, rewrite_dir_references, unescape_depfile_env_value,
 	},
 	std::{
 		collections::BTreeMap,
@@ -505,4 +505,20 @@ fn reported_metadata_stays_in_place_only_if_the_output_holds_the_same_metadata()
 		);
 		assert_eq!(entries.into_keys().collect::<Vec<_>>(), names);
 	}
+}
+
+#[test]
+fn artifact_dependencies_are_the_dependencies_named_by_id() {
+	let directory = tg::Artifact::from(tg::Directory::with_entries(BTreeMap::new()));
+	let id = directory.id();
+	let references = [
+		tg::Reference::with_object(id.clone().into()),
+		tg::Reference::with_path(PathBuf::from("../foo")),
+		"std".parse::<tg::Reference>().unwrap(),
+	];
+	let dependencies = artifact_dependencies(&references)
+		.into_iter()
+		.map(|(id, _)| id)
+		.collect::<Vec<_>>();
+	assert_eq!(dependencies, vec![id]);
 }
