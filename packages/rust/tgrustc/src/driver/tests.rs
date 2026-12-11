@@ -8,7 +8,7 @@ fn args(args: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn dependency_source_is_the_source_of_a_crate_from_outside_of_the_workspace() {
+fn dependency_source_is_the_source_of_a_crate_in_the_store() {
 	let store = Path::new("/opt/tangram/store");
 	let lib = format!("/opt/tangram/store/{SOURCE}/src/lib.rs");
 	let nested = format!("/opt/tangram/store/{SOURCE}/tracing-0.1.44/src/lib.rs");
@@ -18,7 +18,7 @@ fn dependency_source_is_the_source_of_a_crate_from_outside_of_the_workspace() {
 			true,
 		),
 		(args(&["--cap-lints=warn", &nested]), true),
-		(args(&["--crate-name", "app", &lib]), false),
+		(args(&["--crate-name", "app", &lib]), true),
 		(args(&["--cap-lints", "allow", "src/lib.rs"]), false),
 		(
 			args(&["--cap-lints", "allow", "/elsewhere/src/lib.rs"]),

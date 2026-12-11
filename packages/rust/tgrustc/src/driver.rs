@@ -22,7 +22,7 @@ mod tests;
 // The name of the file in the output of a sandboxed process that holds the path at which the process saw the store.
 const STORE: &str = "store";
 
-// The source of a crate from outside of the workspace, at its path in the store.
+// The source of a crate, at its path in the store.
 struct Source {
 	artifact: Option<tg::Artifact>,
 	path: PathBuf,
@@ -63,7 +63,7 @@ pub fn run() -> tg::Result<()> {
 		.ok_or_else(|| tg::error!("driver: expected rustc path as first argument"))?;
 	let rest: Vec<String> = argv.collect();
 
-	// Find the source of a crate from outside of the workspace.
+	// Find the source of the crate.
 	let mut source = checkout::executable_store().ok().and_then(|store| {
 		let id = dependency_source(&rest, &store)?;
 		let path = store.join(id.to_string());
@@ -150,14 +150,8 @@ pub fn run() -> tg::Result<()> {
 	std::process::exit(code);
 }
 
-// Get the source of a crate from outside of the workspace, which Cargo marks with `--cap-lints`, from the path of one of its Rust files in the store.
+// Get the source of a crate from the path of one of its Rust files in the store.
 pub(crate) fn dependency_source(args: &[String], store: &Path) -> Option<tg::artifact::Id> {
-	let external = args
-		.iter()
-		.any(|arg| arg == "--cap-lints" || arg.starts_with("--cap-lints="));
-	if !external {
-		return None;
-	}
 	args.iter()
 		.filter(|arg| {
 			Path::new(arg)
