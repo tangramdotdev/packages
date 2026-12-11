@@ -12,6 +12,14 @@ mod tests;
 // The directory beside a compilation's outputs that holds a record for each of them.
 const DIRECTORY: &str = ".tangram-outputs";
 
+// The record of a file, whether or not the file has changed since the record was written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+	pub artifact: tg::artifact::Id,
+	pub size: u64,
+	pub source: Option<Source>,
+}
+
 // The source that a crate's metadata and library name as their dependency, which their records hold with the paths from which the proxy creates it and the crate's package, so that a later compilation can create the source again if the server no longer stores it, or tell how to compile the crate again.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
@@ -33,7 +41,16 @@ pub fn write(path: &Path, artifact: &tg::Artifact, source: Option<&Source>) -> t
 	if let Some(source) = source.and_then(encode_source) {
 		contents.push_str(&source);
 	}
-	replace(&record, &contents)?;
+
+	// Replace the record atomically, because another compilation can read it at any time.
+	let temporary = tempfile::NamedTempFile::new_in(directory)
+		.map_err(|error| tg::error!(!error, "failed to create the record's temporary file"))?;
+	fs::write(temporary.path(), contents)
+		.map_err(|error| tg::error!(!error, "failed to write the record"))?;
+	temporary
+		.persist(&record)
+		.map_err(|error| tg::error!(!error, "failed to install the record"))?;
+
 	Ok(())
 }
 
@@ -50,54 +67,30 @@ pub fn read(path: &Path) -> Option<tg::Artifact> {
 	Some(tg::Artifact::with_referent(referent))
 }
 
-// Get the source that the record of the file at a path names, whether or not the file has changed since.
-pub fn source(path: &Path) -> Option<Source> {
+// Get the record of the file at a path, whether or not the file has changed since.
+pub fn get(path: &Path) -> Option<Record> {
 	let contents = fs::read_to_string(self::path(path).ok()?).ok()?;
-	decode_source(contents.lines().skip(2))
-}
-
-// Forget the state and the artifact of a record, so that a later compilation checks the file in again, and keep the source that the record names. Remove a record that names no source.
-pub fn forget(record: &Path) {
-	let source = fs::read_to_string(record)
-		.ok()
-		.map(|contents| {
-			contents
-				.lines()
-				.skip(2)
-				.fold(String::new(), |mut source, line| {
-					source.push_str(line);
-					source.push('\n');
-					source
-				})
-		})
-		.filter(|source| !source.is_empty());
-	let forgotten = source.is_some_and(|source| replace(record, &format!("\n\n{source}")).is_ok());
-	if !forgotten {
-		fs::remove_file(record).ok();
-	}
+	let mut lines = contents.lines();
+	let size = lines.next()?.split(' ').nth(1)?.parse().ok()?;
+	let referent = lines
+		.next()?
+		.parse::<tg::Referent<tg::artifact::Id>>()
+		.ok()?;
+	let source = decode_source(lines);
+	let record = Record {
+		artifact: referent.node,
+		size,
+		source,
+	};
+	Some(record)
 }
 
 // Get the path of the record of the file at a path.
-pub fn path(path: &Path) -> tg::Result<PathBuf> {
+fn path(path: &Path) -> tg::Result<PathBuf> {
 	let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
 		return Err(tg::error!(path = %path.display(), "expected an output file"));
 	};
 	Ok(parent.join(DIRECTORY).join(name))
-}
-
-// Replace a record atomically, because another compilation can read it at any time.
-fn replace(record: &Path, contents: &str) -> tg::Result<()> {
-	let directory = record
-		.parent()
-		.ok_or_else(|| tg::error!("expected the record to have a parent"))?;
-	let temporary = tempfile::NamedTempFile::new_in(directory)
-		.map_err(|error| tg::error!(!error, "failed to create the record's temporary file"))?;
-	fs::write(temporary.path(), contents)
-		.map_err(|error| tg::error!(!error, "failed to write the record"))?;
-	temporary
-		.persist(record)
-		.map_err(|error| tg::error!(!error, "failed to install the record"))?;
-	Ok(())
 }
 
 // Get the state of a file that changes when its contents do, which is its inode, its size, and its modification time.

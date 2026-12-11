@@ -3,7 +3,7 @@ use std::{
 	collections::BTreeSet,
 	ffi::OsString,
 	fs::{self, File},
-	io::{BufRead as _, BufReader, Write as _},
+	io::{BufRead as _, BufReader, Read as _, Write as _},
 	os::{
 		fd::AsFd as _,
 		unix::{
@@ -21,6 +21,16 @@ mod tests;
 
 // The name of the file in the output of a sandboxed process that holds the path at which the process saw the store.
 const STORE: &str = "store";
+
+// The status with which the driver exits without running rustc when an input of the compilation in the store cannot be read, as when the server does not store an artifact that the record of an output named.
+pub(crate) const UNAVAILABLE: u8 = 75;
+
+// An input of a compilation in the store, which is a file that `--extern` names or a directory that `-L` names.
+#[derive(Debug, PartialEq)]
+enum Input {
+	Directory(PathBuf),
+	File(PathBuf),
+}
 
 // The source of a crate, at its path in the store.
 struct Source {
@@ -62,6 +72,9 @@ pub fn run() -> tg::Result<()> {
 		.next()
 		.ok_or_else(|| tg::error!("driver: expected rustc path as first argument"))?;
 	let rest: Vec<String> = argv.collect();
+
+	// Exit without running rustc if an input in the store cannot be read, so that the proxy runs the compilation again instead of reporting the error that rustc would report.
+	exit_if_unavailable(&rest, &mut stderr_file);
 
 	// Find the source of the crate.
 	let mut source = checkout::executable_store().ok().and_then(|store| {
@@ -165,6 +178,101 @@ pub(crate) fn dependency_source(args: &[String], store: &Path) -> Option<tg::art
 		})
 }
 
+// Exit with the status for an unavailable input if an input of a compilation in the store cannot be read, after writing the input and the error to the stderr log.
+fn exit_if_unavailable(args: &[String], stderr: &mut File) {
+	let Ok(store) = checkout::executable_store() else {
+		return;
+	};
+	let Some((path, error)) = unavailable_input(&inputs(args, &store)) else {
+		return;
+	};
+	writeln!(
+		stderr,
+		"tgrustc: an input of the compilation is unavailable: {}: {error}",
+		path.display()
+	)
+	.ok();
+	std::process::exit(UNAVAILABLE.into());
+}
+
+// Get the inputs of a compilation in the store, which are the files that `--extern` names and the directories that `-L` names.
+fn inputs(args: &[String], store: &Path) -> Vec<Input> {
+	let mut inputs = Vec::new();
+	let mut args = args.iter();
+	while let Some(arg) = args.next() {
+		let (value, directory) = if arg == "--extern" || arg == "-L" {
+			let Some(value) = args.next() else {
+				break;
+			};
+			(value.as_str(), arg == "-L")
+		} else if let Some(value) = arg.strip_prefix("--extern=") {
+			(value, false)
+		} else if let Some(value) = arg.strip_prefix("-L") {
+			(value, true)
+		} else {
+			continue;
+		};
+
+		// Get the path from `name=path` for `--extern`, and from `kind=path` or `path` for `-L`.
+		let path = match value.split_once('=') {
+			Some((_, path)) => path,
+			None if directory => value,
+			None => continue,
+		};
+		let path = PathBuf::from(path);
+		if !path.starts_with(store) {
+			continue;
+		}
+		let input = if directory {
+			Input::Directory(path)
+		} else {
+			Input::File(path)
+		};
+		inputs.push(input);
+	}
+	inputs
+}
+
+// Get the first input that cannot be read, with the error, by listing each directory and reading the first byte of each file. Through the VFS, an artifact that the server does not store fails when the directory that holds it is listed or when it is opened.
+fn unavailable_input(inputs: &[Input]) -> Option<(PathBuf, std::io::Error)> {
+	for input in inputs {
+		match input {
+			Input::Directory(path) => {
+				let entries = match fs::read_dir(path) {
+					Ok(entries) => entries,
+					Err(error) => return Some((path.clone(), error)),
+				};
+				for entry in entries {
+					let entry = match entry {
+						Ok(entry) => entry,
+						Err(error) => return Some((path.clone(), error)),
+					};
+					if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+						continue;
+					}
+					if let Err(error) = read_first_byte(&entry.path()) {
+						return Some((entry.path(), error));
+					}
+				}
+			},
+			Input::File(path) => {
+				if let Err(error) = read_first_byte(path) {
+					return Some((path.clone(), error));
+				}
+			},
+		}
+	}
+	None
+}
+
+// Read the first byte of a file.
+fn read_first_byte(path: &Path) -> std::io::Result<()> {
+	let mut file = File::open(path)?;
+	let mut byte = [0; 1];
+	let _ = file.read(&mut byte)?;
+	Ok(())
+}
+
 // Whether an output is metadata or a library.
 pub(crate) fn is_library_output(name: &str) -> bool {
 	Path::new(name)
@@ -234,17 +342,7 @@ async fn attach_source(
 	// Create the file with the source as its dependency, and store it.
 	let contents = file.contents().await?;
 	let executable = file.executable().await?;
-	let reference = tg::Reference::with_object(source.id().into());
-	let object = tg::Object::from(source.clone());
-	let dependency = tg::file::Dependency(tg::Referent::new(
-		Some(object),
-		tg::referent::Options::default(),
-	));
-	let file = tg::File::builder()
-		.contents(contents)
-		.executable(executable)
-		.dependencies([(reference, Some(dependency))])
-		.build()?;
+	let file = with_source(contents, executable, source)?;
 	file.store().await?;
 
 	// Check out the file over the path.
@@ -261,6 +359,26 @@ async fn attach_source(
 	tg::checkout(arg).await?;
 
 	Ok(referent)
+}
+
+// Create a file with its contents, whether it is executable, and a source as its dependency, as the driver names the source of a crate in its metadata and library.
+pub(crate) fn with_source(
+	contents: tg::Blob,
+	executable: bool,
+	source: &tg::Artifact,
+) -> tg::Result<tg::File> {
+	let reference = tg::Reference::with_object(source.id().into());
+	let object = tg::Object::from(source.clone());
+	let dependency = tg::file::Dependency(tg::Referent::new(
+		Some(object),
+		tg::referent::Options::default(),
+	));
+	let file = tg::File::builder()
+		.contents(contents)
+		.executable(executable)
+		.dependencies([(reference, Some(dependency))])
+		.build()?;
+	Ok(file)
 }
 
 // Report the metadata that rustc wrote with the variables that the compilation reads, checking in the metadata unless it is given.

@@ -1,144 +1,141 @@
-use crate::record;
-use futures::future;
+use crate::driver;
 use std::{
-	collections::BTreeMap,
-	path::PathBuf,
-	sync::{
-		Mutex,
-		atomic::{AtomicBool, Ordering},
-	},
+	collections::BTreeSet,
+	path::{Path, PathBuf},
+	sync::Mutex,
 };
 use tangram_client::prelude::*;
 
 #[cfg(test)]
 mod tests;
 
-// The records whose artifacts this invocation used, with the artifacts, so that the invocation verifies that the server stores them if its process fails.
-static RECORDED: Mutex<Vec<(PathBuf, tg::Referent<tg::artifact::Id>)>> = Mutex::new(Vec::new());
+// The attempts of this invocation.
+static ATTEMPTS: Mutex<Attempts> = Mutex::new(Attempts::new());
 
-// Whether this invocation can run again after a failure, which it cannot once it has reported to Cargo or its process has run.
-static RETRYABLE: AtomicBool = AtomicBool::new(true);
+// The state of the attempts of an invocation, which runs again once if an input of its process was unavailable, as when the server does not store an artifact that the record of an output named.
+#[derive(Debug)]
+struct Attempts {
+	// The outputs whose records this attempt does not use, because an earlier attempt used them.
+	bypassed: BTreeSet<PathBuf>,
 
-// Whether this invocation runs again after a failure.
-static RETRYING: AtomicBool = AtomicBool::new(false);
+	// Whether the invocation can run again, which it can only through `run`, until it reports to Cargo or runs a process.
+	retryable: bool,
 
-// Whether this invocation found a recorded artifact that the server does not store, so that it runs again.
-static STALE: AtomicBool = AtomicBool::new(false);
+	// Whether this attempt runs again after an earlier one.
+	retrying: bool,
+
+	// Whether a process of this attempt failed because an input was unavailable.
+	unavailable: bool,
+
+	// The outputs whose records this attempt used.
+	used: BTreeSet<PathBuf>,
+}
 
 // What an invocation does after a process that it spawned finishes.
 #[derive(Debug, PartialEq)]
 pub enum Decision {
 	Accept,
-	Verify,
+	Retry,
 }
 
-// Run an invocation of the proxy, and run it once more if it failed after it found that the server does not store an artifact that the record of an output named, which the server removed or another server never had, with the records of those artifacts forgotten.
+// Run an invocation of the proxy, and run it once more if an input of its process was unavailable, checking in the outputs whose records it used from the disk and spawning the process again.
 pub async fn run(run: impl AsyncFn() -> tg::Result<()>) -> tg::Result<()> {
-	let error = match run().await {
-		Ok(()) => return Ok(()),
-		Err(error) => error,
-	};
-	if !STALE.load(Ordering::Relaxed) {
-		return Err(error);
-	}
-	RETRYING.store(true, Ordering::Relaxed);
-	RECORDED.lock().unwrap().clear();
-	eprintln!(
-		"tgrustc: running again after a failure with a recorded artifact that the server does not store: {}",
-		error.trace()
-	);
-	run().await
+	run_with(&ATTEMPTS, run).await
 }
 
-// Note that this invocation used the artifact that a record names.
-pub fn set_used(record: PathBuf, artifact: tg::Referent<tg::artifact::Id>) {
-	RECORDED.lock().unwrap().push((record, artifact));
+// Note that this invocation used the record of an output.
+pub fn set_used(path: PathBuf) {
+	ATTEMPTS.lock().unwrap().used.insert(path);
 }
 
-// Decide what an invocation does after a process that it spawned finishes. An invocation that can run again verifies its recorded artifacts if the process failed to run or exited with a failure, because an artifact that the server does not store makes a process fail either way: without the VFS before it runs, and with the VFS when it reads the artifact.
+// Whether this invocation does not use the record of an output, because an earlier attempt used it.
+pub fn bypasses(path: &Path) -> bool {
+	ATTEMPTS.lock().unwrap().bypassed.contains(path)
+}
+
+// Decide what an invocation does after a process that it spawned finishes. Run again if an input of the process was unavailable, which the runner reports as an error before the process runs without the VFS, and the driver reports with its status for an unavailable input with the VFS, also when the server returns the process from its cache. Accept every other outcome, such as an error that rustc reports.
 pub fn decide(outcome: &tg::process::Outcome, can_retry: bool) -> Decision {
-	if can_retry && (outcome.error.is_some() || outcome.exit != 0) {
-		Decision::Verify
+	let unavailable = outcome.error.is_some() || outcome.exit == driver::UNAVAILABLE;
+	if can_retry && unavailable {
+		Decision::Retry
 	} else {
 		Decision::Accept
 	}
 }
 
-// Whether this invocation can run again after a failure, because it used a recorded artifact, has not run again, and has not reported to Cargo or run a process.
+// Whether this invocation can run again, because it runs through `run`, has not run again, and has not reported to Cargo or run a process. A build script's runner cannot.
 pub fn can_retry() -> bool {
-	RETRYABLE.load(Ordering::Relaxed)
-		&& !RETRYING.load(Ordering::Relaxed)
-		&& !RECORDED.lock().unwrap().is_empty()
+	ATTEMPTS.lock().unwrap().can_retry()
 }
 
-// Whether this invocation runs again after a failure, so that it spawns its process again instead of taking the failure from the cache.
+// Whether this invocation runs again, so that it spawns its process again instead of taking the failure from the cache.
 pub fn retrying() -> bool {
-	RETRYING.load(Ordering::Relaxed)
+	ATTEMPTS.lock().unwrap().retrying
 }
 
 // Prevent this invocation from running again, because it has reported to Cargo or its process has run.
 pub fn disable_retry() {
-	RETRYABLE.store(false, Ordering::Relaxed);
+	ATTEMPTS.lock().unwrap().retryable = false;
 }
 
-// Fail if the server does not store an artifact that this invocation took from the record of an output, after forgetting the records that named it, so that the invocation runs again and checks in those outputs instead of reporting a failure that the missing artifact caused.
-pub async fn verify() -> tg::Result<()> {
-	let recorded = std::mem::take(&mut *RECORDED.lock().unwrap());
-	let missing = verify_with(recorded, is_stored).await?;
-	let Some(id) = missing.first() else {
-		return Ok(());
-	};
-	STALE.store(true, Ordering::Relaxed);
-	Err(tg::error!(
-		%id,
-		count = %missing.len(),
-		"the server does not store an artifact that an earlier compilation recorded"
-	))
-}
-
-// Whether the server that the client connects to stores an artifact in its own store and the tokens authorize reading it, because a process reads its artifacts from that store. Get the object, which the server reads from its store, so that an object that an earlier invocation stored is found before the server indexes it.
-pub async fn is_stored(
-	id: &tg::artifact::Id,
-	tokens: &tg::authorization::Tokens,
-) -> tg::Result<bool> {
-	let location = tg::Location::Local(tg::location::Local { region: None });
-	let arg = tg::object::get::Arg {
-		location: Some(location.into()),
-		tokens: tokens.clone(),
-		..Default::default()
-	};
-	let instance = tg::try_instance().ok_or_else(|| tg::error!("the client is not initialized"))?;
-	let output = instance.try_get_object(&id.clone().into(), arg).await?;
-	Ok(output.is_some())
-}
-
-// Ask whether the server stores each recorded artifact concurrently, forget the records of each artifact that it does not store, and return those artifacts.
-async fn verify_with(
-	recorded: Vec<(PathBuf, tg::Referent<tg::artifact::Id>)>,
-	is_stored: impl AsyncFn(&tg::artifact::Id, &tg::authorization::Tokens) -> tg::Result<bool>,
-) -> tg::Result<Vec<tg::artifact::Id>> {
-	// Group the records by the artifact and the tokens that they name, so that the proxy asks once for each.
-	let mut artifacts = BTreeMap::<_, Vec<_>>::new();
-	for (record, artifact) in recorded {
-		artifacts
-			.entry((artifact.node, artifact.options.tokens))
-			.or_default()
-			.push(record);
+// Get the error of a process whose input was unavailable, and note it, so that the invocation runs again.
+pub fn unavailable(process: &tg::process::Id, outcome: &tg::process::Outcome) -> tg::Error {
+	ATTEMPTS.lock().unwrap().unavailable = true;
+	if let Some(error) = outcome.error.clone() {
+		tg::error!(!error, process = %process, "the process failed to run")
+	} else {
+		tg::error!(
+			process = %process,
+			exit = %outcome.exit,
+			"an input of the process was unavailable"
+		)
 	}
-	let stored =
-		future::try_join_all(artifacts.keys().map(|(id, tokens)| is_stored(id, tokens))).await?;
+}
 
-	// Forget the records of each artifact that the server does not store, so that a later compilation checks in their outputs again.
-	let mut missing = Vec::new();
-	for (((id, _), records), stored) in artifacts.into_iter().zip(stored) {
-		if stored {
-			continue;
+impl Attempts {
+	const fn new() -> Self {
+		Self {
+			bypassed: BTreeSet::new(),
+			retryable: false,
+			retrying: false,
+			unavailable: false,
+			used: BTreeSet::new(),
 		}
-		for record in records {
-			record::forget(&record);
-		}
-		missing.push(id);
 	}
 
-	Ok(missing)
+	fn can_retry(&self) -> bool {
+		self.retryable && !self.retrying
+	}
+
+	// Start the next attempt, which does not use the records that this attempt used, if an input of a process of this attempt was unavailable.
+	fn next(&mut self) -> bool {
+		if !self.unavailable || self.retrying {
+			return false;
+		}
+		let used = std::mem::take(&mut self.used);
+		self.bypassed.extend(used);
+		self.retrying = true;
+		self.unavailable = false;
+		true
+	}
+}
+
+// Run an invocation with the state of its attempts.
+async fn run_with(
+	attempts: &Mutex<Attempts>,
+	run: impl AsyncFn() -> tg::Result<()>,
+) -> tg::Result<()> {
+	attempts.lock().unwrap().retryable = true;
+	let error = match run().await {
+		Ok(()) => return Ok(()),
+		Err(error) => error,
+	};
+	if !attempts.lock().unwrap().next() {
+		return Err(error);
+	}
+	eprintln!(
+		"tgrustc: running again after an input of the compilation was unavailable: {}",
+		error.trace()
+	);
+	run().await
 }

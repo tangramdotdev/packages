@@ -217,7 +217,9 @@ impl Early {
 		directory.store().await?;
 		checkout::entries(&directory, &self.out_dir, false).await?;
 		let path = self.out_dir.join(&report.name);
-		record::write(&path, &artifact, self.source.as_ref())?;
+
+		// Record the metadata, unless the record cannot be written, as in a read-only directory, because a record only saves a later check-in.
+		record::write(&path, &artifact, self.source.as_ref()).ok();
 		self.reported
 			.lock()
 			.unwrap()
@@ -319,10 +321,12 @@ async fn spawn_excluding_with(
 		let mut spawned = spawn_with(arg.clone(), early).boxed().await?;
 		append_spawn_log(&spawned.process_id);
 
-		// Fail if a process that used an artifact that the record of an output named failed while the server does not store such an artifact, so that the invocation runs again with those records forgotten and the server runs the process again instead of returning the failure. Otherwise, do not run the invocation again once a process has run.
+		// Fail if an input of the process was unavailable, so that the invocation runs again with the outputs whose records it used checked in from the disk, and the server runs the process again instead of returning the failure. Otherwise, do not run the invocation again once a process has run.
 		match retry::decide(&spawned.outcome, retry::can_retry()) {
 			retry::Decision::Accept => {},
-			retry::Decision::Verify => retry::verify().await?,
+			retry::Decision::Retry => {
+				return Err(retry::unavailable(&spawned.process_id, &spawned.outcome));
+			},
 		}
 		retry::disable_retry();
 
@@ -682,11 +686,11 @@ async fn materialize_outputs(
 	)
 	.await?;
 
-	// Record the artifact of each output file other than the depfiles, whose contents no longer match their artifacts, and the source of the metadata and the library.
+	// Record the artifact of each output file other than the depfiles, whose contents no longer match their artifacts, and the source of the metadata and the library. Skip a record that cannot be written, as in a read-only directory, because a record only saves a later check-in.
 	for (name, artifact) in materialized.entries().await? {
 		if artifact.is_file() && !depfiles.contains(&name) {
 			let source = source.filter(|_| driver::is_library_output(&name));
-			record::write(&out_dir.join(name), &artifact, source)?;
+			record::write(&out_dir.join(name), &artifact, source).ok();
 		}
 	}
 
@@ -1369,18 +1373,44 @@ fn is_extern_sibling(filename: &str, sibling: &str) -> bool {
 	!metadata || sibling == filename
 }
 
+// The server calls with which the proxy checks in an output of an earlier compilation, which tests replace.
+trait Outputs {
+	// Attach a source as the dependency of a file, without storing the result.
+	async fn attach(
+		&self,
+		file: &tg::Artifact,
+		source: &tg::artifact::Id,
+	) -> tg::Result<tg::Artifact>;
+
+	// Check in a path.
+	async fn checkin(&self, path: &Path) -> tg::Result<tg::Artifact>;
+
+	// Create a source from its origin and get its ID.
+	async fn create(&self, origin: &source::Origin) -> tg::Result<tg::artifact::Id>;
+
+	// Get whether the server stores an artifact that a file names as its dependency.
+	async fn is_stored(&self, path: &Path, id: &tg::artifact::Id) -> tg::Result<bool>;
+
+	// Store an artifact.
+	async fn store(&self, artifact: &tg::Artifact) -> tg::Result<()>;
+}
+
+// The client through which the proxy checks in an output.
+struct Client;
+
 // Check in each path concurrently, and return the artifacts by name.
 async fn checkin_entries(
 	paths: Vec<(String, PathBuf)>,
 ) -> tg::Result<BTreeMap<String, tg::Artifact>> {
 	let entries = future::try_join_all(paths.into_iter().map(|(name, path)| async move {
-		// Use the artifact that an earlier compilation recorded for the file, and check the file in otherwise.
-		let artifact = match record::read(&path) {
+		// Use the artifact that an earlier compilation recorded for the file, unless this invocation runs again after using it, and check the file in otherwise.
+		let recorded = record::read(&path).filter(|_| !retry::bypasses(&path));
+		let artifact = match recorded {
 			Some(artifact) => {
-				retry::set_used(record::path(&path)?, artifact.to_referent());
+				retry::set_used(path);
 				artifact
 			},
-			None => checkin_output(&path).await?,
+			None => checkin_output(&path, &Client).await?,
 		};
 		Ok::<_, tg::Error>((name, artifact))
 	}))
@@ -1388,80 +1418,122 @@ async fn checkin_entries(
 	Ok(entries.into_iter().collect())
 }
 
-// Check in an output of an earlier compilation. If the check-in fails, the output is the metadata or library of a crate, and the server does not store the source that the output's record names, as after a clean or with another server, create the source again and check the output in once more, because the output names the source as its dependency.
-async fn checkin_output(path: &Path) -> tg::Result<tg::Artifact> {
-	let is_stored = async |id: &tg::artifact::Id| {
-		let tokens = dependency_tokens(path, id);
-		retry::is_stored(id, &tokens).await
-	};
-	checkin_output_with(path, checkin_artifact, is_stored, create_source).await
-}
-
-// Check in an output as `checkin_output` does, with the functions that check in a path, ask whether the server stores a source, and create a source from its origin.
-async fn checkin_output_with(
-	path: &Path,
-	checkin: impl AsyncFn(&Path) -> tg::Result<tg::Artifact>,
-	is_stored: impl AsyncFn(&tg::artifact::Id) -> tg::Result<bool>,
-	create: impl AsyncFn(&source::Origin) -> tg::Result<tg::artifact::Id>,
-) -> tg::Result<tg::Artifact> {
-	// Check in the output.
-	let error = match checkin(path).await {
-		Ok(artifact) => return Ok(artifact),
-		Err(error) => error,
-	};
-
-	// Return the error for a file other than the metadata or library of a crate, such as a native library, whose dependencies the proxy does not name.
+// Check in an output of an earlier compilation. For the metadata or library of a crate, use the source that the output's record names: if the check-in fails because the server does not store the source, as after a clean or with another server, create the source again and check the output in once more, and if the check-in lost the source, as when the output was copied without its extended attributes, attach the source again.
+async fn checkin_output(path: &Path, client: &impl Outputs) -> tg::Result<tg::Artifact> {
+	// Get the record of the output if it is the metadata or library of a crate.
 	let name = path
 		.file_name()
 		.and_then(|name| name.to_str())
 		.unwrap_or_default();
-	if !driver::is_library_output(name) {
+	let library = driver::is_library_output(name);
+	let record = library.then(|| record::get(path)).flatten();
+
+	// Check in the output, and return the artifact unless the check-in lost the source that the record names.
+	let error = match client.checkin(path).await {
+		Ok(artifact) => {
+			let Some(record) = &record else {
+				return Ok(artifact);
+			};
+			let artifact = checkin_copy(path, artifact, record, client).await?;
+			return Ok(artifact);
+		},
+		Err(error) => error,
+	};
+
+	// Return the error for a file other than the metadata or library of a crate, such as a native library, whose dependencies the proxy does not name.
+	if !library {
 		return Err(error);
 	}
 
 	// Get the source that the output's record names, and tell how to compile the crate again if there is none.
-	let crate_name = crate_name(name);
-	let Some(source) = record::source(path) else {
+	let Some(source) = record.and_then(|record| record.source) else {
 		return Err(tg::error!(
 			!error,
 			path = %path.display(),
-			"failed to check in an output of the crate {crate_name}, whose record does not name its source, so if the server does not store the source, compile the crate again with `cargo clean -p` and the name of its package"
+			"failed to check in an output of the crate {}, whose record does not name its source, so if the server does not store the source, compile the crate again with `cargo clean -p` and the name of its package",
+			crate_name(name),
 		));
 	};
 
-	// Create the source again if the server does not store it, and fail if it is gone from the disk or has changed since the crate was compiled.
-	if !is_stored(&source.id).await? {
-		let package = source.package.as_deref().unwrap_or(crate_name);
-		let directory = source.origin.crate_directory.display();
-		if !source.origin.exists() {
-			return Err(tg::error!(
-				!error,
-				id = %source.id,
-				path = %directory,
-				"the source of the crate {package} is gone and the server does not store it, so compile the crate again with `cargo clean -p {package}`"
-			));
-		}
-		let id = create(&source.origin).await?;
-		if id != source.id {
-			return Err(tg::error!(
-				!error,
-				id = %source.id,
-				path = %directory,
-				"the source of the crate {package} has changed since the crate was compiled and the server does not store the earlier source, so compile the crate again with `cargo clean -p {package}`"
-			));
-		}
-	}
-
-	// Check in the output again, which also covers a source that a concurrent check-in created again.
-	let artifact = checkin(path).await?;
+	// Create the source again if the server does not store it, and check the output in again, which also covers a source that a concurrent check-in created again.
+	restore_source(path, &source, error, client).await?;
+	let artifact = client.checkin(path).await?;
 
 	Ok(artifact)
 }
 
-// Check in a path and return its artifact.
-async fn checkin_artifact(path: &Path) -> tg::Result<tg::Artifact> {
-	let output = checkin(path).await?;
-	Ok(tg::Artifact::with_referent(output.artifact))
+// Get the artifact of an output whose check-in does not match its record. If the output has the size of the recorded file and has lost its dependencies, and the checked-in file with the source attached is the recorded artifact, as when the output was copied without its extended attributes, return that artifact with its source. Otherwise, return the checked-in artifact, because something other than the proxy, such as Cargo without the proxy, wrote the output, and its record no longer applies.
+async fn checkin_copy(
+	path: &Path,
+	artifact: tg::Artifact,
+	record: &record::Record,
+	client: &impl Outputs,
+) -> tg::Result<tg::Artifact> {
+	// Return the checked-in artifact unless the output can be a copy of the recorded file without its dependencies.
+	if artifact.id() == record.artifact {
+		return Ok(artifact);
+	}
+	let Some(source) = &record.source else {
+		return Ok(artifact);
+	};
+	let size = std::fs::metadata(path).map(|metadata| metadata.len()).ok();
+	let dependencies = tg::file::xattrs::read_dependencies_for_checkin(path)?;
+	if size != Some(record.size) || dependencies.is_some() {
+		return Ok(artifact);
+	}
+
+	// Attach the source to the checked-in file, and return the checked-in artifact unless the result is the recorded artifact.
+	let attached = client.attach(&artifact, &source.id).await?;
+	if attached.id() != record.artifact {
+		return Ok(artifact);
+	}
+
+	// Create the source again if the server does not store it, and store the recorded artifact.
+	let error = tg::error!(
+		id = %artifact.id(),
+		path = %path.display(),
+		"the output was checked in without the source that its record names"
+	);
+	restore_source(path, source, error, client).await?;
+	client.store(&attached).await?;
+
+	Ok(attached)
+}
+
+// Create a source that an output names again if the server does not store it, and fail with the error of the output's check-in if the source is gone from the disk or has changed since the crate was compiled.
+async fn restore_source(
+	path: &Path,
+	source: &record::Source,
+	error: tg::Error,
+	client: &impl Outputs,
+) -> tg::Result<()> {
+	if client.is_stored(path, &source.id).await? {
+		return Ok(());
+	}
+	let name = path
+		.file_name()
+		.and_then(|name| name.to_str())
+		.unwrap_or_default();
+	let package = source.package.as_deref().unwrap_or(crate_name(name));
+	let directory = source.origin.crate_directory.display();
+	if !source.origin.exists() {
+		return Err(tg::error!(
+			!error,
+			id = %source.id,
+			path = %directory,
+			"the source of the crate {package} is gone and the server does not store it, so compile the crate again with `cargo clean -p {package}`"
+		));
+	}
+	let id = client.create(&source.origin).await?;
+	if id != source.id {
+		return Err(tg::error!(
+			!error,
+			id = %source.id,
+			path = %directory,
+			"the source of the crate {package} has changed since the crate was compiled and the server does not store the earlier source, so compile the crate again with `cargo clean -p {package}`"
+		));
+	}
+	Ok(())
 }
 
 // Get the tokens with which a file names a dependency by its ID, which authorize reading the dependency.
@@ -1483,12 +1555,6 @@ fn dependency_tokens(path: &Path, id: &tg::artifact::Id) -> tg::authorization::T
 		})
 }
 
-// Create a source from its origin and return its ID.
-async fn create_source(origin: &source::Origin) -> tg::Result<tg::artifact::Id> {
-	let source = source::checkin_origin(origin.clone()).await?;
-	Ok(source.artifact.id())
-}
-
 // Get the name of the crate of a metadata or library file, which Cargo names `lib<crate>-<hash>`.
 fn crate_name(name: &str) -> &str {
 	let stem = name.strip_prefix("lib").unwrap_or(name);
@@ -1502,6 +1568,53 @@ fn package() -> Option<String> {
 	std::env::var("CARGO_PKG_NAME")
 		.ok()
 		.filter(|name| !name.is_empty())
+}
+
+impl Outputs for Client {
+	async fn attach(
+		&self,
+		file: &tg::Artifact,
+		source: &tg::artifact::Id,
+	) -> tg::Result<tg::Artifact> {
+		let file = file
+			.clone()
+			.try_unwrap_file()
+			.map_err(|_| tg::error!("expected a file"))?;
+		let contents = file.contents().await?;
+		let executable = file.executable().await?;
+		let source = tg::Artifact::with_id(source.clone());
+		let file = driver::with_source(contents, executable, &source)?;
+		Ok(file.into())
+	}
+
+	async fn checkin(&self, path: &Path) -> tg::Result<tg::Artifact> {
+		let output = checkin(path).await?;
+		Ok(tg::Artifact::with_referent(output.artifact))
+	}
+
+	async fn create(&self, origin: &source::Origin) -> tg::Result<tg::artifact::Id> {
+		let source = source::checkin_origin(origin.clone()).await?;
+		Ok(source.artifact.id())
+	}
+
+	async fn is_stored(&self, path: &Path, id: &tg::artifact::Id) -> tg::Result<bool> {
+		let tokens = dependency_tokens(path, id);
+		let location = tg::Location::Local(tg::location::Local { region: None });
+		let arg = tg::object::get::Arg {
+			location: Some(location.into()),
+			tokens,
+			..Default::default()
+		};
+		let instance =
+			tg::try_instance().ok_or_else(|| tg::error!("the client is not initialized"))?;
+		let output = instance.try_get_object(&id.clone().into(), arg).await?;
+		Ok(output.is_some())
+	}
+
+	async fn store(&self, artifact: &tg::Artifact) -> tg::Result<()> {
+		artifact.store().await?;
+		Ok(())
+	}
 }
 
 fn resolve_rustc(rustc: &str) -> tg::Result<PathBuf> {

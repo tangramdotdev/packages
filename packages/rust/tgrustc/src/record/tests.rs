@@ -1,5 +1,5 @@
 use {
-	super::{Source, forget, path, read, source, write},
+	super::{Record, Source, get, read, write},
 	crate::source::Origin,
 	std::{collections::BTreeMap, fs, path::PathBuf},
 	tangram_client::prelude::*,
@@ -74,7 +74,7 @@ fn a_record_holds_the_source_of_a_library() {
 	let recorded = workspace_source();
 	write(&path, &artifact, Some(&recorded)).unwrap();
 	assert_eq!(read(&path).unwrap().id(), artifact.id());
-	assert_eq!(source(&path), Some(recorded));
+	assert_eq!(get(&path).and_then(|record| record.source), Some(recorded));
 }
 
 #[test]
@@ -91,14 +91,18 @@ fn a_replaced_file_keeps_its_source() {
 		},
 		package: None,
 	};
-	write(&path, &artifact(), Some(&recorded)).unwrap();
+	let artifact = artifact();
+	write(&path, &artifact, Some(&recorded)).unwrap();
 
 	// Replace the file, as a copy of the directory does.
 	let replacement = temp.path().join("replacement");
 	fs::write(&replacement, "contents").unwrap();
 	fs::rename(&replacement, &path).unwrap();
 	assert!(read(&path).is_none());
-	assert_eq!(source(&path), Some(recorded));
+	let record = get(&path).unwrap();
+	assert_eq!(record.artifact, artifact.id());
+	assert_eq!(record.size, 8);
+	assert_eq!(record.source, Some(recorded));
 }
 
 #[test]
@@ -108,7 +112,7 @@ fn a_record_without_a_source_has_none() {
 	fs::write(&path, "contents").unwrap();
 	write(&path, &artifact(), None).unwrap();
 	assert!(read(&path).is_some());
-	assert!(source(&path).is_none());
+	assert!(get(&path).unwrap().source.is_none());
 }
 
 #[test]
@@ -120,29 +124,13 @@ fn a_source_with_a_newline_in_a_path_is_left_out() {
 	recorded.origin.crate_directory = PathBuf::from("/w/foo\nbar");
 	write(&path, &artifact(), Some(&recorded)).unwrap();
 	assert!(read(&path).is_some());
-	assert!(source(&path).is_none());
+	assert!(get(&path).unwrap().source.is_none());
 }
 
 #[test]
-fn a_forgotten_record_keeps_its_source() {
+fn a_file_without_a_record_has_none() {
 	let temp = tempfile::tempdir().unwrap();
 	let path = temp.path().join("libfoo-abc.rlib");
 	fs::write(&path, "contents").unwrap();
-	let recorded = workspace_source();
-	write(&path, &artifact(), Some(&recorded)).unwrap();
-	forget(&super::path(&path).unwrap());
-	assert!(read(&path).is_none());
-	assert_eq!(source(&path), Some(recorded));
-}
-
-#[test]
-fn a_forgotten_record_without_a_source_is_removed() {
-	let temp = tempfile::tempdir().unwrap();
-	let file = temp.path().join("libfoo-abc.rlib");
-	fs::write(&file, "contents").unwrap();
-	write(&file, &artifact(), None).unwrap();
-	let record = path(&file).unwrap();
-	forget(&record);
-	assert!(!record.exists());
-	assert!(read(&file).is_none());
+	assert_eq!(get(&path), None::<Record>);
 }
