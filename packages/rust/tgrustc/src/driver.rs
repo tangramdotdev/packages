@@ -119,7 +119,7 @@ fn report_metadata(output: &mut File, path: &Path, dep_info: Option<&Path>) -> t
 		.map(|dep_info| dep_info.env.into_iter().map(|(name, _)| name).collect());
 	tg::init()?;
 	let artifact = crate::runtime()?
-		.block_on(crate::outer::checkin(path))?
+		.block_on(crate::outer::checkin_uncached(path))?
 		.artifact;
 	let report = early::Report {
 		artifact,

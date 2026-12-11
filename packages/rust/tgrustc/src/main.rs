@@ -1,6 +1,7 @@
 use tangram_client::prelude::*;
 
 mod args;
+mod cache;
 mod caller;
 mod checkout;
 mod driver;
@@ -35,7 +36,7 @@ fn main_inner() -> tg::Result<()> {
 	// rustc args.
 	if std::env::args().nth(1).as_deref() == Some("runner") {
 		tg::init()?;
-		return runtime()?.block_on(runner::run());
+		return runtime()?.block_on(cache::retry(runner::run));
 	}
 
 	let args = args::Args::parse()?;
@@ -49,7 +50,7 @@ fn main_inner() -> tg::Result<()> {
 		return passthrough::exec(&args);
 	}
 	tg::init()?;
-	runtime()?.block_on(outer::run(args))
+	runtime()?.block_on(cache::retry(async || outer::run(&args).await))
 }
 
 fn runtime() -> tg::Result<tokio::runtime::Runtime> {

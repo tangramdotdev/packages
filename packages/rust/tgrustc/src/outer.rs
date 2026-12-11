@@ -1,6 +1,6 @@
 use crate::{
 	args::{self, Args},
-	caller, checkout, driver, early, launcher, record, source,
+	cache, caller, checkout, driver, early, launcher, record, source,
 };
 use futures::{FutureExt as _, StreamExt as _, future};
 use std::{
@@ -54,7 +54,7 @@ fn emit_proxy_complete(
 	);
 }
 
-pub async fn run(args: Args) -> tg::Result<()> {
+pub async fn run(args: &Args) -> tg::Result<()> {
 	let run_start = Instant::now();
 	let cwd = std::env::current_dir().map_err(|error| tg::error!("failed to read cwd: {error}"))?;
 	// Scope the source to the crate's directory and the files that it includes from elsewhere in the Cargo source, so that a sibling crate's edits do not change this crate's key. Fall back to the current directory when Cargo is absent.
@@ -68,7 +68,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 
 		// Scope a build script's source further, to the files that rustc reads to compile it, so that an edit to another file in the crate's directory does not change its key.
 		if args.is_build_script() {
-			source::checkin_build_script(&source_dir, &args, &cwd).await
+			source::checkin_build_script(&source_dir, args, &cwd).await
 		} else {
 			source::checkin(&source_dir).await
 		}
@@ -96,7 +96,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	)
 	.await?;
 
-	let excluded = exclude_env(&args, &mut env)?;
+	let excluded = exclude_env(args, &mut env)?;
 
 	let name = args
 		.crate_name
@@ -108,7 +108,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		executable: Some(executable),
 		host: Some(crate::host().to_owned()),
 		name: Some(name),
-		retry: std::env::var("TGRUSTC_RETRY").is_ok_and(|value| value == "1"),
+		retry: retry(),
 		sandbox: Some(tg::process::SandboxArg::Bool(true)),
 		stderr: tg::process::Stdio::Log,
 		stdin: tg::process::Stdio::Null,
@@ -161,7 +161,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		.await?;
 		// Leave a launcher in place of a build script's executable, so that Cargo runs the build script through the runner.
 		if build_script {
-			launcher::install(Path::new(out_dir), &args)?;
+			launcher::install(Path::new(out_dir), args)?;
 		}
 	}
 	timing.materialize = materialize_start.elapsed();
@@ -212,6 +212,9 @@ impl Early {
 			.lock()
 			.unwrap()
 			.replace((report.name, artifact));
+
+		// Do not run the invocation again once Cargo can have received the report, so that Cargo receives it once.
+		cache::disable_retry();
 		let mut stderr = std::io::stderr().lock();
 		writeln!(stderr, "{}", early::metadata_notification(&path))
 			.and_then(|()| stderr.flush())
@@ -305,6 +308,15 @@ async fn spawn_excluding_with(
 		let early = early.map(|early| (early, &excluded));
 		let mut spawned = spawn_with(arg.clone(), early).boxed().await?;
 		append_spawn_log(&spawned.process_id);
+
+		// Fail with the error of a process that failed to run with an artifact that an earlier invocation recorded, so that the invocation runs again with fresh check-ins. Otherwise, do not run the invocation again once a process has run.
+		if let Some(error) = &spawned.outcome.error
+			&& cache::can_retry()
+		{
+			return Err(error.clone());
+		}
+		cache::disable_retry();
+
 		cached &= spawned.cached;
 		spawned.cached = cached;
 		if excluded.is_empty() {
@@ -551,6 +563,11 @@ async fn resolve_toolchain(rustc: &str) -> tg::Result<tg::Artifact> {
 	Ok(tg::Artifact::with_referent(
 		checkin(&toolchain_dir).await?.artifact,
 	))
+}
+
+// Whether a spawn skips a cached process that failed, which it does when `TGRUSTC_RETRY` is `1` and when the invocation runs again after a failure, whose process the server would otherwise return.
+pub(crate) fn retry() -> bool {
+	cache::fresh() || std::env::var("TGRUSTC_RETRY").is_ok_and(|value| value == "1")
 }
 
 // `TGRUSTC_SPAWN_LOG` is read by `test-remote-cache.nu` to enumerate sandbox
@@ -1351,9 +1368,13 @@ async fn checkin_entries(
 	paths: Vec<(String, PathBuf)>,
 ) -> tg::Result<BTreeMap<String, tg::Artifact>> {
 	let entries = future::try_join_all(paths.into_iter().map(|(name, path)| async move {
-		// Use the artifact that an earlier compilation recorded for the file, and check the file in otherwise.
-		let artifact = match record::read(&path) {
-			Some(artifact) => artifact,
+		// Use the artifact that an earlier compilation recorded for the file, unless the invocation checks in every path again, and check the file in otherwise.
+		let recorded = (!cache::fresh()).then(|| record::read(&path)).flatten();
+		let artifact = match recorded {
+			Some(artifact) => {
+				cache::set_used();
+				artifact
+			},
 			None => tg::Artifact::with_referent(checkin(&path).await?.artifact),
 		};
 		Ok::<_, tg::Error>((name, artifact))
@@ -1401,7 +1422,21 @@ pub(crate) fn prepend_sdk_to_path(env: &mut tg::value::Map, sdk: tg::Artifact) {
 	);
 }
 
+// Check in a path, or get the answer of an earlier check-in of it from the cache.
 pub(crate) async fn checkin(path: &Path) -> tg::Result<tg::checkin::Output> {
+	let entry = cache::entry(path);
+	if let Some(artifact) = entry.as_ref().and_then(cache::Entry::read) {
+		return Ok(tg::checkin::Output { artifact });
+	}
+	let output = checkin_uncached(path).await?;
+	if let Some(entry) = entry {
+		entry.write(&output.artifact);
+	}
+	Ok(output)
+}
+
+// Check in a path without the cache, such as an output that a compilation just wrote.
+pub(crate) async fn checkin_uncached(path: &Path) -> tg::Result<tg::checkin::Output> {
 	tg::checkin(tg::checkin::Arg {
 		options: tg::checkin::Options {
 			deterministic: true,
