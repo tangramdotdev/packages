@@ -32,12 +32,13 @@ export const metadata = {
 };
 
 export function source() {
+	// Download from the snapshot archive, because the Debian pool removes a version when a newer one replaces it.
 	const { name, version } = metadata;
 	const checksum =
 		"sha256:4bd35233f8fda514d88f36cb17dffd35d4f0ffbe4b14b381c6456820ace31451";
 	return std
 		.download({
-			url: `https://deb.debian.org/debian/pool/main/a/${name}/${name}_${version}.tar.xz`,
+			url: `https://snapshot.debian.org/archive/debian/20261117T022654Z/pool/main/a/${name}/${name}_${version}.tar.xz`,
 			checksum,
 			mode: "extract",
 		})
