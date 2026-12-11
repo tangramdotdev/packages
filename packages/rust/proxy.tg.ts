@@ -1111,6 +1111,79 @@ export async function testVendoredPubUse() {
 	return result;
 }
 
+/** A crate from outside of the workspace names its source as a dependency of its metadata and library, so that a dependent reads the source of its macros by store path. */
+export async function testDependencyMacroSource() {
+	const source = await tests
+		.get("dependency-macro-source")
+		.then(tg.Directory.expect);
+	const result = await cargo.build({
+		source,
+		proxy: true,
+		keepTargetDir: true,
+	});
+	console.log("testDependencyMacroSource result", result.id);
+
+	const out = await $`dependency-macro-source | tee ${tg.output}`
+		.env(result)
+		.then(tg.File.expect);
+	tg.assert(
+		(await out.text).includes("dependency macro source: 1"),
+		`unexpected output: ${await out.text}`,
+	);
+
+	// The metadata and the library of tracing name the source of tracing.
+	const target = await result.get("target").then(tg.Directory.expect);
+	for (const extension of [".rmeta", ".rlib"]) {
+		const file = await findFile(
+			target,
+			(name) => name.startsWith("libtracing-") && name.endsWith(extension),
+		);
+		tg.assert(file !== undefined, `expected the ${extension} of tracing`);
+		const dependencies = await file.dependencyObjects;
+		tg.assert(
+			dependencies.length === 1,
+			`expected one dependency of the ${extension}, got ${dependencies.length}`,
+		);
+		const tracingSource = tg.Directory.expect(dependencies[0]);
+		await tracingSource.get("src/macros.rs").then(tg.File.expect);
+	}
+
+	// A rebuild after an edit to the binary reuses the compilation of every dependency.
+	await assertCacheHit({
+		source,
+		modifyPath: "src/main.rs",
+		expectations: {
+			dependency_macro_source: false,
+			smallvec: true,
+			tracing: true,
+			tracing_core: true,
+		},
+	});
+	return result;
+}
+
+/** Find a file in a directory and its subdirectories whose name matches, skipping the proxy's records. */
+async function findFile(
+	directory: tg.Directory,
+	matches: (name: string) => boolean,
+): Promise<tg.File | undefined> {
+	for (const [name, artifact] of Object.entries(await directory.entries)) {
+		if (name === ".tangram-outputs") {
+			continue;
+		}
+		if (artifact instanceof tg.File && matches(name)) {
+			return artifact;
+		}
+		if (artifact instanceof tg.Directory) {
+			const file = await findFile(artifact, matches);
+			if (file !== undefined) {
+				return file;
+			}
+		}
+	}
+	return undefined;
+}
+
 /** A workspace crate compiles through the proxy when it reaches a dependency's own dependency, which Cargo passes only as a search path and not as an extern. */
 export async function testIndirectWorkspaceDependency() {
 	const result = await cargo.build({
@@ -1901,6 +1974,7 @@ export async function test() {
 		testAliasedExtern(),
 		testPubUseReexport(),
 		testVendoredPubUse(),
+		testDependencyMacroSource(),
 		testIndirectWorkspaceDependency(),
 		testCcRs(),
 		testProxyCompiles(),
