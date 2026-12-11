@@ -23,8 +23,17 @@ pub const OUT_DIR_NAME: &str = ".tgrustc-out-dir";
 pub struct Source {
 	pub artifact: tg::Artifact,
 	pub directory: PathBuf,
+	pub origin: Option<Origin>,
 	pub path: Option<PathBuf>,
 	pub relative_out_dir: Option<(String, String)>,
+}
+
+// The paths from which `checkin` creates the source of a crate, which are the crate's directory, the `OUT_DIR` that the source holds, if any, and the Cargo source, so that a later compilation can create the same source again while its files are unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Origin {
+	pub crate_directory: PathBuf,
+	pub out_dir: Option<PathBuf>,
+	pub source_directory: Option<PathBuf>,
 }
 
 // A directory tree under construction, whose leaves are artifacts.
@@ -40,23 +49,33 @@ pub(crate) struct DepInfo {
 	files: Vec<PathBuf>,
 }
 
-// Check in the source of the crate in `crate_directory`.
+// Check in the source of the crate in `crate_directory`, which holds `OUT_DIR` if a variable holds a path into it relative to the crate's directory.
 pub async fn checkin(crate_directory: &Path) -> tg::Result<Source> {
+	let origin = Origin {
+		crate_directory: crate_directory.to_owned(),
+		out_dir: relative_out_dir(crate_directory).map(|(out_dir, _)| out_dir),
+		source_directory: std::env::var_os("TGRUSTC_SOURCE_DIR").map(PathBuf::from),
+	};
+	checkin_origin(origin).await
+}
+
+// Check in the source of a crate from its origin.
+pub async fn checkin_origin(origin: Origin) -> tg::Result<Source> {
 	// Check in the crate's directory.
+	let crate_directory = origin.crate_directory.as_path();
 	let crate_artifact =
 		tg::Artifact::with_referent(outer::checkin(crate_directory).await?.artifact);
 
-	// Find the files that the crate includes from elsewhere in the Cargo source, and whether a variable holds a path into `OUT_DIR` relative to the crate's directory.
-	let source_directory = std::env::var_os("TGRUSTC_SOURCE_DIR").map(PathBuf::from);
-	let files = match &source_directory {
+	// Find the files that the crate includes from elsewhere in the Cargo source.
+	let files = match &origin.source_directory {
 		Some(source_directory) => external_files(crate_directory, source_directory)?,
 		None => BTreeSet::new(),
 	};
-	let out_dir = relative_out_dir(crate_directory);
-	if files.is_empty() && out_dir.is_none() {
+	if files.is_empty() && origin.out_dir.is_none() {
 		let source = Source {
 			artifact: crate_artifact,
 			directory: crate_directory.to_owned(),
+			origin: Some(origin),
 			path: None,
 			relative_out_dir: None,
 		};
@@ -64,7 +83,7 @@ pub async fn checkin(crate_directory: &Path) -> tg::Result<Source> {
 	}
 
 	// Place the crate's directory in a new root.
-	let (directory, crate_path) = placement(crate_directory, source_directory.as_deref())?;
+	let (directory, crate_path) = placement(crate_directory, origin.source_directory.as_deref())?;
 	let mut root = BTreeMap::new();
 	insert(&mut root, &crate_path, crate_artifact)?;
 
@@ -78,10 +97,13 @@ pub async fn checkin(crate_directory: &Path) -> tg::Result<Source> {
 	}
 
 	// Place `OUT_DIR` beside the crate's directory, so that the path to it relative to the crate's directory is the same in every sandbox.
-	let relative_out_dir = match out_dir {
-		Some((out_dir, host)) => {
-			let artifact = tg::Artifact::with_referent(outer::checkin(&out_dir).await?.artifact);
+	let relative_out_dir = match &origin.out_dir {
+		Some(out_dir) => {
+			let artifact = tg::Artifact::with_referent(outer::checkin(out_dir).await?.artifact);
 			insert(&mut root, Path::new(OUT_DIR_NAME), artifact)?;
+			let host = relative_path(crate_directory, out_dir)
+				.display()
+				.to_string();
 			let sandbox = relative_path(&crate_path, Path::new(OUT_DIR_NAME));
 			Some((host, sandbox.display().to_string()))
 		},
@@ -93,6 +115,7 @@ pub async fn checkin(crate_directory: &Path) -> tg::Result<Source> {
 	let source = Source {
 		artifact,
 		directory,
+		origin: Some(origin),
 		path: Some(crate_path),
 		relative_out_dir,
 	};
@@ -107,6 +130,7 @@ pub async fn empty(directory: &Path) -> tg::Result<Source> {
 	let source = Source {
 		artifact,
 		directory: directory.to_owned(),
+		origin: None,
 		path: None,
 		relative_out_dir: None,
 	};
@@ -148,6 +172,7 @@ pub async fn checkin_build_script(
 	let source = Source {
 		artifact,
 		directory: crate_directory.to_owned(),
+		origin: None,
 		path: None,
 		relative_out_dir: None,
 	};
@@ -206,6 +231,15 @@ impl Source {
 			components.push(tg::template::Component::String(path));
 		}
 		tg::Template::with_components(components)
+	}
+}
+
+impl Origin {
+	// Whether the directories from which the source is created are on the disk.
+	#[must_use]
+	pub fn exists(&self) -> bool {
+		self.crate_directory.is_dir()
+			&& self.out_dir.as_ref().is_none_or(|out_dir| out_dir.is_dir())
 	}
 }
 

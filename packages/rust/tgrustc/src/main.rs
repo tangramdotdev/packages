@@ -9,6 +9,7 @@ mod launcher;
 mod outer;
 mod passthrough;
 mod record;
+mod retry;
 mod runner;
 mod source;
 
@@ -49,7 +50,7 @@ fn main_inner() -> tg::Result<()> {
 		return passthrough::exec(&args);
 	}
 	tg::init()?;
-	runtime()?.block_on(outer::run(args))
+	runtime()?.block_on(retry::run(async || outer::run(&args).await))
 }
 
 fn runtime() -> tg::Result<tokio::runtime::Runtime> {

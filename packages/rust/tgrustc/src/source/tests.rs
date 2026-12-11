@@ -1,6 +1,6 @@
 use {
 	super::{
-		DepInfo, build_script_files, dep_info, dep_info_args, external_files, file_path,
+		DepInfo, Origin, build_script_files, dep_info, dep_info_args, external_files, file_path,
 		included_paths, normalize, parse_dep_info, place, relative_path,
 	},
 	crate::args::Args,
@@ -426,4 +426,24 @@ fn walk(directory: &Path) -> Vec<PathBuf> {
 		paths.push(path);
 	}
 	paths
+}
+
+#[test]
+fn an_origin_exists_while_its_directories_do() {
+	let temp = tempfile::tempdir().unwrap();
+	let crate_directory = temp.path().join("foo");
+	let out_dir = temp.path().join("target/debug/build/foo-abc/out");
+	std::fs::create_dir_all(&crate_directory).unwrap();
+	let mut origin = Origin {
+		crate_directory: crate_directory.clone(),
+		out_dir: None,
+		source_directory: Some(temp.path().join("gone")),
+	};
+	assert!(origin.exists());
+	origin.out_dir = Some(out_dir.clone());
+	assert!(!origin.exists());
+	std::fs::create_dir_all(&out_dir).unwrap();
+	assert!(origin.exists());
+	std::fs::remove_dir_all(&crate_directory).unwrap();
+	assert!(!origin.exists());
 }

@@ -1,13 +1,16 @@
 use {
 	super::{
-		DepfilePaths, build_spawn_args, disables_self_contained_lld, escape_depfile_env_value,
-		host_codegen_option, is_extern_sibling, remove_denied_strings, remove_reported_metadata,
+		DepfilePaths, Outputs, build_spawn_args, checkin_output, crate_name,
+		disables_self_contained_lld, escape_depfile_env_value, host_codegen_option,
+		is_extern_sibling, remove_denied_strings, remove_reported_metadata,
 		retain_search_path_entries, rewrite_depfile_contents, rewrite_depfile_paths,
 		rewrite_dir_references, unescape_depfile_env_value,
 	},
+	crate::{record, source::Origin},
 	std::{
 		collections::BTreeMap,
 		path::{Path, PathBuf},
+		sync::Mutex,
 	},
 	tangram_client::prelude::*,
 };
@@ -505,4 +508,328 @@ fn reported_metadata_stays_in_place_only_if_the_output_holds_the_same_metadata()
 		);
 		assert_eq!(entries.into_keys().collect::<Vec<_>>(), names);
 	}
+}
+
+// The calls that a check-in of an output makes.
+#[derive(Debug, Default, PartialEq)]
+struct Calls {
+	attaches: usize,
+	checkins: usize,
+	creates: usize,
+	stored: usize,
+	stores: usize,
+}
+
+// A client for the check-in of an output, which counts its calls.
+struct Fake {
+	// The artifact that attaching the source to the checked-in file returns.
+	attached: tg::Artifact,
+
+	calls: Mutex<Calls>,
+
+	// The ID of the source that the client creates again.
+	created: tg::artifact::Id,
+
+	// The artifact of the first check-in, which fails if there is none.
+	first: Option<tg::Artifact>,
+
+	// The artifact of each later check-in, which fails if there is none.
+	later: Option<tg::Artifact>,
+
+	// Whether the server stores the source.
+	stored: bool,
+}
+
+impl Fake {
+	fn new() -> Self {
+		Self {
+			attached: file("attached"),
+			calls: Mutex::new(Calls::default()),
+			created: source_id("mid"),
+			first: None,
+			later: None,
+			stored: false,
+		}
+	}
+
+	fn calls(&self) -> (usize, usize, usize, usize, usize) {
+		let calls = self.calls.lock().unwrap();
+		(
+			calls.checkins,
+			calls.stored,
+			calls.creates,
+			calls.attaches,
+			calls.stores,
+		)
+	}
+}
+
+#[allow(clippy::unused_async_trait_impl, reason = "the fake answers at once")]
+impl Outputs for Fake {
+	async fn attach(&self, _: &tg::Artifact, _: &tg::artifact::Id) -> tg::Result<tg::Artifact> {
+		self.calls.lock().unwrap().attaches += 1;
+		Ok(self.attached.clone())
+	}
+
+	async fn checkin(&self, _: &Path) -> tg::Result<tg::Artifact> {
+		let mut calls = self.calls.lock().unwrap();
+		calls.checkins += 1;
+		let artifact = if calls.checkins == 1 {
+			self.first.clone()
+		} else {
+			self.later.clone()
+		};
+		artifact.ok_or_else(|| tg::error!("failed to get the object"))
+	}
+
+	async fn create(&self, _: &Origin) -> tg::Result<tg::artifact::Id> {
+		self.calls.lock().unwrap().creates += 1;
+		Ok(self.created.clone())
+	}
+
+	async fn is_stored(&self, _: &Path, _: &tg::artifact::Id) -> tg::Result<bool> {
+		self.calls.lock().unwrap().stored += 1;
+		Ok(self.stored)
+	}
+
+	async fn store(&self, _: &tg::Artifact) -> tg::Result<()> {
+		self.calls.lock().unwrap().stores += 1;
+		Ok(())
+	}
+}
+
+fn file(contents: &str) -> tg::Artifact {
+	tg::File::with_contents(contents).into()
+}
+
+fn source_id(contents: &str) -> tg::artifact::Id {
+	let file = file(contents);
+	tg::Directory::with_entries(BTreeMap::from([("lib.rs".to_owned(), file)]))
+		.id()
+		.into()
+}
+
+// Write an output in a directory with a record of an artifact and of the source of the output's crate, whose package has the crate's name with dashes in place of underscores, and whose directory exists unless the output's source is gone.
+fn output(directory: &Path, name: &str, recorded: &tg::Artifact, exists: bool) -> PathBuf {
+	let path = directory.join(name);
+	std::fs::write(&path, "contents").unwrap();
+	let crate_directory = directory.join("mid");
+	if exists {
+		std::fs::create_dir(&crate_directory).unwrap();
+	}
+	let source = record::Source {
+		id: source_id("mid"),
+		origin: Origin {
+			crate_directory,
+			out_dir: None,
+			source_directory: Some(directory.to_owned()),
+		},
+		package: Some(crate_name(name).replace('_', "-")),
+	};
+	record::write(&path, recorded, Some(&source)).unwrap();
+	path
+}
+
+#[tokio::test]
+async fn a_native_library_keeps_the_error_of_its_check_in() {
+	let temp = tempfile::tempdir().unwrap();
+	let path = output(temp.path(), "libnative.so", &file("contents"), true);
+	let client = Fake {
+		later: Some(file("contents")),
+		..Fake::new()
+	};
+	let error = checkin_output(&path, &client).await.unwrap_err();
+	assert!(
+		error
+			.trace()
+			.to_string()
+			.contains("failed to get the object")
+	);
+	assert_eq!(client.calls(), (1, 0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_library_with_another_missing_dependency_keeps_the_error_of_its_check_in() {
+	let temp = tempfile::tempdir().unwrap();
+	let path = output(temp.path(), "libmid-abc.rlib", &file("contents"), true);
+	let client = Fake {
+		stored: true,
+		..Fake::new()
+	};
+	let error = checkin_output(&path, &client).await.unwrap_err();
+	assert!(
+		error
+			.trace()
+			.to_string()
+			.contains("failed to get the object")
+	);
+	assert_eq!(client.calls(), (2, 1, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_source_that_a_concurrent_check_in_created_again_is_used() {
+	let temp = tempfile::tempdir().unwrap();
+	let recorded = file("contents");
+	let path = output(temp.path(), "libmid-abc.rmeta", &recorded, true);
+	let client = Fake {
+		later: Some(recorded.clone()),
+		stored: true,
+		..Fake::new()
+	};
+	let artifact = checkin_output(&path, &client).await.unwrap();
+	assert_eq!(artifact.id(), recorded.id());
+	assert_eq!(client.calls(), (2, 1, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_source_that_the_server_does_not_store_is_created_again() {
+	let temp = tempfile::tempdir().unwrap();
+	let recorded = file("contents");
+	let path = output(temp.path(), "libmid-abc.rmeta", &recorded, true);
+	let client = Fake {
+		later: Some(recorded.clone()),
+		..Fake::new()
+	};
+	let artifact = checkin_output(&path, &client).await.unwrap();
+	assert_eq!(artifact.id(), recorded.id());
+	assert_eq!(client.calls(), (2, 1, 1, 0, 0));
+}
+
+#[tokio::test]
+async fn a_changed_source_tells_how_to_compile_the_crate_again() {
+	let temp = tempfile::tempdir().unwrap();
+	let path = output(temp.path(), "libcfg_if-abc.rmeta", &file("contents"), true);
+	let client = Fake {
+		created: source_id("changed"),
+		later: Some(file("contents")),
+		..Fake::new()
+	};
+	let error = checkin_output(&path, &client)
+		.await
+		.unwrap_err()
+		.trace()
+		.to_string();
+	assert!(error.contains("the source of the crate cfg-if has changed"));
+	assert!(error.contains("`cargo clean -p cfg-if`"));
+	assert!(error.contains("failed to get the object"));
+	assert_eq!(client.calls(), (1, 1, 1, 0, 0));
+}
+
+#[tokio::test]
+async fn a_source_that_is_gone_tells_how_to_compile_the_crate_again() {
+	let temp = tempfile::tempdir().unwrap();
+	let path = output(temp.path(), "libmid-abc.rmeta", &file("contents"), false);
+	let client = Fake {
+		later: Some(file("contents")),
+		..Fake::new()
+	};
+	let error = checkin_output(&path, &client)
+		.await
+		.unwrap_err()
+		.trace()
+		.to_string();
+	assert!(error.contains("the source of the crate mid is gone"));
+	assert!(error.contains("`cargo clean -p mid`"));
+	assert_eq!(client.calls(), (1, 1, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_library_whose_record_names_no_source_names_its_crate() {
+	let temp = tempfile::tempdir().unwrap();
+	let path = temp.path().join("libcfg_if-abc.rlib");
+	std::fs::write(&path, "contents").unwrap();
+	let client = Fake {
+		later: Some(file("contents")),
+		..Fake::new()
+	};
+	let error = checkin_output(&path, &client)
+		.await
+		.unwrap_err()
+		.trace()
+		.to_string();
+	assert!(error.contains("an output of the crate cfg_if, whose record does not name its source"));
+	assert!(error.contains("failed to get the object"));
+	assert_eq!(client.calls(), (1, 0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn an_output_whose_check_in_matches_its_record_is_its_artifact() {
+	let temp = tempfile::tempdir().unwrap();
+	let recorded = file("contents");
+	let path = output(temp.path(), "libmid-abc.rmeta", &recorded, true);
+	let client = Fake {
+		first: Some(recorded.clone()),
+		..Fake::new()
+	};
+	let artifact = checkin_output(&path, &client).await.unwrap();
+	assert_eq!(artifact.id(), recorded.id());
+	assert_eq!(client.calls(), (1, 0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_copy_without_its_source_is_the_recorded_artifact() {
+	let temp = tempfile::tempdir().unwrap();
+	let client = Fake {
+		first: Some(file("contents")),
+		stored: true,
+		..Fake::new()
+	};
+	let path = output(temp.path(), "libmid-abc.rmeta", &client.attached, true);
+	let artifact = checkin_output(&path, &client).await.unwrap();
+	assert_eq!(artifact.id(), client.attached.id());
+	assert_eq!(client.calls(), (1, 1, 0, 1, 1));
+}
+
+#[tokio::test]
+async fn a_copy_whose_source_has_changed_tells_how_to_compile_the_crate_again() {
+	let temp = tempfile::tempdir().unwrap();
+	let client = Fake {
+		created: source_id("changed"),
+		first: Some(file("contents")),
+		..Fake::new()
+	};
+	let path = output(temp.path(), "libmid-abc.rmeta", &client.attached, true);
+	let error = checkin_output(&path, &client)
+		.await
+		.unwrap_err()
+		.trace()
+		.to_string();
+	assert!(error.contains("the source of the crate mid has changed"));
+	assert!(error.contains("checked in without the source that its record names"));
+	assert_eq!(client.calls(), (1, 1, 1, 1, 0));
+}
+
+#[tokio::test]
+async fn an_output_that_cargo_wrote_again_ignores_its_record() {
+	let temp = tempfile::tempdir().unwrap();
+	let client = Fake {
+		first: Some(file("other contents")),
+		..Fake::new()
+	};
+	let path = output(temp.path(), "libmid-abc.rmeta", &client.attached, true);
+	std::fs::write(&path, "other contents").unwrap();
+	let artifact = checkin_output(&path, &client).await.unwrap();
+	assert_eq!(artifact.id(), file("other contents").id());
+	assert_eq!(client.calls(), (1, 0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn an_output_of_the_same_size_that_cargo_wrote_again_ignores_its_record() {
+	let temp = tempfile::tempdir().unwrap();
+	let client = Fake {
+		first: Some(file("CONTENTS")),
+		..Fake::new()
+	};
+	let path = output(temp.path(), "libmid-abc.rmeta", &file("contents"), true);
+	std::fs::write(&path, "CONTENTS").unwrap();
+	let artifact = checkin_output(&path, &client).await.unwrap();
+	assert_eq!(artifact.id(), file("CONTENTS").id());
+	assert_eq!(client.calls(), (1, 0, 0, 1, 0));
+}
+
+#[test]
+fn a_crate_name_is_the_name_of_its_outputs_without_the_hash() {
+	assert_eq!(crate_name("libmid-171706816f603e9c.rmeta"), "mid");
+	assert_eq!(crate_name("libcfg_if-8f1ab183420e8f88.rlib"), "cfg_if");
+	assert_eq!(crate_name("libapp.rlib"), "app");
 }
