@@ -1,13 +1,16 @@
 use {
 	super::{
-		DepfilePaths, artifact_dependencies, build_spawn_args, disables_self_contained_lld,
-		escape_depfile_env_value, host_codegen_option, is_extern_sibling, remove_denied_strings,
-		remove_reported_metadata, retain_search_path_entries, rewrite_depfile_contents,
-		rewrite_depfile_paths, rewrite_dir_references, unescape_depfile_env_value,
+		DepfilePaths, build_spawn_args, checkin_output_with, crate_name,
+		disables_self_contained_lld, escape_depfile_env_value, host_codegen_option,
+		is_extern_sibling, remove_denied_strings, remove_reported_metadata,
+		retain_search_path_entries, rewrite_depfile_contents, rewrite_depfile_paths,
+		rewrite_dir_references, unescape_depfile_env_value,
 	},
+	crate::{record, source::Origin},
 	std::{
 		collections::BTreeMap,
 		path::{Path, PathBuf},
+		sync::Mutex,
 	},
 	tangram_client::prelude::*,
 };
@@ -507,18 +510,158 @@ fn reported_metadata_stays_in_place_only_if_the_output_holds_the_same_metadata()
 	}
 }
 
+// The calls that a check-in of an output makes.
+#[derive(Default)]
+struct Calls {
+	checkins: usize,
+	creates: usize,
+	stored: usize,
+}
+
+// Write an output in a directory, with a record that names the source of its crate and the crate's package, whose name has dashes in place of underscores, and whose directory exists unless the output's source is gone.
+fn output(directory: &Path, name: &str, exists: bool) -> (PathBuf, record::Source) {
+	let path = directory.join(name);
+	std::fs::write(&path, "contents").unwrap();
+	let crate_directory = directory.join("mid");
+	if exists {
+		std::fs::create_dir(&crate_directory).unwrap();
+	}
+	let source = record::Source {
+		id: source_id("mid"),
+		origin: Origin {
+			crate_directory,
+			out_dir: None,
+			source_directory: Some(directory.to_owned()),
+		},
+		package: Some(crate_name(name).replace('_', "-")),
+	};
+	let artifact = tg::Artifact::from(tg::File::with_contents("contents"));
+	record::write(&path, &artifact, Some(&source)).unwrap();
+	(path, source)
+}
+
+fn source_id(contents: &str) -> tg::artifact::Id {
+	let file = tg::Artifact::from(tg::File::with_contents(contents));
+	tg::Directory::with_entries(BTreeMap::from([("lib.rs".to_owned(), file)]))
+		.id()
+		.into()
+}
+
+// Check in an output whose first check-in fails, whose check-ins after the first succeed if `succeeds` is true, whose server stores the source if `stored` is true, and whose source created again has the ID `created`.
+async fn checkin_output(
+	path: &Path,
+	succeeds: bool,
+	stored: bool,
+	created: &tg::artifact::Id,
+) -> (tg::Result<tg::Artifact>, Calls) {
+	let calls = Mutex::new(Calls::default());
+	let checkin = async |_: &Path| {
+		let mut calls = calls.lock().unwrap();
+		calls.checkins += 1;
+		if calls.checkins > 1 && succeeds {
+			Ok(tg::Artifact::from(tg::File::with_contents("contents")))
+		} else {
+			Err(tg::error!("failed to get the object"))
+		}
+	};
+	let is_stored = async |_: &tg::artifact::Id| {
+		calls.lock().unwrap().stored += 1;
+		Ok(stored)
+	};
+	let create = async |_: &Origin| {
+		calls.lock().unwrap().creates += 1;
+		Ok(created.clone())
+	};
+	let result = checkin_output_with(path, checkin, is_stored, create).await;
+	(result, calls.into_inner().unwrap())
+}
+
+#[tokio::test]
+async fn a_native_library_keeps_the_error_of_its_check_in() {
+	let temp = tempfile::tempdir().unwrap();
+	let (path, source) = output(temp.path(), "libnative.so", true);
+	let (result, calls) = checkin_output(&path, true, false, &source.id).await;
+	let error = result.unwrap_err();
+	assert!(
+		error
+			.trace()
+			.to_string()
+			.contains("failed to get the object")
+	);
+	assert_eq!((calls.checkins, calls.stored, calls.creates), (1, 0, 0));
+}
+
+#[tokio::test]
+async fn a_library_with_another_missing_dependency_keeps_the_error_of_its_check_in() {
+	let temp = tempfile::tempdir().unwrap();
+	let (path, source) = output(temp.path(), "libmid-abc.rlib", true);
+	let (result, calls) = checkin_output(&path, false, true, &source.id).await;
+	let error = result.unwrap_err();
+	assert!(
+		error
+			.trace()
+			.to_string()
+			.contains("failed to get the object")
+	);
+	assert_eq!((calls.checkins, calls.stored, calls.creates), (2, 1, 0));
+}
+
+#[tokio::test]
+async fn a_source_that_a_concurrent_check_in_created_again_is_used() {
+	let temp = tempfile::tempdir().unwrap();
+	let (path, source) = output(temp.path(), "libmid-abc.rmeta", true);
+	let (result, calls) = checkin_output(&path, true, true, &source.id).await;
+	assert!(result.is_ok());
+	assert_eq!((calls.checkins, calls.stored, calls.creates), (2, 1, 0));
+}
+
+#[tokio::test]
+async fn a_source_that_the_server_does_not_store_is_created_again() {
+	let temp = tempfile::tempdir().unwrap();
+	let (path, source) = output(temp.path(), "libmid-abc.rmeta", true);
+	let (result, calls) = checkin_output(&path, true, false, &source.id).await;
+	assert!(result.is_ok());
+	assert_eq!((calls.checkins, calls.stored, calls.creates), (2, 1, 1));
+}
+
+#[tokio::test]
+async fn a_changed_source_tells_how_to_compile_the_crate_again() {
+	let temp = tempfile::tempdir().unwrap();
+	let (path, _) = output(temp.path(), "libcfg_if-abc.rmeta", true);
+	let (result, calls) = checkin_output(&path, true, false, &source_id("changed")).await;
+	let error = result.unwrap_err().trace().to_string();
+	assert!(error.contains("the source of the crate cfg-if has changed"));
+	assert!(error.contains("`cargo clean -p cfg-if`"));
+	assert!(error.contains("failed to get the object"));
+	assert_eq!((calls.checkins, calls.stored, calls.creates), (1, 1, 1));
+}
+
+#[tokio::test]
+async fn a_source_that_is_gone_tells_how_to_compile_the_crate_again() {
+	let temp = tempfile::tempdir().unwrap();
+	let (path, source) = output(temp.path(), "libmid-abc.rmeta", false);
+	let (result, calls) = checkin_output(&path, true, false, &source.id).await;
+	let error = result.unwrap_err().trace().to_string();
+	assert!(error.contains("the source of the crate mid is gone"));
+	assert!(error.contains("`cargo clean -p mid`"));
+	assert_eq!((calls.checkins, calls.stored, calls.creates), (1, 1, 0));
+}
+
+#[tokio::test]
+async fn a_library_whose_record_names_no_source_names_its_crate() {
+	let temp = tempfile::tempdir().unwrap();
+	let path = temp.path().join("libcfg_if-abc.rlib");
+	std::fs::write(&path, "contents").unwrap();
+	let (result, calls) = checkin_output(&path, true, false, &source_id("mid")).await;
+	let error = result.unwrap_err().trace().to_string();
+	assert!(error.contains("an output of the crate cfg_if, whose record does not name its source"));
+	assert!(error.contains("failed to get the object"));
+	assert_eq!((calls.checkins, calls.stored, calls.creates), (1, 0, 0));
+}
+
 #[test]
-fn artifact_dependencies_are_the_dependencies_named_by_id() {
-	let directory = tg::Artifact::from(tg::Directory::with_entries(BTreeMap::new()));
-	let id = directory.id();
-	let references = [
-		tg::Reference::with_object(id.clone().into()),
-		tg::Reference::with_path(PathBuf::from("../foo")),
-		"std".parse::<tg::Reference>().unwrap(),
-	];
-	let dependencies = artifact_dependencies(&references)
-		.into_iter()
-		.map(|(id, _)| id)
-		.collect::<Vec<_>>();
-	assert_eq!(dependencies, vec![id]);
+fn a_crate_name_is_the_name_of_its_outputs_without_the_hash() {
+	assert_eq!(crate_name("libmid-171706816f603e9c.rmeta"), "mid");
+	assert_eq!(crate_name("libcfg_if-8f1ab183420e8f88.rlib"), "cfg_if");
+	assert_eq!(crate_name("libapp.rlib"), "app");
 }
