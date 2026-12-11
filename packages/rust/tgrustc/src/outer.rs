@@ -336,20 +336,33 @@ async fn spawn_excluding_with(
 	}
 }
 
-// Spawn a process and wait for it, getting its command while it runs, and read the reports of its metadata while it runs, unless it is a cache hit, whose outputs are all ready.
+// Spawn a process and wait for it, and read the reports of its metadata while it runs, unless it is a cache hit, whose outputs are all ready.
 async fn spawn_with(
 	arg: tg::process::Arg,
 	early: Option<(&Early, &tg::value::Map)>,
 ) -> tg::Result<Spawned> {
+	let command_id = command_id(&arg)?;
 	let process: tg::Process =
 		tg::Process::spawn(arg, tg::process::spawn::Options::default()).await?;
 	let process_id = process.id().unwrap_right().clone();
 	let cached = process.cached().unwrap_or(false);
+
+	// Get the ID of the process's command from the server while the process runs if the proxy cannot compute it.
+	let command_id = async {
+		if let Some(command_id) = command_id {
+			return Ok(command_id);
+		}
+		let command_id = match process.command().await? {
+			tg::Either::Left(command) => command.id()?,
+			tg::Either::Right(command) => command.id(),
+		};
+		Ok(command_id)
+	};
 	let wait = future::try_join(
-		process.command(),
+		command_id,
 		process.wait(tg::process::wait::Options::default()),
 	);
-	let (command, outcome) = match early.filter(|_| !cached) {
+	let (command_id, outcome) = match early.filter(|_| !cached) {
 		Some((early, excluded)) => {
 			let (finished, receiver) = tokio::sync::oneshot::channel();
 			let wait = async move {
@@ -362,10 +375,6 @@ async fn spawn_with(
 		},
 		None => wait.await?,
 	};
-	let command_id = match command {
-		tg::Either::Left(command) => command.id()?,
-		tg::Either::Right(command) => command.id(),
-	};
 	let spawned = Spawned {
 		cached,
 		command_id,
@@ -373,6 +382,40 @@ async fn spawn_with(
 		process_id,
 	};
 	Ok(spawned)
+}
+
+// Get the ID of the command that the client creates to spawn a sandboxed process with an arg, as `tg::Process::spawn` builds it, so that the proxy does not read the process from the server to get it. Return nothing for an arg whose command the client builds in another way.
+fn command_id(arg: &tg::process::Arg) -> tg::Result<Option<tg::command::Id>> {
+	let (None, None, None, Some(executable), Some(host)) = (
+		&arg.command,
+		&arg.cwd,
+		&arg.user,
+		&arg.executable,
+		&arg.host,
+	) else {
+		return Ok(None);
+	};
+	if !matches!(arg.sandbox, Some(tg::process::SandboxArg::Bool(true)))
+		|| arg.stdin.is_blob()
+		|| arg.env.values().any(tg::Value::is_mutation)
+	{
+		return Ok(None);
+	}
+	let args = arg.args.iter().cloned().map(tg::command::Value::String);
+	let env = arg
+		.env
+		.iter()
+		.map(|(name, value)| (name.clone(), tg::command::Value::String(value.clone())));
+	let command = tg::Command::builder()
+		.args(args)
+		.env(env)
+		.executable(executable.clone())
+		.host(host.clone())
+		.build_spawn_arg()?;
+	let command = tg::process::data::Command::new(command, host.clone());
+	let id = command.id()?;
+
+	Ok(Some(id))
 }
 
 pub(crate) async fn driver() -> tg::Result<tg::command::Executable> {
