@@ -1297,31 +1297,18 @@ async fn rewrite_search_path(value: &str, links: bool) -> tg::Result<Option<tg::
 }
 
 async fn checkin_loadable_search_path(p: &Path, links: bool) -> tg::Result<tg::Artifact> {
-	let loadable = |ext: &str| matches!(ext, "rlib" | "rmeta" | "so" | "dylib" | "a");
-	let mut dir = tokio::fs::read_dir(p)
-		.await
-		.map_err(|error| tg::error!("failed to read search-path dir {}: {error}", p.display()))?;
-	let mut paths: Vec<(String, PathBuf)> = Vec::new();
-	while let Some(entry) = dir
-		.next_entry()
-		.await
-		.map_err(|error| tg::error!("failed to iterate search-path dir: {error}"))?
-	{
-		let path = entry.path();
-		let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-			continue;
-		};
-		if !loadable(ext) {
-			continue;
-		}
-		let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-			continue;
-		};
-		let name = name.to_owned();
-		paths.push((name, path));
-	}
-	retain_search_path_entries(&mut paths, links);
-	let entries = checkin_entries(paths).await?;
+	let entries = read_entries(p, move |paths| {
+		let loadable = |ext: &str| matches!(ext, "rlib" | "rmeta" | "so" | "dylib" | "a");
+		paths.retain(|(_, path)| {
+			path.extension()
+				.and_then(|ext| ext.to_str())
+				.is_some_and(loadable)
+		});
+		retain_search_path_entries(paths, links);
+	})
+	.await
+	.map_err(|error| tg::error!(!error, path = %p.display(), "failed to read the search path"))?;
+	let entries = checkin_entries(entries).await?;
 	let directory = tg::directory::Builder::with_entries(entries).build();
 	Ok(tg::Artifact::Directory(directory))
 }
@@ -1348,31 +1335,26 @@ async fn rewrite_extern(value: &str) -> tg::Result<tg::Value> {
 	let stem = file_path
 		.file_stem()
 		.and_then(|s| s.to_str())
-		.ok_or_else(|| tg::error!("--extern path has no stem: {path}"))?;
+		.ok_or_else(|| tg::error!("--extern path has no stem: {path}"))?
+		.to_owned();
 
-	let mut paths: Vec<(String, PathBuf)> = Vec::new();
-	let mut dir_iter = tokio::fs::read_dir(parent).await.map_err(|error| {
-		tg::error!("failed to scan extern parent {}: {error}", parent.display())
-	})?;
-	while let Some(entry) = dir_iter
-		.next_entry()
-		.await
-		.map_err(|error| tg::error!("failed to iterate {}: {error}", parent.display()))?
-	{
-		let sibling = entry.file_name();
-		let Some(sibling_str) = sibling.to_str() else {
-			continue;
-		};
-		let sibling_stem = Path::new(sibling_str)
-			.file_stem()
-			.and_then(|s| s.to_str())
-			.unwrap_or(sibling_str);
-		if sibling_stem != stem || !is_extern_sibling(&filename, sibling_str) {
-			continue;
+	let entries = read_entries(parent, {
+		let filename = filename.clone();
+		move |paths| {
+			paths.retain(|(sibling, _)| {
+				let sibling_stem = Path::new(sibling)
+					.file_stem()
+					.and_then(|s| s.to_str())
+					.unwrap_or(sibling);
+				sibling_stem == stem && is_extern_sibling(&filename, sibling)
+			});
 		}
-		paths.push((sibling_str.to_owned(), entry.path()));
-	}
-	let entries = checkin_entries(paths).await?;
+	})
+	.await
+	.map_err(
+		|error| tg::error!(!error, path = %parent.display(), "failed to scan the extern's parent"),
+	)?;
+	let entries = checkin_entries(entries).await?;
 
 	let wrapper = tg::Directory::with_entries(entries);
 	let template = tg::Template::with_components([
@@ -1406,22 +1388,64 @@ fn is_extern_sibling(filename: &str, sibling: &str) -> bool {
 	!metadata || sibling == filename
 }
 
-// Check in each path concurrently, and return the artifacts by name.
+// Read the names and paths of the entries of a directory that `select` keeps, with the artifact that an earlier compilation recorded for each, on a blocking thread, so that the directories of a compilation's arguments are read concurrently. Leave out an entry whose name is not UTF-8.
+async fn read_entries(
+	directory: &Path,
+	select: impl FnOnce(&mut Vec<(String, PathBuf)>) + Send + 'static,
+) -> tg::Result<Vec<(String, PathBuf, Option<tg::Artifact>)>> {
+	// Bound the number of directories that are read at once, so that a compilation with many search paths does not start a thread for each.
+	static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+	let _permit = PERMITS
+		.acquire()
+		.await
+		.map_err(|error| tg::error!(!error, "failed to acquire a permit to read a directory"))?;
+
+	let directory = directory.to_owned();
+	let fresh = cache::fresh();
+	tokio::task::spawn_blocking(move || {
+		let mut paths = Vec::new();
+		let entries = std::fs::read_dir(&directory)
+			.map_err(|error| tg::error!(!error, "failed to read the directory"))?;
+		for entry in entries {
+			let entry = entry.map_err(|error| tg::error!(!error, "failed to read an entry"))?;
+			let Ok(name) = entry.file_name().into_string() else {
+				continue;
+			};
+			paths.push((name, entry.path()));
+		}
+		select(&mut paths);
+
+		// Get the artifact that an earlier compilation recorded for each file, unless the invocation checks in every path again.
+		let entries = paths
+			.into_iter()
+			.map(|(name, path)| {
+				let artifact = if fresh { None } else { record::read(&path) };
+				(name, path, artifact)
+			})
+			.collect();
+
+		Ok(entries)
+	})
+	.await
+	.map_err(|error| tg::error!(!error, "the directory task panicked"))?
+}
+
+// Check in each path that has no recorded artifact concurrently, and return the artifacts by name.
 async fn checkin_entries(
-	paths: Vec<(String, PathBuf)>,
+	entries: Vec<(String, PathBuf, Option<tg::Artifact>)>,
 ) -> tg::Result<BTreeMap<String, tg::Artifact>> {
-	let entries = future::try_join_all(paths.into_iter().map(|(name, path)| async move {
-		// Use the artifact that an earlier compilation recorded for the file, unless the invocation checks in every path again, and check the file in otherwise.
-		let recorded = (!cache::fresh()).then(|| record::read(&path)).flatten();
-		let artifact = match recorded {
-			Some(artifact) => {
-				cache::set_used();
-				artifact
-			},
-			None => tg::Artifact::with_referent(checkin(&path).await?.artifact),
-		};
-		Ok::<_, tg::Error>((name, artifact))
-	}))
+	let entries = future::try_join_all(entries.into_iter().map(
+		|(name, path, artifact)| async move {
+			let artifact = match artifact {
+				Some(artifact) => {
+					cache::set_used();
+					artifact
+				},
+				None => tg::Artifact::with_referent(checkin(&path).await?.artifact),
+			};
+			Ok::<_, tg::Error>((name, artifact))
+		},
+	))
 	.await?;
 	Ok(entries.into_iter().collect())
 }
