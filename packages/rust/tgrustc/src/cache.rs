@@ -274,8 +274,18 @@ fn changed_at(metadata: &fs::Metadata) -> Option<SystemTime> {
 	UNIX_EPOCH.checked_add(Duration::new(seconds, nanoseconds))
 }
 
-// Whether every token of an answer is valid for longer than the margin.
+// Whether an answer has a local token for its artifact, without which the server searches its index to authorize the artifact, and every token of the answer is valid for longer than the margin.
 fn is_valid(artifact: &tg::Referent<tg::artifact::Id>, now: SystemTime) -> bool {
+	let resource = tg::Id::from(artifact.node.clone());
+	if !artifact
+		.options
+		.tokens
+		.local_authorization()
+		.iter()
+		.any(|token| token.body.resource == resource)
+	{
+		return false;
+	}
 	let Some(expires_at) = artifact
 		.options
 		.tokens
@@ -284,7 +294,7 @@ fn is_valid(artifact: &tg::Referent<tg::artifact::Id>, now: SystemTime) -> bool 
 		.map(|token| token.body.expires_at)
 		.min()
 	else {
-		return true;
+		return false;
 	};
 	let Some(deadline) = now
 		.checked_add(EXPIRATION_MARGIN)

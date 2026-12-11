@@ -83,7 +83,9 @@ fn a_file_written_in_place_has_no_answer() {
 	let mut entry = cache.entry(&path, false).unwrap();
 	entry.started = settled();
 	let now = SystemTime::now();
-	entry.write_at(&answer(None), now).unwrap();
+	entry
+		.write_at(&answer(Some(SystemTime::now() + hours(24))), now)
+		.unwrap();
 	fs::write(&path, "longer contents").unwrap();
 	let entry = cache.entry(&path, false).unwrap();
 	assert!(entry.read_at(now).is_none());
@@ -98,7 +100,9 @@ fn a_replaced_file_has_no_answer() {
 	let mut entry = cache.entry(&path, false).unwrap();
 	entry.started = settled();
 	let now = SystemTime::now();
-	entry.write_at(&answer(None), now).unwrap();
+	entry
+		.write_at(&answer(Some(SystemTime::now() + hours(24))), now)
+		.unwrap();
 
 	// Replace the file with one of the same size, as a build script does.
 	let replacement = temp.path().join("replacement");
@@ -118,7 +122,9 @@ fn a_file_whose_permissions_changed_has_no_answer() {
 	let mut entry = cache.entry(&path, false).unwrap();
 	entry.started = settled();
 	let now = SystemTime::now();
-	entry.write_at(&answer(None), now).unwrap();
+	entry
+		.write_at(&answer(Some(SystemTime::now() + hours(24))), now)
+		.unwrap();
 	fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
 	let entry = cache.entry(&path, false).unwrap();
 	assert!(entry.read_at(now).is_none());
@@ -132,7 +138,11 @@ fn a_file_that_changed_just_before_its_check_in_is_not_recorded() {
 	let cache = cache(temp.path());
 	let entry = cache.entry(&path, false).unwrap();
 	let now = SystemTime::now();
-	assert!(entry.write_at(&answer(None), now).is_none());
+	assert!(
+		entry
+			.write_at(&answer(Some(SystemTime::now() + hours(24))), now)
+			.is_none()
+	);
 	assert!(cache.entry(&path, false).unwrap().read_at(now).is_none());
 }
 
@@ -145,7 +155,14 @@ fn a_file_that_changed_during_its_check_in_is_not_recorded() {
 	let mut entry = cache.entry(&path, false).unwrap();
 	entry.started = settled();
 	fs::write(&path, "longer contents").unwrap();
-	assert!(entry.write_at(&answer(None), SystemTime::now()).is_none());
+	assert!(
+		entry
+			.write_at(
+				&answer(Some(SystemTime::now() + hours(24))),
+				SystemTime::now()
+			)
+			.is_none()
+	);
 }
 
 #[test]
@@ -190,6 +207,19 @@ fn an_answer_whose_tokens_expire_soon_is_not_recorded() {
 }
 
 #[test]
+fn an_answer_without_a_token_for_its_artifact_is_not_recorded() {
+	let temp = tempfile::tempdir().unwrap();
+	let path = temp.path().join("libfoo.a");
+	fs::write(&path, "contents").unwrap();
+	let cache = cache(temp.path());
+	let mut entry = cache.entry(&path, false).unwrap();
+	entry.started = settled();
+	let now = SystemTime::now();
+	assert!(entry.write_at(&answer(None), now).is_none());
+	assert_eq!(entry.read_at(now), None);
+}
+
+#[test]
 fn another_server_has_no_answer() {
 	let temp = tempfile::tempdir().unwrap();
 	let path = temp.path().join("store/dir_01abc");
@@ -197,7 +227,7 @@ fn another_server_has_no_answer() {
 	cache(temp.path())
 		.entry(&path, true)
 		.unwrap()
-		.write_at(&answer(None), now)
+		.write_at(&answer(Some(SystemTime::now() + hours(24))), now)
 		.unwrap();
 	let other = Cache::new(
 		temp.path().join("checkins"),
@@ -216,7 +246,7 @@ fn a_file_and_a_store_path_do_not_share_an_answer() {
 	cache
 		.entry(&path, true)
 		.unwrap()
-		.write_at(&answer(None), now)
+		.write_at(&answer(Some(SystemTime::now() + hours(24))), now)
 		.unwrap();
 	assert!(cache.entry(&path, false).unwrap().read_at(now).is_none());
 }
