@@ -78,6 +78,9 @@ export type Arg = CommonArg & {
 	/** Experimental. Include Cargo's target directory in the output as `target`, without the data of incremental compilation, so that a later build can start from it with `warmTargetDir`. The directory records the source and the environment of the build. The build compiles a copy of the source, as `buildInTree` does. Default: false. */
 	keepTargetDir?: boolean;
 
+	/** The sandbox memory bounds in bytes. A number sets the maximum. Defaults to a 4 GiB maximum. */
+	memory?: number | tg.Sandbox.Resource | null;
+
 	/** Should this build have network access? Must set a checksum to enable. Default: false. */
 	network?: boolean;
 
@@ -525,6 +528,7 @@ export async function build(
 		host,
 		keepTargetDir = false,
 		manifestSubdir,
+		memory = { max: 4 * 1024 ** 3 },
 		network = false,
 		packages = [],
 		parallelJobs,
@@ -1055,7 +1059,8 @@ fi`
 	let builder = std.build`${buildScript}`
 		.checksum(checksum ?? null)
 		.network(network)
-		.env(env);
+		.env(env)
+		.sandbox({ memory });
 	if (processName !== undefined) {
 		builder = builder.named(processName);
 	}
