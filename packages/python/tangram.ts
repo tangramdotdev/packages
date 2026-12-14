@@ -13,6 +13,7 @@ import * as zlib from "zlib-ng" with { source: "../zlib-ng.tg.ts" };
 import * as zstd from "zstd" with { source: "../zstd.tg.ts" };
 
 import * as requirements from "./requirements.tg.ts";
+import getpathPatch from "./getpath-skip-executable-pth.patch" with { type: "file" };
 export { requirements };
 
 /** Version metadata for each supported Python version. */
@@ -64,10 +65,12 @@ export async function source(
 	const extension = ".tar.xz";
 	const base = `https://www.python.org/ftp/python/${version}`;
 	const name = "Python";
+	// Patch getpath to skip an executable `._pth` candidate, because the store resolves `<id>._pth` to the interpreter itself when Python runs from a path such as `fil_<id>`.
 	return await std.download
 		.extractArchive({ checksum, base, name, version, extension })
 		.then(tg.Directory.expect)
-		.then(std.directory.unwrap);
+		.then(std.directory.unwrap)
+		.then((source) => std.patch(source, getpathPatch));
 }
 
 export function deps() {
