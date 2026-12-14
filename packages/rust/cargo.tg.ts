@@ -208,27 +208,6 @@ async function requireSource(
 	return { source, ...rest, ...std.args.optional("env", buildEnv) };
 }
 
-/** Resolve deps configuration to env, merging with any existing env arg. */
-async function resolveDepsEnv(
-	resolved: CommonArg & { build: string; host: string },
-) {
-	const depsConfig = await std.deps.resolveConfig(resolved.deps);
-	if (!depsConfig) return resolved.env;
-	return std.deps.env(depsConfig, {
-		build: resolved.build,
-		host: resolved.host,
-		...std.args.optional("env", resolved.env),
-		...std.args.optional("subtreeEnv", resolved.subtreeEnv),
-		...(resolved.sdk !== undefined ? { sdk: resolved.sdk } : {}),
-		...(resolved.dependencies !== undefined
-			? { dependencies: resolved.dependencies }
-			: {}),
-		...(resolved.subtreeSdk !== undefined
-			? { subtreeSdk: resolved.subtreeSdk }
-			: {}),
-	});
-}
-
 /** Create a command to run Cargo on the host. The command uses the host's default target directory and enables the rustc proxy unless overridden. */
 export async function run(...args: tg.Args<RunArg>): Promise<tg.Command> {
 	const resolved = await runArg(...args);
@@ -342,10 +321,6 @@ VENDORCFG`;
 
 	exported.push(...Object.keys(exports));
 
-	// Give the build scripts that Cargo runs on the host a fixed source date, unless the caller sets one, so that a C compiler expands `__DATE__` and `__TIME__` to the same text in every build. A library that a build script compiles, such as mimalloc, otherwise differs between builds, and so does the key of each compilation that links it.
-	const sourceDateSetup = `export SOURCE_DATE_EPOCH="\${SOURCE_DATE_EPOCH:-${sourceDateEpoch}}"`;
-	exported.push("SOURCE_DATE_EPOCH");
-
 	// Lets the proxy detect workspace members and route them to passthrough;
 	// cargo sets cwd per-crate so current_dir alone is insufficient.
 	let passthroughSetup = "";
@@ -405,14 +380,16 @@ export TGRUSTC_SOURCE_DIR="$PWD"`;
 		: `exec cargo "$@"`;
 
 	// Apply only the requested dependencies and environment. The proxy adds the SDK to PATH inside its sandboxes.
-	const { commandEnv, envSetup, names, launchers } = await hostEnv(resolved);
-	exported.push(...names);
+	const launchers = await hostEnv(resolved, exported);
+
+	// Give the build scripts that Cargo runs on the host a fixed source date, unless the caller sets one, so that a C compiler expands `__DATE__` and `__TIME__` to the same text in every build. A library that a build script compiles, such as mimalloc, otherwise differs between builds, and so does the key of each compilation that links it.
+	const sourceDateSetup = exported.includes("SOURCE_DATE_EPOCH")
+		? ""
+		: `export SOURCE_DATE_EPOCH="\${SOURCE_DATE_EPOCH:-${sourceDateEpoch}}"`;
+	exported.push("SOURCE_DATE_EPOCH");
 
 	// Leave out of `exported` the variables that `pre` exports, because `pre` is arbitrary shell. The proxy takes a variable that `pre` exports with the caller's value for the caller's, and leaves it out of each compilation that does not name it in its dependency information.
 	const preSetup = pre ? await tg`${pre}` : "";
-	const exportsBlock = Object.entries(exports)
-		.map(([name, value]) => `export ${name}=${shellQuote(value)}`)
-		.join("\n");
 	// When TGRUSTC_CARGO_RUN_ENV_LOG is set, dump the post-setup environment
 	// to that path. Set the variable to the same value across two `tg run`
 	// invocations to capture both for diffing — each run uses a suffix of
@@ -441,9 +418,7 @@ fi
 	const script = tg`#!/usr/bin/env bash
 set -euo pipefail
 ${proxyDir !== undefined ? await callerEnvScript(proxyDir, exported) : ""}
-${exportsBlock}
 ${sourceDateSetup}
-${envSetup}
 ${vendorSetup}
 ${proxySetup}
 ${passthroughSetup}
@@ -452,122 +427,44 @@ ${envCapture}
 ${execLine}
 `;
 
-	// Each wrapped env applies one argument's changes to names that Bash cannot assign, then executes the next program.
+	// The command supplies the defaults before the wrappers apply the caller's mutations.
 	const [executable, ...rest] = launchers;
 	return tg.command({
 		args: [...rest, ...(executable ? ["/bin/bash"] : []), "-c", script, "--"],
-		env: commandEnv,
+		env: exports,
 		executable: executable ?? { path: "/bin/bash" },
 	});
 }
 
-/** Build the shell assignments that depend on the caller's environment, keeping the order of the arguments. */
-async function hostEnv({ env, ...context }: ResolvedRunArg) {
-	const deps = context.deps
-		? await std.deps.artifacts(context.deps, context)
-		: {};
-	const args = [...Object.values(deps), env].flat();
-	const commandEnv: Record<string, tg.Template.Arg> = {};
-	const lines: Array<tg.Unresolved<tg.Template.Arg>> = [];
-	const names = new Set<string>();
+/** Apply the dependencies and then each environment to the values inherited at execution time. */
+async function hostEnv(
+	{ env, ...context }: ResolvedRunArg,
+	exported: Array<string>,
+) {
 	const launchers: Array<tg.File> = [];
+	const gnuEnv = tg.build(std.buildGnuEnv);
+	const args = [env].flat();
+	if (context.deps) {
+		const deps = await std.deps.artifacts(context.deps, context);
+		const artifacts = Object.values(deps).filter((dep) => dep !== undefined);
+		args.unshift(await std.env.compose(...artifacts));
+	}
 	for (const arg of args) {
 		if (arg == null) continue;
+		const changes = tg.Value.isMap(arg) ? arg : await std.env.compose(arg);
+		const names = Object.keys(changes);
+		if (names.length === 0) continue;
+		exported.push(...names);
 
-		// A merge retains the unset mutations that composing an object against an empty environment would remove.
-		const env = await std.env.compose(
-			arg instanceof tg.Command ||
-				arg instanceof tg.Mutation ||
-				tg.Artifact.is(arg)
-				? arg
-				: tg.Mutation.merge(arg),
+		// Pass removals to GNU env because the wrapper omits unset variables when composing its environment.
+		const unset = Object.entries(changes).flatMap(([name, value]) =>
+			value instanceof tg.Mutation && value.inner.kind === "unset"
+				? ["-u", name]
+				: [],
 		);
-		const wrapperEnv: std.env.EnvObject = {};
-		const unset: Array<string> = [];
-		for (const [key, value] of Object.entries(env)) {
-			const first = !names.has(key);
-			names.add(key);
-			const mutation =
-				value instanceof tg.Mutation
-					? value.inner
-					: { kind: "set" as const, value };
-			if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-				// Give a plain assignment to the command directly. Use env for changes to names that Bash cannot export, such as CFLAGS_aarch64-unknown-linux-gnu.
-				if (first && mutation.kind === "set") {
-					commandEnv[key] = mutation.value;
-				} else if (mutation.kind === "unset") {
-					unset.push("-u", key);
-				} else {
-					wrapperEnv[key] = value;
-				}
-				continue;
-			}
-			switch (mutation.kind) {
-				case "unset":
-					lines.push(`unset ${key}`);
-					break;
-				case "set":
-					lines.push(tg`export ${key}=${quoteTemplate(mutation.value)}`);
-					break;
-				case "set_if_unset": {
-					const present = `\${${key}+x}`;
-					lines.push(
-						tg`if [[ -z "${present}" ]]; then export ${key}=${quoteTemplate(mutation.value)}; fi`,
-					);
-					break;
-				}
-				case "prefix":
-				case "suffix": {
-					const text = quoteTemplate(mutation.template);
-					const separator = shellQuote(
-						mutation.template.components.length
-							? (mutation.separator ?? "")
-							: "",
-					);
-					const original = `"\${${key}:-}"`;
-					const join = `\${${key}:+${separator}}`;
-					lines.push(
-						mutation.kind === "prefix"
-							? tg`export ${key}=${text}${join}${original}`
-							: tg`export ${key}=${original}${join}${text}`,
-					);
-					break;
-				}
-				default:
-					throw new Error(
-						`unsupported environment mutation ${mutation.kind} for ${key}`,
-					);
-			}
-		}
-		if (unset.length > 0 || Object.keys(wrapperEnv).length > 0) {
-			launchers.push(
-				await std.wrap(tg.build(std.buildGnuEnv), {
-					args: unset,
-					env: wrapperEnv,
-				}),
-			);
-		}
+		launchers.push(await std.wrap(gnuEnv, { args: unset, env: changes }));
 	}
-	return {
-		commandEnv,
-		envSetup: tg.Template.join("\n", ...lines),
-		names,
-		launchers,
-	};
-}
-
-/** Quote a template as a single shell word while preserving its artifact references. */
-async function quoteTemplate(value: tg.Template.Arg) {
-	const template = await tg.template(value);
-	return tg.template(
-		"'",
-		...template.components.map((component) =>
-			typeof component === "string"
-				? component.replaceAll("'", "'\\''")
-				: component,
-		),
-		"'",
-	);
+	return launchers;
 }
 
 /** The value of `SOURCE_DATE_EPOCH` in a host build whose caller sets none, which is the value in every std shell: midnight UTC on January 1, 2000, in seconds. */
@@ -610,7 +507,9 @@ export async function build(
 		);
 	}
 	const resolved = await requireSource(merged);
-	const depsEnv = await resolveDepsEnv(resolved);
+	const depsEnv = resolved.deps
+		? await std.deps.env(resolved.deps, resolved)
+		: resolved.env;
 
 	const {
 		buildInTree = false,
@@ -1822,6 +1721,25 @@ export async function testUnwrappedHost() {
 	return output;
 }
 
+/** Prepare a host command for a test sandbox that supplies its own Bash in place of /bin/bash. */
+export async function hostInvocation(command: tg.Command) {
+	const args = await command.args;
+	const script = tg.Template.expect(args.at(-2)?.value);
+	const variables = Object.entries(await command.env).map(
+		([name, { value }]) =>
+			tg`"${name}=${typeof value === "string" ? value : tg.Template.expect(value)}"`,
+	);
+	const executable = (await command.executable).artifact;
+	const wrappers = [executable, ...args.map(({ value }) => value)].filter(
+		(value) => value instanceof tg.File,
+	);
+	return {
+		script,
+		variables: tg.Template.join(" ", ...variables),
+		wrappers: tg.Template.join(" ", ...wrappers),
+	};
+}
+
 /** Run a workspace build script with the host toolchain and the requested changes to the caller's environment. */
 export async function testHostEnv() {
 	const source = await tests.get("hello-codegen").then(tg.Directory.expect);
@@ -1846,7 +1764,7 @@ export async function testHostEnv() {
 				EXISTING: tg.Mutation.setIfUnset("default"),
 				LITERAL: literal,
 				ORDER: tg.Mutation.prefix("first", ":"),
-				REMOVED: tg.Mutation.unset(),
+				SOURCE_DATE_EPOCH: tg.Mutation.unset(),
 			},
 			source,
 		},
@@ -1863,7 +1781,7 @@ export async function testHostEnv() {
 				test "$EMPTY" = ""
 				test "$EXISTING" = caller
 				test "$LITERAL" = "$EXPECTED_LITERAL"
-				test -z "\${REMOVED+x}"
+				test -z "\${SOURCE_DATE_EPOCH+x}"
 				test "$RUSTFLAGS" = "--cfg before --cfg after"
 				test "$(cargo-env-tool)" = dependency
 				test "$PATH" = "$TOOLS/bin:$CALLER_PATH:/extra"
@@ -1872,8 +1790,7 @@ export async function testHostEnv() {
 				test "$(command -v cc)" = "$CALLER_CC"`,
 		},
 	);
-	const launcher = tg.File.expect((await command.executable).artifact);
-	const script = tg.Template.expect((await command.args).at(-2)?.value);
+	const { script, variables, wrappers } = await hostInvocation(command);
 	const output = await std.build`
 		cp -R ${source} work
 		chmod -R u+w work
@@ -1882,7 +1799,7 @@ export async function testHostEnv() {
 		export CALLER_PATH="$PATH" CALLER_LIBS="\${LIBRARY_PATH:-/caller}" CALLER_CC="$(command -v cc)"
 		export LIBRARY_PATH="$CALLER_LIBS"
 		unset DEFAULT CPATH
-		env CFLAGS_aarch64-unknown-linux-gnu=-O2 REMOVE-ME=caller EMPTY="" EXISTING=caller REMOVED=caller ORDER=middle RUSTFLAGS="--cfg before" ${launcher} bash -c "$SCRIPT" -- build --offline
+		env CFLAGS_aarch64-unknown-linux-gnu=-O2 REMOVE-ME=caller EMPTY="" EXISTING=caller SOURCE_DATE_EPOCH=123 ORDER=middle RUSTFLAGS="--cfg before" ${variables} ${wrappers} bash -c "$SCRIPT" -- build --offline
 		./target/debug/hello-codegen > ${tg.output}
 	`
 		.env(self(), std.sdk(), {
@@ -1914,30 +1831,8 @@ export async function testHostScriptQuoting() {
 		}),
 	);
 
-	// Give each script the command's environment as the arguments of `env`.
-	const invocation = async (command: tg.Command) => {
-		const script = tg.Template.expect((await command.args)[1]?.value);
-		const variables = Object.entries(await command.env).map(
-			([name, { value }]) =>
-				tg`"${name}=${typeof value === "string" ? value : tg.Template.expect(value)}"`,
-		);
-		return { script, variables: tg.Template.join(" ", ...variables) };
-	};
-	const runInvocation = await invocation(runCommand);
-	const unwrappedInvocation = await invocation(unwrappedCommand);
-
-	// Each command's environment sets the declared variables whose names the shell cannot export.
-	for (const command of [runCommand, unwrappedCommand]) {
-		const commandEnv = await command.env;
-		for (const name of ["CC_aarch64-unknown-linux-gnu", "OWNER'S_SETTING"]) {
-			const value = commandEnv[name]?.value;
-			const text =
-				typeof value === "string"
-					? value
-					: tg.Template.expect(value).components.join("");
-			tg.assert(text === "declared", `unexpected value of ${name}: ${text}`);
-		}
-	}
+	const runInvocation = await hostInvocation(runCommand);
+	const unwrappedInvocation = await hostInvocation(unwrappedCommand);
 
 	// Read the environment that Cargo receives with the build machine's `env` on macOS, because the wrapped `env` of the sandbox's utilities leaves out a variable whose name holds a single quote.
 	const darwin = std.triple.os(std.triple.host()) === "darwin";
@@ -1957,7 +1852,7 @@ export async function testHostScriptQuoting() {
 		printf '%s\n' "#!$(command -v bash)" "${printer} | grep -E '$declared' | sort" 'echo "record=\${TGRUSTC_CALLER_ENV:+set}"' 'printf "%s\\n" "\${TGRUSTC_CALLER_ENV:-}" | tr " " "\\n" | grep -cE "^(CC_aarch64-unknown-linux-gnu|OWNER.S_SETTING|OTHER_SETTING)=" | sed "s/^/declared in the record=/"' > ../bin/cargo
 		chmod +x ../bin/cargo
 		set -- "CC_aarch64-unknown-linux-gnu=caller" "OWNER'S_SETTING=caller" OTHER_SETTING=caller
-		env "$@" ${runInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" bash -c "$RUN_SCRIPT" -- build > "${tg.output}/run.txt"
+		env "$@" ${runInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" ${runInvocation.wrappers} bash -c "$RUN_SCRIPT" -- build > "${tg.output}/run.txt"
 		env "$@" ${unwrappedInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" bash -c "$UNWRAPPED_SCRIPT" -- > "${tg.output}/unwrapped.txt"
 	`
 		.env({
@@ -1992,18 +1887,10 @@ export async function testUnwrappedHostTargets() {
 			? `${arch}-unknown-linux-gnu`
 			: `${arch}-apple-darwin`;
 
-	// Run each command's script with its own environment, as the arguments of `env`, because the sandbox has one environment.
-	const invocation = async (target?: string) => {
-		const command = await unwrappedHostCommand("build", target);
-		const script = tg.Template.expect((await command.args)[1]?.value);
-		const variables = Object.entries(await command.env).map(
-			([name, { value }]) =>
-				tg`"${name}=${typeof value === "string" ? value : tg.Template.expect(value)}"`,
-		);
-		return { script, variables: tg.Template.join(" ", ...variables) };
-	};
-	const native = await invocation();
-	const cross = await invocation(crossTarget);
+	const native = await hostInvocation(await unwrappedHostCommand());
+	const cross = await hostInvocation(
+		await unwrappedHostCommand("build", crossTarget),
+	);
 	const source = tests.get("unwrapped-host").then(tg.Directory.expect);
 	const output = await std.build`
 		cp -R ${source} work
