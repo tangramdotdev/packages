@@ -111,11 +111,11 @@ export async function executableTriples(
 	return arches.map((arch) => std.triple.create({ arch, os }));
 }
 
-/** Extract a native executable, validate its system libraries, and remove its artifact dependencies. The executable may also require the libraries that the argument names, which the caller provides where the executable runs. */
-export async function standalone(
+/** Return a native executable without a Tangram wrapper or artifact dependencies. It may link against system libraries and any additional libraries the caller lists in `libraries` and supplies at runtime. */
+export async function unwrapped(
 	file: tg.File,
 	host: string,
-	arg?: Pick<std.sdk.StandaloneArg, "libraries">,
+	arg?: Pick<std.sdk.UnwrappedArg, "libraries">,
 ): Promise<tg.File> {
 	const manifest = await std.wrap.Manifest.read(file);
 	if (manifest !== undefined) {
@@ -126,7 +126,7 @@ export async function standalone(
 			manifest.env,
 			references,
 		);
-		// Allow the gconv modules that the linker sets for a glibc executable, because a standalone executable uses the gconv modules of the system's glibc.
+		// Allow the gconv modules that the linker sets for a glibc executable, because an unwrapped executable uses the gconv modules of the system's glibc.
 		const { GCONV_PATH: gconvPath, ...variables } = env;
 		tg.assert(
 			Object.keys(variables).length === 0 &&
@@ -134,7 +134,7 @@ export async function standalone(
 					(gconvPath instanceof tg.Mutation &&
 						gconvPath.inner.kind === "set_if_unset")) &&
 				(manifest.args?.length ?? 0) === 0,
-			"a standalone executable cannot require wrapper arguments or environment",
+			"an unwrapped executable cannot require wrapper arguments or environment",
 		);
 		const interpreter = await std.wrap.interpreterFromManifestInterpreter(
 			manifest.interpreter,
@@ -144,7 +144,7 @@ export async function standalone(
 			tg.assert(
 				interpreter.kind !== "normal" &&
 					(!("args" in interpreter) || (interpreter.args?.length ?? 0) === 0),
-				"a standalone executable cannot require a custom interpreter or interpreter arguments",
+				"an unwrapped executable cannot require a custom interpreter or interpreter arguments",
 			);
 
 			// Allow Tangram's injection library for the build-time wrapper.
@@ -163,7 +163,7 @@ export async function standalone(
 				tg.assert(
 					match?.[1] !== undefined &&
 						std.sdk.canonicalTriple(match[1]) === std.sdk.canonicalTriple(host),
-					"a standalone executable cannot require a custom preload",
+					"an unwrapped executable cannot require a custom preload",
 				);
 			}
 		}
@@ -176,7 +176,7 @@ export async function standalone(
 				? await executable.resolve()
 				: executable,
 		);
-		return standalone(file, host, arg);
+		return unwrapped(file, host, arg);
 	}
 	const metadata = await executableMetadata(file);
 	const provided = new Set(arg?.libraries ?? []);
@@ -197,7 +197,7 @@ export async function standalone(
 		tg.assert(
 			metadata.interpreter === undefined ||
 				metadata.interpreter === interpreterPath(host),
-			"the standalone executable must use the system dynamic linker",
+			"the unwrapped executable must use the system dynamic linker",
 		);
 		const libraries = new Set([
 			interpreterName(host),
@@ -215,23 +215,23 @@ export async function standalone(
 			(name) => !libraries.has(name) && !provided.has(name),
 		);
 	} else {
-		throw new Error("the standalone output must be a native executable");
+		throw new Error("the unwrapped output must be a native executable");
 	}
 	tg.assert(
 		dependencies.length === 0,
-		`the standalone executable requires non-system libraries: ${dependencies.join(", ")}`,
+		`the unwrapped executable requires non-system libraries: ${dependencies.join(", ")}`,
 	);
 
 	return tg.file({ contents: file.contents, executable: true });
 }
 
-export async function testStandalone() {
+export async function testUnwrapped() {
 	const buildToolchain = await bootstrap.sdk();
 	const host = bootstrap.toolchainTriple(std.triple.host());
 	const os = std.triple.os(host);
 	const source = await tg.directory({
 		"main.c": tg.file(
-			'#include <stdio.h>\nint main(void) { puts("standalone"); return 0; }\n',
+			'#include <stdio.h>\nint main(void) { puts("unwrapped"); return 0; }\n',
 		),
 		"preload.c": tg.file("int custom_preload(void) { return 0; }\n"),
 	});
@@ -246,14 +246,16 @@ export async function testStandalone() {
 	const program = await output.get("program").then(tg.File.expect);
 	const preload = await output.get("preload").then(tg.File.expect);
 	const wrapped = await std.wrap(program, { buildToolchain, host });
-	const exported = await standalone(wrapped, host);
+	const exported = await unwrapped(wrapped, host);
+	tg.assert((await std.wrap.Manifest.read(exported)) === undefined);
+	tg.assert(Object.keys(await exported.dependencies).length === 0);
 	const stdout = await std
 		.build(
 			std.shBootstrap`${std.wrap(exported, { buildToolchain, host })} > ${tg.output}`,
 		)
 		.env(buildToolchain)
 		.then(tg.File.expect);
-	tg.assert((await stdout.text) === "standalone\n");
+	tg.assert((await stdout.text) === "unwrapped\n");
 
 	const cases: Array<[std.wrap.ArgObject, string]> = [
 		[{ args: ["required"] }, "wrapper arguments or environment"],
@@ -281,7 +283,7 @@ export async function testStandalone() {
 		const wrapped = await std.wrap(program, { buildToolchain, host }, arg);
 		let error: unknown;
 		try {
-			await standalone(wrapped, host);
+			await unwrapped(wrapped, host);
 		} catch (caught) {
 			error = caught;
 		}

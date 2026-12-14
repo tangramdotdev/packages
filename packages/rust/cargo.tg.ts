@@ -61,6 +61,9 @@ type CommonArg = {
 	/** Features to enable during the build. */
 	features?: Array<string>;
 
+	/** Export native executables without Tangram wrappers or artifact dependencies. Host builds keep Cargo's outputs in the target directory. Use `std.file.unwrapped` to export those executables. */
+	unwrapped?: boolean | std.sdk.UnwrappedArg;
+
 	/** Whether to use cargo vendor instead of the Tangram-native vendoring. */
 	useCargoVendor?: boolean;
 };
@@ -99,9 +102,6 @@ export type Arg = CommonArg & {
 	/** A name for the build process. */
 	processName?: string;
 
-	/** Produce native executables that use system libraries without a Tangram wrapper. Host builds leave the Cargo outputs in the target directory; use `std.file.standalone` to export an executable. */
-	standalone?: boolean | std.sdk.StandaloneArg;
-
 	/** The cargo subcommand to invoke. May include subcommand-specific arguments, which are placed before the standard ones. Only the build subcommand copies the executables, and the static libraries of `staticlib` crates, into the output. Default: "build". */
 	subcommand?: string;
 
@@ -132,14 +132,11 @@ export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
 
 /** The args for running Cargo on the host, with dependencies compiled through Tangram by default. */
 export type RunArg = CommonArg & {
-	/** Cargo.lock file for vendoring (alternative to providing full source). A standalone build requires the full source instead. */
+	/** Cargo.lock file for vendoring (alternative to providing full source). An unwrapped build requires the full source instead. */
 	cargoLock?: tg.File;
 
-	/** When proxy is true, whether workspace members should be compiled directly via passthrough. A standalone build compiles workspace members through the proxy and does not support passthrough. Default: true. */
+	/** When proxy is true, whether workspace members should be compiled directly via passthrough. An unwrapped build compiles workspace members through the proxy and does not support passthrough. Default: true. */
 	passthrough?: boolean;
-
-	/** Build with the standalone toolchain and compiler cache while retaining Cargo's target directory. */
-	standalone?: boolean | std.sdk.StandaloneArg;
 
 	/** The target directory, which is outside of Tangram. `true` uses the directory that the host's Cargo would choose, and a path uses that directory. Default: true. */
 	targetDir?: true | string;
@@ -227,7 +224,7 @@ async function resolveDepsEnv(
 /** Create a command to run Cargo on the host. The command uses the host's default target directory and enables the rustc proxy unless overridden. */
 export async function run(...args: tg.Args<RunArg>): Promise<tg.Command> {
 	const resolved = await runArg(...args);
-	if (resolved.standalone) {
+	if (resolved.unwrapped) {
 		const output = await build({
 			...resolved,
 			targetDir: resolved.targetDir ?? true,
@@ -501,17 +498,17 @@ export async function build(
 	const merged = await mergeArgs(...args);
 	const { targetDir } = merged;
 	const runOnHost = targetDir === true || typeof targetDir === "string";
-	if (runOnHost && !merged.standalone) {
+	if (runOnHost && !merged.unwrapped) {
 		return runCommand({ ...merged, targetDir });
 	}
 	if (runOnHost) {
 		tg.assert(
 			merged.cargoLock === undefined,
-			"a standalone host build does not support the cargoLock argument",
+			"an unwrapped host build does not support the cargoLock argument",
 		);
 		tg.assert(
 			!merged.passthrough,
-			"a standalone host build does not support passthrough",
+			"an unwrapped host build does not support passthrough",
 		);
 	}
 	const resolved = requireSource(merged);
@@ -540,11 +537,11 @@ export async function build(
 		proxy = runOnHost,
 		sdk: sdk_ = {},
 		source,
-		standalone = false,
 		subcommand = "build",
 		target: target_,
 		timings = false,
 		trackedEnv = [],
+		unwrapped = false,
 		useCargoVendor = false,
 		verbose = false,
 		warmTargetDir,
@@ -568,14 +565,14 @@ export async function build(
 		!runOnHost || !warm,
 		"a host build keeps its target directory outside of Tangram",
 	);
-	if (linuxToDarwin && !standalone) {
+	if (linuxToDarwin && !unwrapped) {
 		throw new Error(
-			"a build for a macOS target on a Linux build machine must be standalone, because wrapping Mach-O outputs on a Linux build machine is not supported",
+			"a build for a macOS target on a Linux build machine must be unwrapped, because wrapping Mach-O outputs on a Linux build machine is not supported",
 		);
 	}
-	const standaloneOptions = standalone
-		? await std.sdk.standalone({
-				...(typeof standalone === "object" ? standalone : {}),
+	const unwrappedOptions = unwrapped
+		? await std.sdk.unwrapped({
+				...(typeof unwrapped === "object" ? unwrapped : {}),
 				host: rustHost,
 				target,
 			})
@@ -607,7 +604,7 @@ export async function build(
 	) {
 		sdkArgs.push({ toolchain: "gnu" });
 	}
-	if (standalone) {
+	if (unwrapped) {
 		sdkArgs.push({ embedWrapper: false, proxyLinker: true });
 	}
 
@@ -728,7 +725,7 @@ directory = "${vendoredDir}"`;
 	const prepareBuildDir = runOnHost
 		? tg`cargo_build_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"build_directory":"\\([^"]*\\)".*/\\1/p')"
 if [ -n "$cargo_build_dir" ]; then
-	printf '\\n[build]\\nbuild-dir = "%s/standalone/%s"\\n' "$cargo_build_dir" "$RUST_TARGET" >> "$cargo_config_path"
+	printf '\\n[build]\\nbuild-dir = "%s/unwrapped/%s"\\n' "$cargo_build_dir" "$RUST_TARGET" >> "$cargo_config_path"
 fi`
 		: null;
 
@@ -916,7 +913,7 @@ fi`
 	}
 
 	let env = await std.env.arg(...envs, env_ ?? null);
-	if (standaloneOptions) {
+	if (unwrappedOptions) {
 		// Find the target's GCC runtime libraries in a cross SDK, because the wrapped compiler cannot find them relative to its own path.
 		const runtimeLibraryPaths: Array<tg.Directory> = [];
 		if (crossCompiling && !linuxToDarwin) {
@@ -939,17 +936,14 @@ fi`
 					await sdk.get(`bin/${targetLinkerName}`).then(tg.File.expect),
 					{
 						args: [
-							...standaloneOptions.args,
-							...standaloneOptions.libraryPaths.map((path) => tg`-L${path}`),
+							...unwrappedOptions.args,
+							...unwrappedOptions.libraryPaths.map((path) => tg`-L${path}`),
 							...runtimeLibraryPaths.map((path) => tg`-L${path}`),
 						],
 					},
 				);
 		// Compile C and C++ against the deployment libc's headers, as the cc crate and build scripts that run a compiler read these flags. A cross build sets only the target's flags, so that C compiled for the build machine keeps its own headers.
-		const compileFlags = tg.Template.join(
-			" ",
-			...standaloneOptions.compileArgs,
-		);
+		const compileFlags = tg.Template.join(" ", ...unwrappedOptions.compileArgs);
 		const flagSuffix = crossCompiling ? `_${tripleToEnvVar(target)}` : "";
 		const linkerEnv =
 			linker === undefined
@@ -1073,11 +1067,11 @@ fi`
 		const resolved =
 			artifact instanceof tg.Symlink ? await artifact.resolve() : artifact;
 		if (resolved instanceof tg.File && (await resolved.executable)) {
-			bins[name] = standalone
-				? await std.file.standalone(
+			bins[name] = unwrapped
+				? await std.file.unwrapped(
 						resolved,
 						target,
-						typeof standalone === "object" ? standalone : undefined,
+						typeof unwrapped === "object" ? unwrapped : undefined,
 					)
 				: resolved;
 		}
@@ -1506,14 +1500,14 @@ export async function test() {
 	tests.push(testInTreeOutsideImport());
 	tests.push(testInTreeSiblingFile());
 	tests.push(testNestedCargoOffline());
-	tests.push(testStandalone());
-	tests.push(testStandaloneProxy());
-	tests.push(testStandaloneHost());
+	tests.push(testUnwrapped());
+	tests.push(testUnwrappedProxy());
+	tests.push(testUnwrappedHost());
 	tests.push(testHostScriptQuoting());
-	tests.push(testStandaloneHostTargets());
-	tests.push(testStandaloneBuildScript());
-	tests.push(testStandaloneCross());
-	tests.push(testStandaloneCrossProxy());
+	tests.push(testUnwrappedHostTargets());
+	tests.push(testUnwrappedBuildScript());
+	tests.push(testUnwrappedCross());
+	tests.push(testUnwrappedCrossProxy());
 	tests.push(testStaticLibrary());
 	tests.push(testTestSubcommand());
 	tests.push(testUnproxiedWorkspace());
@@ -1525,7 +1519,7 @@ export async function test() {
 	return true;
 }
 
-export async function testStandalone(arg?: { proxy?: boolean }) {
+export async function testUnwrapped(arg?: { proxy?: boolean }) {
 	const fixture = await tests.get("hello-file-dep").then(tg.Directory.expect);
 	const config = await fixture.get("data/config.txt").then(tg.File.expect);
 	const outputs: Record<string, tg.Directory> = {};
@@ -1542,10 +1536,10 @@ export async function testStandalone(arg?: { proxy?: boolean }) {
 			".cargo/config.toml": tg.file(
 				fromEnv
 					? '[build]\nrustflags = ["--cfg=ignored_config"]\n'
-					: `[${key}]\nrustflags = ["--cfg=standalone_test"]\n`,
+					: `[${key}]\nrustflags = ["--cfg=unwrapped_test"]\n`,
 			),
 			"src/main.rs": tg.file`
-				#[cfg(not(standalone_test))]
+				#[cfg(not(unwrapped_test))]
 				compile_error!("the caller's Rust flags must be preserved");
 				fn main() {
 					print!("{}", include_str!(concat!(env!("OUT_DIR"), "/config_embedded.txt")));
@@ -1554,16 +1548,18 @@ export async function testStandalone(arg?: { proxy?: boolean }) {
 		});
 		const arg = {
 			channel: "stable",
-			env: fromEnv ? { [key]: "--cfg=standalone_test" } : {},
+			env: fromEnv ? { [key]: "--cfg=unwrapped_test" } : {},
 			proxy,
 			source,
-			standalone: { glibcVersion: "2.39" as const },
+			unwrapped: { glibcVersion: "2.39" as const },
 		};
 		const output = await build(arg);
 		outputs[key] = output;
 		const executable = await output
 			.get("bin/hello-file-dep")
 			.then(tg.File.expect);
+		tg.assert((await std.wrap.Manifest.read(executable)) === undefined);
+		tg.assert(Object.keys(await executable.dependencies).length === 0);
 		const stdout = await $`${std.wrap(executable)} > ${tg.output}`.then(
 			tg.File.expect,
 		);
@@ -1573,30 +1569,30 @@ export async function testStandalone(arg?: { proxy?: boolean }) {
 	return tg.directory(outputs);
 }
 
-export async function testStandaloneProxy() {
-	return testStandalone({ proxy: true });
+export async function testUnwrappedProxy() {
+	return testUnwrapped({ proxy: true });
 }
 
-/** A command that runs a Cargo subcommand for a standalone host build of a workspace, which the test runs repeatedly. */
-export async function standaloneHostCommand(
+/** A command that runs a Cargo subcommand for an unwrapped host build of a workspace, which the test runs repeatedly. */
+export async function unwrappedHostCommand(
 	subcommand = "build",
 	target?: string,
 ) {
 	const command = await build({
 		channel: "stable",
 		profile: "dev",
-		source: tests.get("standalone-host").then(tg.Directory.expect),
-		standalone: { glibcVersion: "2.39" },
+		source: tests.get("unwrapped-host").then(tg.Directory.expect),
 		subcommand,
 		...std.args.optional("target", target),
 		targetDir: true,
+		unwrapped: { glibcVersion: "2.39" },
 	});
 	return tg.Command.expect(command);
 }
 
-/** A standalone host build reuses its target directory. Cargo considers every unit fresh when nothing changed, rebuilds what a change affects, and compiles nothing and runs no build script again in another target directory, also when the caller's variables and the host entries of its `PATH` change. A build script sees a variable of the caller's shell only if it reports reading it. A test runs the current build of an executable. */
-export async function testStandaloneHost() {
-	const command = await standaloneHostCommand();
+/** An unwrapped host build reuses its target directory. Cargo considers every unit fresh when nothing changed, rebuilds what a change affects, and compiles nothing and runs no build script again in another target directory, also when the caller's variables and the host entries of its `PATH` change. A build script sees a variable of the caller's shell only if it reports reading it. A test runs the current build of an executable. */
+export async function testUnwrappedHost() {
+	const command = await unwrappedHostCommand();
 	const args = await command.args;
 	const env = Object.fromEntries(
 		Object.entries(await command.env).map(([name, { value }]) => [
@@ -1605,9 +1601,9 @@ export async function testStandaloneHost() {
 		]),
 	);
 	const script = tg.Template.expect(args[1]?.value);
-	const testArgs = await (await standaloneHostCommand("test")).args;
+	const testArgs = await (await unwrappedHostCommand("test")).args;
 	const testScript = tg.Template.expect(testArgs[1]?.value);
-	const source = tests.get("standalone-host").then(tg.Directory.expect);
+	const source = tests.get("unwrapped-host").then(tg.Directory.expect);
 	const target = rustTriple(std.triple.host());
 	const output = await std.build`
 		cp -R ${source} work
@@ -1729,20 +1725,20 @@ export async function testStandaloneHost() {
 
 /** The scripts of host builds stay valid shell when a declared variable's name is not a shell variable's, such as a name with a hyphen or a single quote, which a shell cannot export. Each declared variable reaches Cargo with its declared value over a conflicting value in the caller's environment, when the caller's environment and then the command's are given to the script, as `tg run` gives them, and the record of the caller's environment leaves the declared variables out. */
 export async function testHostScriptQuoting() {
-	const source = tests.get("standalone-host").then(tg.Directory.expect);
+	const source = tests.get("unwrapped-host").then(tg.Directory.expect);
 	const env = {
 		"CC_aarch64-unknown-linux-gnu": "declared",
 		"OWNER'S_SETTING": "declared",
 		OTHER_SETTING: "declared",
 	};
 	const runCommand = await run({ env, source });
-	const standaloneCommand = tg.Command.expect(
+	const unwrappedCommand = tg.Command.expect(
 		await build({
 			channel: "stable",
 			env,
 			source,
-			standalone: { glibcVersion: "2.39" },
 			targetDir: true,
+			unwrapped: { glibcVersion: "2.39" },
 		}),
 	);
 
@@ -1756,10 +1752,10 @@ export async function testHostScriptQuoting() {
 		return { script, variables: tg.Template.join(" ", ...variables) };
 	};
 	const runInvocation = await invocation(runCommand);
-	const standaloneInvocation = await invocation(standaloneCommand);
+	const unwrappedInvocation = await invocation(unwrappedCommand);
 
 	// Each command's environment sets the declared variables whose names the shell cannot export.
-	for (const command of [runCommand, standaloneCommand]) {
+	for (const command of [runCommand, unwrappedCommand]) {
 		const commandEnv = await command.env;
 		for (const name of ["CC_aarch64-unknown-linux-gnu", "OWNER'S_SETTING"]) {
 			const value = commandEnv[name]?.value;
@@ -1780,9 +1776,9 @@ export async function testHostScriptQuoting() {
 		chmod -R u+w work
 		cd work
 		printf '%s' "$RUN_SCRIPT" > "${tg.output}/run.sh"
-		printf '%s' "$STANDALONE_SCRIPT" > "${tg.output}/standalone.sh"
+		printf '%s' "$UNWRAPPED_SCRIPT" > "${tg.output}/unwrapped.sh"
 		bash -n "${tg.output}/run.sh"
-		bash -n "${tg.output}/standalone.sh"
+		bash -n "${tg.output}/unwrapped.sh"
 
 		# Replace Cargo with a program that reports the declared variables, and run each script from a caller whose environment holds a conflicting value of each one.
 		declared='^(CC_aarch64-unknown-linux-gnu|OWNER.S_SETTING|OTHER_SETTING)='
@@ -1790,11 +1786,11 @@ export async function testHostScriptQuoting() {
 		chmod +x ../bin/cargo
 		set -- "CC_aarch64-unknown-linux-gnu=caller" "OWNER'S_SETTING=caller" OTHER_SETTING=caller
 		env "$@" ${runInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" bash -c "$RUN_SCRIPT" -- build > "${tg.output}/run.txt"
-		env "$@" ${standaloneInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" bash -c "$STANDALONE_SCRIPT" -- > "${tg.output}/standalone.txt"
+		env "$@" ${unwrappedInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" bash -c "$UNWRAPPED_SCRIPT" -- > "${tg.output}/unwrapped.txt"
 	`
 		.env({
 			RUN_SCRIPT: runInvocation.script,
-			STANDALONE_SCRIPT: standaloneInvocation.script,
+			UNWRAPPED_SCRIPT: unwrappedInvocation.script,
 		})
 		.then(tg.Directory.expect);
 	const expected = [
@@ -1805,7 +1801,7 @@ export async function testHostScriptQuoting() {
 		"declared in the record=0",
 		"",
 	].join("\n");
-	for (const name of ["run.txt", "standalone.txt"]) {
+	for (const name of ["run.txt", "unwrapped.txt"]) {
 		const text = await output
 			.get(name)
 			.then(tg.File.expect)
@@ -1815,8 +1811,8 @@ export async function testHostScriptQuoting() {
 	return output;
 }
 
-/** Standalone host builds for two targets share a target directory. Cargo considers every unit fresh when the target changes back. */
-export async function testStandaloneHostTargets() {
+/** Unwrapped host builds for two targets share a target directory. Cargo considers every unit fresh when the target changes back. */
+export async function testUnwrappedHostTargets() {
 	const host = std.sdk.canonicalTriple(std.triple.host());
 	const arch = std.triple.arch(host) === "x86_64" ? "aarch64" : "x86_64";
 	const crossTarget =
@@ -1826,7 +1822,7 @@ export async function testStandaloneHostTargets() {
 
 	// Run each command's script with its own environment, as the arguments of `env`, because the sandbox has one environment.
 	const invocation = async (target?: string) => {
-		const command = await standaloneHostCommand("build", target);
+		const command = await unwrappedHostCommand("build", target);
 		const script = tg.Template.expect((await command.args)[1]?.value);
 		const variables = Object.entries(await command.env).map(
 			([name, { value }]) =>
@@ -1836,7 +1832,7 @@ export async function testStandaloneHostTargets() {
 	};
 	const native = await invocation();
 	const cross = await invocation(crossTarget);
-	const source = tests.get("standalone-host").then(tg.Directory.expect);
+	const source = tests.get("unwrapped-host").then(tg.Directory.expect);
 	const output = await std.build`
 		cp -R ${source} work
 		chmod -R u+w work
@@ -2105,12 +2101,12 @@ async function containsDirectory(
 	return false;
 }
 
-export async function testStandaloneBuildScript() {
-	// A standalone build script spawns the compiler through fork and exec, as the cc crate does, and unwinds a caught panic.
+export async function testUnwrappedBuildScript() {
+	// An unwrapped build script spawns the compiler through fork and exec, as the cc crate does, and unwinds a caught panic.
 	const source = tg.directory({
 		"Cargo.toml": tg.file`
 			[package]
-			name = "standalone-build-script"
+			name = "unwrapped-build-script"
 			version = "0.1.0"
 			edition = "2021"
 		`,
@@ -2118,7 +2114,7 @@ export async function testStandaloneBuildScript() {
 			version = 4
 
 			[[package]]
-			name = "standalone-build-script"
+			name = "unwrapped-build-script"
 			version = "0.1.0"
 		`,
 		"build.rs": tg.file`
@@ -2133,11 +2129,11 @@ export async function testStandaloneBuildScript() {
 		`,
 		"src/main.rs": tg.file`fn main() {}`,
 	});
-	await build({ source, standalone: { glibcVersion: "2.39" } });
+	await build({ source, unwrapped: { glibcVersion: "2.39" } });
 	return true;
 }
 
-export async function testStandaloneCross(arg?: { proxy?: boolean }) {
+export async function testUnwrappedCross(arg?: { proxy?: boolean }) {
 	// A cross build compiles C for the target in a build script, against the deployment glibc's headers on Linux, and links the build script for the build machine.
 	const host = std.sdk.canonicalTriple(std.triple.host());
 	const os = std.triple.os(host);
@@ -2148,12 +2144,12 @@ export async function testStandaloneCross(arg?: { proxy?: boolean }) {
 		channel: "stable",
 		host,
 		proxy: arg?.proxy ?? false,
-		source: standaloneCrossSource(),
-		standalone: { glibcVersion: "2.35" },
+		source: unwrappedCrossSource(),
 		target,
+		unwrapped: { glibcVersion: "2.35" },
 	});
 	const executable = await output
-		.get("bin/standalone-cross")
+		.get("bin/unwrapped-cross")
 		.then(tg.File.expect);
 	const metadata = await std.file.executableMetadata(executable);
 	tg.assert(
@@ -2165,12 +2161,12 @@ export async function testStandaloneCross(arg?: { proxy?: boolean }) {
 	return output;
 }
 
-export async function testStandaloneCrossProxy() {
-	return testStandaloneCross({ proxy: true });
+export async function testUnwrappedCrossProxy() {
+	return testUnwrappedCross({ proxy: true });
 }
 
-export async function testStandaloneCrossDarwin(arg?: { proxy?: boolean }) {
-	// A Linux build machine builds the standalone cross fixture for both macOS architectures with the LLVM cross toolchain.
+export async function testUnwrappedCrossDarwin(arg?: { proxy?: boolean }) {
+	// A Linux build machine builds the unwrapped cross fixture for both macOS architectures with the LLVM cross toolchain.
 	const host = std.sdk.canonicalTriple(std.triple.host());
 	if (std.triple.os(host) !== "linux") {
 		return true;
@@ -2182,12 +2178,12 @@ export async function testStandaloneCrossDarwin(arg?: { proxy?: boolean }) {
 			channel: "stable",
 			host,
 			proxy: arg?.proxy ?? false,
-			source: standaloneCrossSource(),
-			standalone: true,
+			source: unwrappedCrossSource(),
 			target,
+			unwrapped: true,
 		});
 		const executable = await output
-			.get("bin/standalone-cross")
+			.get("bin/unwrapped-cross")
 			.then(tg.File.expect);
 		const metadata = await std.file.executableMetadata(executable);
 		tg.assert(
@@ -2200,19 +2196,19 @@ export async function testStandaloneCrossDarwin(arg?: { proxy?: boolean }) {
 	return tg.directory(outputs);
 }
 
-export async function testStandaloneCrossDarwinProxy() {
-	return testStandaloneCrossDarwin({ proxy: true });
+export async function testUnwrappedCrossDarwinProxy() {
+	return testUnwrappedCrossDarwin({ proxy: true });
 }
 
 /** A crate whose build script compiles C for the target through the `CC_`, `AR_`, and `CFLAGS_` variables for the target. */
-function standaloneCrossSource() {
+function unwrappedCrossSource() {
 	return tg.directory({
 		".cargo/config.toml": tg.file`[build]
-rustflags = ["--cfg=standalone_test"]
+rustflags = ["--cfg=unwrapped_test"]
 `,
 		"Cargo.toml": tg.file`
 			[package]
-			name = "standalone-cross"
+			name = "unwrapped-cross"
 			version = "0.1.0"
 			edition = "2021"
 		`,
@@ -2220,7 +2216,7 @@ rustflags = ["--cfg=standalone_test"]
 			version = 4
 
 			[[package]]
-			name = "standalone-cross"
+			name = "unwrapped-cross"
 			version = "0.1.0"
 		`,
 		"answer.c": tg.file`
@@ -2243,7 +2239,7 @@ rustflags = ["--cfg=standalone_test"]
 			}
 		`,
 		"src/main.rs": tg.file`
-			#[cfg(not(standalone_test))]
+			#[cfg(not(unwrapped_test))]
 			compile_error!("the caller's Rust flags must be preserved");
 			unsafe extern "C" {
 				fn answer() -> i32;

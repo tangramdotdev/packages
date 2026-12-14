@@ -1,4 +1,4 @@
-#[cfg(not(standalone_test))]
+#[cfg(not(unwrapped_test))]
 compile_error!("the caller's Rust flags must be preserved");
 
 const GENERATED: &str =

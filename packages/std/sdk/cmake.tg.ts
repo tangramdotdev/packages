@@ -176,14 +176,14 @@ export type BuildArg = {
 	/** The source to build, which must be an autotools binary distribution bundle. This means there must be a configure script in the root of the source code. If necessary, autoreconf must be run before calling this function. */
 	source?: tg.Template.Arg;
 
-	/** Export native executables in bin, sbin, and libexec using only system runtime libraries. Select static dependencies through the project's CMake options. */
-	standalone?: boolean | std.sdk.StandaloneArg;
-
 	/** Should executables be stripped? Default is true. */
 	stripExecutables?: boolean;
 
 	/** The computer this build produces executables for. */
 	target?: string;
+
+	/** Export native executables in bin, sbin, and libexec without Tangram wrappers or artifact dependencies. Select static dependencies through the project's CMake options. */
+	unwrapped?: boolean | std.sdk.UnwrappedArg;
 };
 
 /** Construct a cmake package build target. */
@@ -217,9 +217,9 @@ export async function build(...args: tg.Args<BuildArg>) {
 		prefixPath = tg`${tg.output}`,
 		sdk: sdkArg,
 		source,
-		standalone = false,
 		stripExecutables = true,
 		target: target_,
+		unwrapped = false,
 	} = await tg.Args.apply<BuildArg, MergedArg, MergedArg>({
 		args,
 		map: async (arg) => {
@@ -254,7 +254,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 	// Add C/C++ compiler environment (flags, SDK, build tools).
 	const ccEnv = await std.cc.env({
 		build: host,
-		host: standalone ? target : host,
+		host: unwrapped ? target : host,
 		...(buildTools !== undefined ? { buildTools } : {}),
 		developmentTools,
 		extended,
@@ -267,8 +267,8 @@ export async function build(...args: tg.Args<BuildArg>) {
 		pipe,
 		pkgConfig,
 		...(sdkArg !== undefined ? { sdk: sdkArg } : {}),
-		standalone,
 		stripExecutables,
+		unwrapped,
 	});
 	envs.push(ccEnv);
 
@@ -362,28 +362,28 @@ export async function build(...args: tg.Args<BuildArg>) {
 			...(order !== undefined ? { order } : {}),
 		})
 		.then(tg.Directory.expect);
-	return standalone
-		? std.directory.standalone(
+	return unwrapped
+		? std.directory.unwrapped(
 				output,
 				target,
-				typeof standalone === "object" ? standalone : undefined,
+				typeof unwrapped === "object" ? unwrapped : undefined,
 			)
 		: output;
 }
 
-export async function testStandalone(
+export async function testUnwrapped(
 	builder: (arg: {
 		source: tg.Directory;
-		standalone: std.sdk.StandaloneArg;
+		unwrapped: std.sdk.UnwrappedArg;
 	}) => Promise<tg.Directory> = build,
 ) {
 	if (builder === build && std.triple.os(std.triple.host()) !== "linux") {
-		console.log("skipped sdk/cmake.tg.ts#testStandalone: requires Linux");
+		console.log("skipped sdk/cmake.tg.ts#testUnwrapped: requires Linux");
 		return null;
 	}
 	const source = await tg.directory({
 		"CMakeLists.txt": tg.file(`cmake_minimum_required(VERSION 3.28)
-project(standalone C)
+project(unwrapped C)
 include(CheckCSourceRuns)
 check_c_source_runs("int main(void) { return 0; }" PROBE_RUNS)
 if(NOT PROBE_RUNS)
@@ -393,18 +393,20 @@ add_executable(program main.c)
 install(TARGETS program)
 `),
 		"main.c": tg.file(
-			'#include <stdio.h>\nint main(void) { puts("standalone cmake"); return 0; }\n',
+			'#include <stdio.h>\nint main(void) { puts("unwrapped cmake"); return 0; }\n',
 		),
 	});
 	const output = await builder({
 		source,
-		standalone: { glibcVersion: "2.39" },
+		unwrapped: { glibcVersion: "2.39" },
 	});
 	const executable = await output.get("bin/program").then(tg.File.expect);
+	tg.assert((await std.wrap.Manifest.read(executable)) === undefined);
+	tg.assert(Object.keys(await executable.dependencies).length === 0);
 	const stdout = await std.$`${std.wrap(executable)} > ${tg.output}`.then(
 		tg.File.expect,
 	);
-	tg.assert((await stdout.text) === "standalone cmake\n");
+	tg.assert((await stdout.text) === "unwrapped cmake\n");
 
 	return output;
 }

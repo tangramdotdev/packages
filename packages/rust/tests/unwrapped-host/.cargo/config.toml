@@ -7,4 +7,4 @@ SAME_PATH = { value = "shared/same.txt", relative = true }
 target-dir = "target/reused directory"
 
 [target.'cfg(all())']
-rustflags = ["--cfg=standalone_test"]
+rustflags = ["--cfg=unwrapped_test"]
