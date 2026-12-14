@@ -240,7 +240,7 @@ export async function testProbe() {
 export async function testLinkerSelection() {
 	const target = rustTriple(std.triple.host());
 	const command = await cargo.run({ source: probeFixture, passthrough: false });
-	const { script, variables, wrappers } = await cargo.hostInvocation(command);
+	const { script, shell, variables } = await cargo.hostInvocation(command);
 	const host = await std.build`
 		cp -R ${probeFixture} work
 		chmod -R u+w work
@@ -252,7 +252,7 @@ export async function testLinkerSelection() {
 linker = "/missing/host-cc"
 rustflags = ["-C", "link-arg=-fuse-ld=missing"]
 EOF
-		env ${variables} ${wrappers} bash -c "$HOST_CARGO" -- build --offline
+		env ${variables} ${shell} -c "$HOST_CARGO" -- build --offline
 		target/debug/probe > "${tg.output}"
 	`
 		.env(self(), { HOST_CARGO: script })
@@ -734,8 +734,8 @@ async function hostBuilds(arg: HostBuildsArg) {
 			"\${CARGO_TARGET_DIR:-target}/debug/${executable}" > "$log/stdout"
 		}
 
-		${first} build first ${firstCommand.variables} ${firstCommand.wrappers} bash -c "$HOST_CARGO"
-		${second} CARGO_TARGET_DIR="$PWD/target/new" build second ${secondCommand.variables} ${secondCommand.wrappers} bash -c "$HOST_CARGO_SECOND"
+		${first} build first ${firstCommand.variables} ${firstCommand.shell} -c "$HOST_CARGO"
+		${second} CARGO_TARGET_DIR="$PWD/target/new" build second ${secondCommand.variables} ${secondCommand.shell} -c "$HOST_CARGO_SECOND"
 	`
 		.env(
 			self(),

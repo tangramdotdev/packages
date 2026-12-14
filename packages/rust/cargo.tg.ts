@@ -135,7 +135,7 @@ export type RunArg = Omit<CommonArg, "env"> & {
 	/** Cargo.lock file for vendoring (alternative to providing full source). An unwrapped build requires the full source instead. */
 	cargoLock?: tg.File;
 
-	/** Apply the dependencies and then these environments in order to the caller's environment before running `pre` and Cargo. An unwrapped build uses the SDK's build environment. */
+	/** Apply the dependencies and then these environments in order before running `pre` and Cargo. Since `std.env.compose` drops `unset`, an inherited variable keeps its value. An unwrapped build uses the SDK's build environment. */
 	env?: std.env.Arg | Array<std.env.Arg>;
 
 	/** When proxy is true, whether workspace members should be compiled directly via passthrough. An unwrapped build compiles workspace members through the proxy and does not support passthrough. Default: true. */
@@ -173,7 +173,7 @@ async function mergeArgs(...args: tg.Args<MergedArg>) {
 		args,
 		map: async (arg) => arg,
 		reduce: {
-			// Keep each mutation until the command can apply it to the caller's environment.
+			// Keep the environments separate until the build selects the host or the sandbox.
 			env: (a, b) => (a == null ? b : [a, b ?? null].flat()),
 			features: "append",
 			sdk: (a, b) => std.sdk.mergeArg(a, b),
@@ -380,7 +380,7 @@ export TGRUSTC_SOURCE_DIR="$PWD"`;
 		: `exec cargo "$@"`;
 
 	// Apply only the requested dependencies and environment. The proxy adds the SDK to PATH inside its sandboxes.
-	const launchers = await hostEnv(resolved, exported);
+	const shell = await hostShell(resolved, exported);
 
 	// Give the build scripts that Cargo runs on the host a fixed source date, unless the caller sets one, so that a C compiler expands `__DATE__` and `__TIME__` to the same text in every build. A library that a build script compiles, such as mimalloc, otherwise differs between builds, and so does the key of each compilation that links it.
 	const sourceDateSetup = exported.includes("SOURCE_DATE_EPOCH")
@@ -427,44 +427,41 @@ ${envCapture}
 ${execLine}
 `;
 
-	// The command supplies the defaults before the wrappers apply the caller's mutations.
-	const [executable, ...rest] = launchers;
 	return tg.command({
-		args: [...rest, ...(executable ? ["/bin/bash"] : []), "-c", script, "--"],
+		args: ["-c", script, "--"],
 		env: exports,
-		executable: executable ?? { path: "/bin/bash" },
+		executable: shell ?? { path: "/bin/bash" },
 	});
 }
 
-/** Apply the dependencies and then each environment to the values inherited at execution time. */
-async function hostEnv(
+/** Wrap Bash so the dependencies and each environment apply to the caller's values in order. */
+async function hostShell(
 	{ env, ...context }: ResolvedRunArg,
 	exported: Array<string>,
 ) {
-	const launchers: Array<tg.File> = [];
-	const gnuEnv = tg.build(std.buildGnuEnv);
 	const args = [env].flat();
 	if (context.deps) {
 		const deps = await std.deps.artifacts(context.deps, context);
 		const artifacts = Object.values(deps).filter((dep) => dep !== undefined);
 		args.unshift(await std.env.compose(...artifacts));
 	}
-	for (const arg of args) {
+
+	// The outermost wrapper runs first. Keep the wrappers separate so a prefix and a suffix can surround the inherited value.
+	let shell: tg.File | undefined;
+	for (const arg of args.reverse()) {
 		if (arg == null) continue;
-		const changes = tg.Value.isMap(arg) ? arg : await std.env.compose(arg);
+		const changes = await std.env.compose(arg);
 		const names = Object.keys(changes);
 		if (names.length === 0) continue;
 		exported.push(...names);
-
-		// Pass removals to GNU env because the wrapper omits unset variables when composing its environment.
-		const unset = Object.entries(changes).flatMap(([name, value]) =>
-			value instanceof tg.Mutation && value.inner.kind === "unset"
-				? ["-u", name]
-				: [],
-		);
-		launchers.push(await std.wrap(gnuEnv, { args: unset, env: changes }));
+		shell ??= await std.wrap.defaultShell({ includeUtils: false });
+		shell = await std.wrap(shell, {
+			env: changes,
+			interpreter: null,
+			merge: false,
+		});
 	}
-	return launchers;
+	return shell;
 }
 
 /** The value of `SOURCE_DATE_EPOCH` in a host build whose caller sets none, which is the value in every std shell: midnight UTC on January 1, 2000, in seconds. */
@@ -1721,22 +1718,17 @@ export async function testUnwrappedHost() {
 	return output;
 }
 
-/** Prepare a host command for a test sandbox that supplies its own Bash in place of /bin/bash. */
+/** Use the command's wrapped Bash or the sandbox's Bash in place of /bin/bash. */
 export async function hostInvocation(command: tg.Command) {
-	const args = await command.args;
-	const script = tg.Template.expect(args.at(-2)?.value);
+	const script = tg.Template.expect((await command.args)[1]?.value);
 	const variables = Object.entries(await command.env).map(
 		([name, { value }]) =>
 			tg`"${name}=${typeof value === "string" ? value : tg.Template.expect(value)}"`,
 	);
-	const executable = (await command.executable).artifact;
-	const wrappers = [executable, ...args.map(({ value }) => value)].filter(
-		(value) => value instanceof tg.File,
-	);
 	return {
 		script,
+		shell: (await command.executable).artifact ?? "bash",
 		variables: tg.Template.join(" ", ...variables),
-		wrappers: tg.Template.join(" ", ...wrappers),
 	};
 }
 
@@ -1758,13 +1750,12 @@ export async function testHostEnv() {
 			dependencies: { tools },
 			env: {
 				"CFLAGS_aarch64-unknown-linux-gnu": tg.Mutation.suffix("-DEXTRA", " "),
-				"REMOVE-ME": tg.Mutation.unset(),
 				DEFAULT: tg.Mutation.setIfUnset("default"),
 				EMPTY: tg.Mutation.setIfUnset("default"),
 				EXISTING: tg.Mutation.setIfUnset("default"),
 				LITERAL: literal,
 				ORDER: tg.Mutation.prefix("first", ":"),
-				SOURCE_DATE_EPOCH: tg.Mutation.unset(),
+				SOURCE_DATE_EPOCH: "456",
 			},
 			source,
 		},
@@ -1775,13 +1766,12 @@ export async function testHostEnv() {
 				RUSTFLAGS: tg.Mutation.suffix("--cfg after", " "),
 			},
 			pre: `test "$(printenv CFLAGS_aarch64-unknown-linux-gnu)" = "-O2 -DEXTRA"
-				if printenv REMOVE-ME; then exit 1; fi
 				test "$ORDER" = "first:middle last"
 				test "$DEFAULT" = default
 				test "$EMPTY" = ""
 				test "$EXISTING" = caller
 				test "$LITERAL" = "$EXPECTED_LITERAL"
-				test -z "\${SOURCE_DATE_EPOCH+x}"
+				test "$SOURCE_DATE_EPOCH" = 456
 				test "$RUSTFLAGS" = "--cfg before --cfg after"
 				test "$(cargo-env-tool)" = dependency
 				test "$PATH" = "$TOOLS/bin:$CALLER_PATH:/extra"
@@ -1790,7 +1780,7 @@ export async function testHostEnv() {
 				test "$(command -v cc)" = "$CALLER_CC"`,
 		},
 	);
-	const { script, variables, wrappers } = await hostInvocation(command);
+	const { script, shell, variables } = await hostInvocation(command);
 	const output = await std.build`
 		cp -R ${source} work
 		chmod -R u+w work
@@ -1799,7 +1789,7 @@ export async function testHostEnv() {
 		export CALLER_PATH="$PATH" CALLER_LIBS="\${LIBRARY_PATH:-/caller}" CALLER_CC="$(command -v cc)"
 		export LIBRARY_PATH="$CALLER_LIBS"
 		unset DEFAULT CPATH
-		env CFLAGS_aarch64-unknown-linux-gnu=-O2 REMOVE-ME=caller EMPTY="" EXISTING=caller SOURCE_DATE_EPOCH=123 ORDER=middle RUSTFLAGS="--cfg before" ${variables} ${wrappers} bash -c "$SCRIPT" -- build --offline
+		env CFLAGS_aarch64-unknown-linux-gnu=-O2 EMPTY="" EXISTING=caller SOURCE_DATE_EPOCH=123 ORDER=middle RUSTFLAGS="--cfg before" ${variables} ${shell} -c "$SCRIPT" -- build --offline
 		./target/debug/hello-codegen > ${tg.output}
 	`
 		.env(self(), std.sdk(), {
@@ -1852,7 +1842,7 @@ export async function testHostScriptQuoting() {
 		printf '%s\n' "#!$(command -v bash)" "${printer} | grep -E '$declared' | sort" 'echo "record=\${TGRUSTC_CALLER_ENV:+set}"' 'printf "%s\\n" "\${TGRUSTC_CALLER_ENV:-}" | tr " " "\\n" | grep -cE "^(CC_aarch64-unknown-linux-gnu|OWNER.S_SETTING|OTHER_SETTING)=" | sed "s/^/declared in the record=/"' > ../bin/cargo
 		chmod +x ../bin/cargo
 		set -- "CC_aarch64-unknown-linux-gnu=caller" "OWNER'S_SETTING=caller" OTHER_SETTING=caller
-		env "$@" ${runInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" ${runInvocation.wrappers} bash -c "$RUN_SCRIPT" -- build > "${tg.output}/run.txt"
+		env "$@" ${runInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" ${runInvocation.shell} -c "$RUN_SCRIPT" -- build > "${tg.output}/run.txt"
 		env "$@" ${unwrappedInvocation.variables} PATH="$(cd ../bin && pwd):$PATH" bash -c "$UNWRAPPED_SCRIPT" -- > "${tg.output}/unwrapped.txt"
 	`
 		.env({
