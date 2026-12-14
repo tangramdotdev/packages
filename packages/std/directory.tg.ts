@@ -1,6 +1,6 @@
 import * as std from "./tangram.ts";
 
-/** Apply `std.file.unwrapped` to the executables in bin, sbin, and libexec. Leave other files unchanged. */
+/** Apply `std.unwrap` to the executables in bin, sbin, and libexec. Leave other files unchanged. */
 export async function unwrapped(
 	directory: tg.Directory,
 	host: string,
@@ -20,7 +20,7 @@ export async function unwrapped(
 				"unwrapped executable directories cannot contain directory symlinks",
 			);
 			if (artifact instanceof tg.File && (await artifact.executable)) {
-				entries[path] = await std.file.unwrapped(artifact, host, arg);
+				entries[path] = await std.unwrap(artifact, host, arg);
 			}
 		}
 		directory = await tg.directory(directory, {

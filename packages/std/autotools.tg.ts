@@ -353,9 +353,11 @@ printf 'prefix = %s\\nall:\\n\\t./program\\ninstall:\\n\\tmkdir -p $(prefix)/bin
 	const executable = await output.get("bin/program").then(tg.File.expect);
 	tg.assert((await std.wrap.Manifest.read(executable)) === undefined);
 	tg.assert(Object.keys(await executable.dependencies).length === 0);
-	const stdout = await std.$`${std.wrap(executable)} > ${tg.output}`.then(
-		tg.File.expect,
-	);
+	const wrapped = std.wrap(executable);
+	const roundTrip = await std.unwrap(wrapped);
+	await roundTrip.store();
+	tg.assert(roundTrip.id === executable.id);
+	const stdout = await std.$`${wrapped} > ${tg.output}`.then(tg.File.expect);
 	tg.assert((await stdout.text) === "unwrapped autotools\n");
 
 	return output;
