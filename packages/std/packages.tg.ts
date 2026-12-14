@@ -508,21 +508,23 @@ export namespace deps {
 		return resolved as Config;
 	}
 
-	/** Resolve a deps config to a combined env. */
+	/** Combine the dependencies with the caller's environment. Set `utils` to false to omit the default utilities. */
 	export async function env(
-		configArg: tg.Unresolved<ConfigArg>,
+		configArg: tg.Unresolved<ConfigArg> | undefined,
 		ctxArg: ContextArg,
+		{ utils = true }: { utils?: boolean } = {},
 	): Promise<std.env.EnvObject> {
+		const compose = utils ? std.env.arg : std.env.compose;
 		const ctx = context(ctxArg);
 		const config = await resolveConfig(configArg);
 		if (!config) {
-			return std.env.arg(ctx.env ?? null);
+			return compose(ctx.env ?? null);
 		}
 		const artifactMap = await artifacts(config, ctx);
 		const artifactList = Object.values(artifactMap).filter(
 			(v): v is tg.Directory => v !== undefined,
 		);
-		return std.env.arg(...artifactList, ctx.env ?? null);
+		return compose(...artifactList, ctx.env ?? null);
 	}
 
 	/** Resolve a deps config to individual artifacts by name. */

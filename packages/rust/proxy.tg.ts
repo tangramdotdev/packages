@@ -240,7 +240,7 @@ export async function testProbe() {
 export async function testLinkerSelection() {
 	const target = rustTriple(std.triple.host());
 	const command = await cargo.run({ source: probeFixture, passthrough: false });
-	const script = tg.Template.expect((await command.args)[1]?.value);
+	const { script, shell, variables } = await cargo.hostInvocation(command);
 	const host = await std.build`
 		cp -R ${probeFixture} work
 		chmod -R u+w work
@@ -252,7 +252,7 @@ export async function testLinkerSelection() {
 linker = "/missing/host-cc"
 rustflags = ["-C", "link-arg=-fuse-ld=missing"]
 EOF
-		bash -c "$HOST_CARGO" -- build --offline
+		env ${variables} ${shell} -c "$HOST_CARGO" -- build --offline
 		target/debug/probe > "${tg.output}"
 	`
 		.env(self(), { HOST_CARGO: script })
@@ -705,19 +705,18 @@ async function hostBuilds(arg: HostBuildsArg) {
 		source,
 		trackedEnv,
 	} = arg;
-	const script = async (env: std.env.Arg | undefined) => {
+	const invocation = async (env: std.env.Arg | undefined) => {
 		const command = await cargo.run({
 			...std.args.optional("env", env),
 			passthrough: false,
 			source,
 			...std.args.optional("trackedEnv", trackedEnv),
 		});
-		return tg.Template.expect((await command.args)[1]?.value);
+		return cargo.hostInvocation(command);
 	};
-	const scripts = {
-		HOST_CARGO: await script(env),
-		HOST_CARGO_SECOND: await script(secondEnv ?? env),
-	};
+	const firstCommand = await invocation(env);
+	const secondCommand =
+		secondEnv === undefined ? firstCommand : await invocation(secondEnv);
 	return await std.build`
 		cp -R ${source} work
 		chmod -R u+w work
@@ -727,17 +726,25 @@ async function hostBuilds(arg: HostBuildsArg) {
 		build() {
 			log="${tg.output}/$1"
 			mkdir -p "$log"
-			if ! bash -c "$HOST_CARGO" -- build --offline -v 2> "$log/cargo-stderr.log"; then
+			shift
+			if ! env "$@" -- build --offline -v 2> "$log/cargo-stderr.log"; then
 				cat "$log/cargo-stderr.log" >&2
 				exit 1
 			fi
 			"\${CARGO_TARGET_DIR:-target}/debug/${executable}" > "$log/stdout"
 		}
 
-		${first} build first
-		${second} CARGO_TARGET_DIR="$PWD/target/new" HOST_CARGO="$HOST_CARGO_SECOND" build second
+		${first} build first ${firstCommand.variables} ${firstCommand.shell} -c "$HOST_CARGO"
+		${second} CARGO_TARGET_DIR="$PWD/target/new" build second ${secondCommand.variables} ${secondCommand.shell} -c "$HOST_CARGO_SECOND"
 	`
-		.env(self(), scripts, caller ?? {})
+		.env(
+			self(),
+			{
+				HOST_CARGO: firstCommand.script,
+				HOST_CARGO_SECOND: secondCommand.script,
+			},
+			caller ?? {},
+		)
 		.then(tg.Directory.expect);
 }
 

@@ -484,8 +484,10 @@ export async function testDepsEnv() {
 		dependencies: { pkgA: { pkgAOption: "test-env" } },
 	});
 	const env = await std.deps.env(mockDeps, resolved);
-	tg.assert(env !== undefined, "deps.env returns env object");
-	tg.assert(typeof env === "object", "env is an object");
+	tg.assert(await std.env.providesUtils(env));
+	const deps = await std.deps.env(mockDeps, resolved, { utils: false });
+	tg.assert(!(await std.env.providesUtils(deps)));
+	tg.assert(await std.env.tryWhich({ env: deps, name: "tool" }));
 }
 
 async function testBooleanFlags() {
