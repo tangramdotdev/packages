@@ -1,0 +1,13 @@
+--- a/Modules/getpath.py
++++ b/Modules/getpath.py
+@@ -489,6 +489,10 @@
+             if os_name == 'nt' and (hassuffix(p, 'exe') or hassuffix(p, 'dll')):
+                 p = p.rpartition('.')[0]
+             p += '._pth'
++            # Skip an executable, because a ._pth file is text, and a store that resolves a
++            # name with any suffix to the same file returns the executable itself.
++            if isxfile(p):
++                continue
+             try:
+                 pth = readlines(p)
+                 pth_dir = dirname(p)
