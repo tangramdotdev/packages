@@ -1,6 +1,7 @@
 import * as bootstrap from "./bootstrap.tg.ts";
 import * as elf from "./file/elf.tg.ts";
 import * as gnu from "./sdk/gnu.tg.ts";
+import { interpreterName, interpreterPath } from "./sdk/libc.tg.ts";
 import * as std from "./tangram.ts";
 import * as injection from "./wrap/injection.tg.ts";
 import * as workspace from "./wrap/workspace.tg.ts";
@@ -9,11 +10,9 @@ import inspectProcessSource from "./wrap/test/inspectProcess.c" with { type: "fi
 
 export { ccProxy, ldProxy, wrapper } from "./wrap/workspace.tg.ts";
 
-/** This module provides the `std.wrap()` function, which can be used to bundle an executable with a predefined environment and arguments, either of which may point to other Tangram artifacts.*/
-
 export type ManifestReferences = Map<tg.Object.Id, tg.Object>;
 
-/** Wrap an executable. */
+/** Bundle an executable with an interpreter, environment variables, and arguments that may reference other Tangram artifacts. */
 export async function wrap(...args: tg.Args<wrap.Arg>): Promise<tg.File> {
 	const references: ManifestReferences = new Map();
 	const arg = await wrap.argWithReferences(references, ...args);
@@ -1316,6 +1315,118 @@ export namespace wrap {
 			return fileWithDependencies;
 		}
 	}
+}
+
+/** Remove all Tangram wrappers and artifact dependencies from a native executable. Reject wrappers with required arguments or environment variables. The executable may link against system libraries and any additional libraries the caller lists in `libraries` and supplies at runtime. The host defaults to the current machine. */
+export async function unwrap(
+	input: tg.Unresolved<tg.File | tg.Symlink>,
+	host = std.triple.host(),
+	arg?: Pick<std.sdk.UnwrappedArg, "libraries">,
+): Promise<tg.File> {
+	const file = await resolveFile(await tg.resolve(input));
+	const manifest = await wrap.Manifest.read(file);
+	if (manifest !== undefined) {
+		const references = new Map(
+			(await file.dependencyObjects).map((object) => [object.id, object]),
+		);
+		const env = await wrap.envObjectFromManifestEnv(manifest.env, references);
+		// Allow the gconv modules that the linker sets for a glibc executable, because an unwrapped executable uses the gconv modules of the system's glibc.
+		const { GCONV_PATH: gconvPath, ...variables } = env;
+		tg.assert(
+			Object.keys(variables).length === 0 &&
+				(gconvPath === undefined ||
+					(gconvPath instanceof tg.Mutation &&
+						gconvPath.inner.kind === "set_if_unset")) &&
+				(manifest.args?.length ?? 0) === 0,
+			"an unwrapped executable cannot require wrapper arguments or environment",
+		);
+		const interpreter = await wrap.interpreterFromManifestInterpreter(
+			manifest.interpreter,
+			references,
+		);
+		if (interpreter !== undefined) {
+			tg.assert(
+				interpreter.kind !== "normal" &&
+					(!("args" in interpreter) || (interpreter.args?.length ?? 0) === 0),
+				"an unwrapped executable cannot require a custom interpreter or interpreter arguments",
+			);
+
+			// Allow Tangram's injection library for the build-time wrapper.
+			for (const preload of interpreter.preloads ?? []) {
+				const file = tg.File.expect(
+					preload instanceof tg.Symlink ? await preload.resolve() : preload,
+				);
+				const metadata = await std.file.executableMetadata(file);
+				const name =
+					metadata.format === "elf"
+						? metadata.soname
+						: metadata.format === "mach-o"
+							? metadata.installName
+							: undefined;
+				const match = name?.match(/^tangram-injection-(.+)\.(?:so|dylib)$/);
+				tg.assert(
+					match?.[1] !== undefined &&
+						std.sdk.canonicalTriple(match[1]) === std.sdk.canonicalTriple(host),
+					"an unwrapped executable cannot require a custom preload",
+				);
+			}
+		}
+		tg.assert(
+			manifest.executable.kind === "path",
+			"the wrapper must refer to a separate executable file",
+		);
+		const executable = await fileOrSymlinkFromManifestTemplate(
+			manifest.executable.value,
+			references,
+		);
+		return unwrap(executable, host, arg);
+	}
+
+	const metadata = await std.file.executableMetadata(file);
+	const provided = new Set(arg?.libraries ?? []);
+	let dependencies: Array<string>;
+	if (metadata.format === "mach-o") {
+		tg.assert(std.triple.os(host) === "darwin");
+		tg.assert(metadata.arches.includes(std.triple.arch(host)));
+		dependencies = (metadata.dependencies ?? []).filter(
+			(path) =>
+				!path.startsWith("/usr/lib/") &&
+				!path.startsWith("/System/Library/") &&
+				!provided.has(path) &&
+				!provided.has(path.slice(path.lastIndexOf("/") + 1)),
+		);
+	} else if (metadata.format === "elf") {
+		tg.assert(std.triple.os(host) === "linux");
+		tg.assert(metadata.arch === std.triple.arch(host));
+		tg.assert(
+			metadata.interpreter === undefined ||
+				metadata.interpreter === interpreterPath(host),
+			"the unwrapped executable must use the system dynamic linker",
+		);
+		const libraries = new Set([
+			interpreterName(host),
+			"libc.so",
+			"libc.so.6",
+			"libdl.so.2",
+			"libgcc_s.so.1",
+			"libm.so.6",
+			"libpthread.so.0",
+			"libresolv.so.2",
+			"librt.so.1",
+			"libstdc++.so.6",
+		]);
+		dependencies = (metadata.needed ?? []).filter(
+			(name) => !libraries.has(name) && !provided.has(name),
+		);
+	} else {
+		throw new Error("the unwrapped output must be a native executable");
+	}
+	tg.assert(
+		dependencies.length === 0,
+		`the unwrapped executable requires non-system libraries: ${dependencies.join(", ")}`,
+	);
+
+	return tg.file({ contents: file.contents, executable: true });
 }
 
 async function validateManifestReferences(
@@ -2954,6 +3065,80 @@ export async function demoFindStoreDirHostRun() {
 		executable: { path: "/bin/bash" },
 		args: ["-c", await tg`exec ${exe} hello`, "--"],
 	});
+}
+
+export async function testUnwrap() {
+	const buildToolchain = await bootstrap.sdk();
+	const host = bootstrap.toolchainTriple(std.triple.host());
+	const os = std.triple.os(host);
+	const source = await tg.directory({
+		"main.c": tg.file(
+			'#include <stdio.h>\nint main(void) { puts("unwrapped"); return 0; }\n',
+		),
+		"preload.c": tg.file("int custom_preload(void) { return 0; }\n"),
+	});
+	const output = await std
+		.build(std.shBootstrap`
+			mkdir -p ${tg.output}
+			cc ${source}/main.c -o ${tg.output}/program
+			cc -shared -fPIC ${source}/preload.c -o ${tg.output}/preload
+		`)
+		.env(buildToolchain, { TANGRAM_LINKER_PASSTHROUGH: true })
+		.then(tg.Directory.expect);
+	const program = await output.get("program").then(tg.File.expect);
+	const preload = await output.get("preload").then(tg.File.expect);
+	const wrapped = await std.wrap(program, { buildToolchain, host });
+	const nested = std.wrap(wrapped, {
+		buildToolchain,
+		host,
+		interpreter: null,
+		merge: false,
+	});
+	const exported = await std.unwrap(nested, host);
+	tg.assert((await std.wrap.Manifest.read(exported)) === undefined);
+	tg.assert(Object.keys(await exported.dependencies).length === 0);
+	const stdout = await std
+		.build(
+			std.shBootstrap`${std.wrap(exported, { buildToolchain, host })} > ${tg.output}`,
+		)
+		.env(buildToolchain)
+		.then(tg.File.expect);
+	tg.assert((await stdout.text) === "unwrapped\n");
+
+	const cases: Array<[std.wrap.ArgObject, string]> = [
+		[{ args: ["required"] }, "wrapper arguments or environment"],
+		[{ env: { REQUIRED: "true" } }, "wrapper arguments or environment"],
+		[{ preloads: [preload] }, "a custom preload"],
+		[
+			{ interpreter: { kind: "normal", executable: program } },
+			"a custom interpreter or interpreter arguments",
+		],
+	];
+	if (os === "linux") {
+		const interpreter = await std.wrap.interpreterFromManifestInterpreter(
+			(await std.wrap.Manifest.read(wrapped))?.interpreter,
+			new Map(
+				(await wrapped.dependencyObjects).map((object) => [object.id, object]),
+			),
+		);
+		tg.assert(interpreter?.kind === "ld-musl");
+		cases.push([
+			{ interpreter: { ...interpreter, args: ["--list"] } },
+			"a custom interpreter or interpreter arguments",
+		]);
+	}
+	for (const [arg, message] of cases) {
+		const wrapped = await std.wrap(program, { buildToolchain, host }, arg);
+		let error: unknown;
+		try {
+			await std.unwrap(wrapped, host);
+		} catch (caught) {
+			error = caught;
+		}
+		tg.assert(error instanceof Error && error.message.includes(message));
+	}
+
+	return true;
 }
 
 export async function testSingleArgObjectNoMutations() {

@@ -61,7 +61,7 @@ type CommonArg = {
 	/** Features to enable during the build. */
 	features?: Array<string>;
 
-	/** Export native executables without Tangram wrappers or artifact dependencies. Host builds keep Cargo's outputs in the target directory. Use `std.file.unwrapped` to export those executables. */
+	/** Export native executables without Tangram wrappers or artifact dependencies. Host builds keep Cargo's outputs in the target directory. Use `std.unwrap` to export those executables. */
 	unwrapped?: boolean | std.sdk.UnwrappedArg;
 
 	/** Whether to use cargo vendor instead of the Tangram-native vendoring. */
@@ -1068,7 +1068,7 @@ fi`
 			artifact instanceof tg.Symlink ? await artifact.resolve() : artifact;
 		if (resolved instanceof tg.File && (await resolved.executable)) {
 			bins[name] = unwrapped
-				? await std.file.unwrapped(
+				? await std.unwrap(
 						resolved,
 						target,
 						typeof unwrapped === "object" ? unwrapped : undefined,

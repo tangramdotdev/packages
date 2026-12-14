@@ -21,7 +21,7 @@ export { sdk } from "./sdk.tg.ts";
 export * as sdkModule from "./sdk.tg.ts";
 export * as triple from "./triple.tg.ts";
 export * as utils from "./utils.tg.ts";
-export { wrap } from "./wrap.tg.ts";
+export { unwrap, wrap } from "./wrap.tg.ts";
 export { stripProxy } from "./sdk/proxy.tg.ts";
 export * as bootstrap from "./bootstrap.tg.ts";
 export { test } from "./test.tg.ts";
