@@ -131,9 +131,12 @@ export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
 }
 
 /** The args for running Cargo on the host, with dependencies compiled through Tangram by default. */
-export type RunArg = CommonArg & {
+export type RunArg = Omit<CommonArg, "env"> & {
 	/** Cargo.lock file for vendoring (alternative to providing full source). An unwrapped build requires the full source instead. */
 	cargoLock?: tg.File;
+
+	/** Apply the dependencies and then these environments in order to the caller's environment before running `pre` and Cargo. An unwrapped build uses the SDK's build environment. */
+	env?: std.env.Arg | Array<std.env.Arg>;
 
 	/** When proxy is true, whether workspace members should be compiled directly via passthrough. An unwrapped build compiles workspace members through the proxy and does not support passthrough. Default: true. */
 	passthrough?: boolean;
@@ -157,7 +160,7 @@ export async function runArg(
 }
 
 /** The fields of both `Arg` and `RunArg`, which `build` merges before it selects a mode from `targetDir`. */
-type MergedArg = Arg &
+type MergedArg = Omit<Arg, "env"> &
 	Omit<RunArg, "targetDir"> & { targetDir?: boolean | string };
 
 /** Merge cargo args and resolve the build and host machines. */
@@ -170,7 +173,8 @@ async function mergeArgs(...args: tg.Args<MergedArg>) {
 		args,
 		map: async (arg) => arg,
 		reduce: {
-			env: (a, b) => std.env.arg(a ?? null, b ?? null),
+			// Keep each mutation until the command can apply it to the caller's environment.
+			env: (a, b) => (a == null ? b : [a, b ?? null].flat()),
 			features: "append",
 			sdk: (a, b) => std.sdk.mergeArg(a, b),
 			subtreeEnv: (a, b) => std.env.arg(a ?? null, b ?? null),
@@ -191,13 +195,17 @@ async function mergeArgs(...args: tg.Args<MergedArg>) {
 	};
 }
 
-/** Narrow merged args to the args of a sandboxed build, which requires a source. */
-function requireSource(
+/** Resolve the source and the environment of a sandboxed or unwrapped build. */
+async function requireSource(
 	merged: Awaited<ReturnType<typeof mergeArgs>>,
-): ResolvedArg {
-	const { source, targetDir: _, ...rest } = merged;
+): Promise<ResolvedArg> {
+	const { env, source, targetDir: _, ...rest } = merged;
 	tg.assert(source !== undefined, "source must be defined");
-	return { source, ...rest };
+	let buildEnv: std.env.Arg = null;
+	for (const arg of [env].flat()) {
+		if (arg != null) buildEnv = await std.env.arg(buildEnv, arg);
+	}
+	return { source, ...rest, ...std.args.optional("env", buildEnv) };
 }
 
 /** Resolve deps configuration to env, merging with any existing env arg. */
@@ -237,8 +245,6 @@ export async function run(...args: tg.Args<RunArg>): Promise<tg.Command> {
 
 /** Create a command for `tg run -b`, which runs Cargo on the host and forwards trailing arguments. */
 async function runCommand(resolved: ResolvedRunArg): Promise<tg.Command> {
-	const depsEnv = await resolveDepsEnv(resolved);
-
 	const {
 		cargoLock,
 		channel: channel_,
@@ -398,28 +404,9 @@ export TGRUSTC_SOURCE_DIR="$PWD"`;
 		? `exec cargo "$1" ${insertedFlags} "\${@:2}"`
 		: `exec cargo "$@"`;
 
-	// Only "set" mutations; prefix/suffix would inherit `tg run` SDK PATH entries
-	// and break passthrough compilation. Give a variable whose name the shell cannot export, such as `CC_aarch64-unknown-linux-gnu`, to the command's environment instead, which sets it over the caller's value before the script runs.
-	let envSetup: tg.Unresolved<tg.Template.Arg> = "";
-	const commandEnv: Record<string, tg.Template.Arg> = {};
-	if (depsEnv !== undefined) {
-		const resolvedEnv = await std.env.arg(depsEnv);
-		const lines: Array<tg.Template> = [];
-		for (const [key, val] of Object.entries(resolvedEnv)) {
-			if (!(val instanceof tg.Mutation && val.inner.kind === "set")) {
-				continue;
-			}
-			if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-				lines.push(await tg`export ${key}="${val.inner.value}"`);
-			} else {
-				commandEnv[key] = val.inner.value;
-			}
-			exported.push(key);
-		}
-		if (lines.length > 0) {
-			envSetup = tg.Template.join("\n", ...lines);
-		}
-	}
+	// Apply only the requested dependencies and environment. The proxy adds the SDK to PATH inside its sandboxes.
+	const { commandEnv, envSetup, names, launchers } = await hostEnv(resolved);
+	exported.push(...names);
 
 	// Leave out of `exported` the variables that `pre` exports, because `pre` is arbitrary shell. The proxy takes a variable that `pre` exports with the caller's value for the caller's, and leaves it out of each compilation that does not name it in its dependency information.
 	const preSetup = pre ? await tg`${pre}` : "";
@@ -465,11 +452,122 @@ ${envCapture}
 ${execLine}
 `;
 
+	// Each wrapped env applies one argument's changes to names that Bash cannot assign, then executes the next program.
+	const [executable, ...rest] = launchers;
 	return tg.command({
-		args: ["-c", script, "--"],
-		...(Object.keys(commandEnv).length > 0 ? { env: commandEnv } : {}),
-		executable: { path: "/bin/bash" },
+		args: [...rest, ...(executable ? ["/bin/bash"] : []), "-c", script, "--"],
+		env: commandEnv,
+		executable: executable ?? { path: "/bin/bash" },
 	});
+}
+
+/** Build the shell assignments that depend on the caller's environment, keeping the order of the arguments. */
+async function hostEnv({ env, ...context }: ResolvedRunArg) {
+	const deps = context.deps
+		? await std.deps.artifacts(context.deps, context)
+		: {};
+	const args = [...Object.values(deps), env].flat();
+	const commandEnv: Record<string, tg.Template.Arg> = {};
+	const lines: Array<tg.Unresolved<tg.Template.Arg>> = [];
+	const names = new Set<string>();
+	const launchers: Array<tg.File> = [];
+	for (const arg of args) {
+		if (arg == null) continue;
+
+		// A merge retains the unset mutations that composing an object against an empty environment would remove.
+		const env = await std.env.compose(
+			arg instanceof tg.Command ||
+				arg instanceof tg.Mutation ||
+				tg.Artifact.is(arg)
+				? arg
+				: tg.Mutation.merge(arg),
+		);
+		const wrapperEnv: std.env.EnvObject = {};
+		const unset: Array<string> = [];
+		for (const [key, value] of Object.entries(env)) {
+			const first = !names.has(key);
+			names.add(key);
+			const mutation =
+				value instanceof tg.Mutation
+					? value.inner
+					: { kind: "set" as const, value };
+			if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+				// Give a plain assignment to the command directly. Use env for changes to names that Bash cannot export, such as CFLAGS_aarch64-unknown-linux-gnu.
+				if (first && mutation.kind === "set") {
+					commandEnv[key] = mutation.value;
+				} else if (mutation.kind === "unset") {
+					unset.push("-u", key);
+				} else {
+					wrapperEnv[key] = value;
+				}
+				continue;
+			}
+			switch (mutation.kind) {
+				case "unset":
+					lines.push(`unset ${key}`);
+					break;
+				case "set":
+					lines.push(tg`export ${key}=${quoteTemplate(mutation.value)}`);
+					break;
+				case "set_if_unset": {
+					const present = `\${${key}+x}`;
+					lines.push(
+						tg`if [[ -z "${present}" ]]; then export ${key}=${quoteTemplate(mutation.value)}; fi`,
+					);
+					break;
+				}
+				case "prefix":
+				case "suffix": {
+					const text = quoteTemplate(mutation.template);
+					const separator = shellQuote(
+						mutation.template.components.length
+							? (mutation.separator ?? "")
+							: "",
+					);
+					const original = `"\${${key}:-}"`;
+					const join = `\${${key}:+${separator}}`;
+					lines.push(
+						mutation.kind === "prefix"
+							? tg`export ${key}=${text}${join}${original}`
+							: tg`export ${key}=${original}${join}${text}`,
+					);
+					break;
+				}
+				default:
+					throw new Error(
+						`unsupported environment mutation ${mutation.kind} for ${key}`,
+					);
+			}
+		}
+		if (unset.length > 0 || Object.keys(wrapperEnv).length > 0) {
+			launchers.push(
+				await std.wrap(tg.build(std.buildGnuEnv), {
+					args: unset,
+					env: wrapperEnv,
+				}),
+			);
+		}
+	}
+	return {
+		commandEnv,
+		envSetup: tg.Template.join("\n", ...lines),
+		names,
+		launchers,
+	};
+}
+
+/** Quote a template as a single shell word while preserving its artifact references. */
+async function quoteTemplate(value: tg.Template.Arg) {
+	const template = await tg.template(value);
+	return tg.template(
+		"'",
+		...template.components.map((component) =>
+			typeof component === "string"
+				? component.replaceAll("'", "'\\''")
+				: component,
+		),
+		"'",
+	);
 }
 
 /** The value of `SOURCE_DATE_EPOCH` in a host build whose caller sets none, which is the value in every std shell: midnight UTC on January 1, 2000, in seconds. */
@@ -511,7 +609,7 @@ export async function build(
 			"an unwrapped host build does not support passthrough",
 		);
 	}
-	const resolved = requireSource(merged);
+	const resolved = await requireSource(merged);
 	const depsEnv = await resolveDepsEnv(resolved);
 
 	const {
@@ -1503,6 +1601,7 @@ export async function test() {
 	tests.push(testUnwrapped());
 	tests.push(testUnwrappedProxy());
 	tests.push(testUnwrappedHost());
+	tests.push(testHostEnv());
 	tests.push(testHostScriptQuoting());
 	tests.push(testUnwrappedHostTargets());
 	tests.push(testUnwrappedBuildScript());
@@ -1720,6 +1819,79 @@ export async function testUnwrappedHost() {
 		tg.assert(text.includes(message), `unexpected output: ${text}`);
 	}
 
+	return output;
+}
+
+/** Run a workspace build script with the host toolchain and the requested changes to the caller's environment. */
+export async function testHostEnv() {
+	const source = await tests.get("hello-codegen").then(tg.Directory.expect);
+	const tools = await tg.directory({
+		"bin/cargo-env-tool": tg.file("#!/bin/sh\necho dependency\n", {
+			executable: true,
+		}),
+		include: tg.directory(),
+		lib: tg.directory(),
+	});
+	const deps = await std.deps({ tools: { build: pkgconf, kind: "full" } });
+	const literal = "a 'quote' \"$HOME\" $(exit 1) `pwd`";
+	const command = await run(
+		{
+			deps,
+			dependencies: { tools },
+			env: {
+				"CFLAGS_aarch64-unknown-linux-gnu": tg.Mutation.suffix("-DEXTRA", " "),
+				"REMOVE-ME": tg.Mutation.unset(),
+				DEFAULT: tg.Mutation.setIfUnset("default"),
+				EMPTY: tg.Mutation.setIfUnset("default"),
+				EXISTING: tg.Mutation.setIfUnset("default"),
+				LITERAL: literal,
+				ORDER: tg.Mutation.prefix("first", ":"),
+				REMOVED: tg.Mutation.unset(),
+			},
+			source,
+		},
+		{
+			env: {
+				ORDER: tg.Mutation.suffix("last", " "),
+				PATH: tg.Mutation.suffix("/extra", ":"),
+				RUSTFLAGS: tg.Mutation.suffix("--cfg after", " "),
+			},
+			pre: `test "$(printenv CFLAGS_aarch64-unknown-linux-gnu)" = "-O2 -DEXTRA"
+				if printenv REMOVE-ME; then exit 1; fi
+				test "$ORDER" = "first:middle last"
+				test "$DEFAULT" = default
+				test "$EMPTY" = ""
+				test "$EXISTING" = caller
+				test "$LITERAL" = "$EXPECTED_LITERAL"
+				test -z "\${REMOVED+x}"
+				test "$RUSTFLAGS" = "--cfg before --cfg after"
+				test "$(cargo-env-tool)" = dependency
+				test "$PATH" = "$TOOLS/bin:$CALLER_PATH:/extra"
+				test "$CPATH" = "$TOOLS/include"
+				test "$LIBRARY_PATH" = "$TOOLS/lib:$CALLER_LIBS"
+				test "$(command -v cc)" = "$CALLER_CC"`,
+		},
+	);
+	const launcher = tg.File.expect((await command.executable).artifact);
+	const script = tg.Template.expect((await command.args).at(-2)?.value);
+	const output = await std.build`
+		cp -R ${source} work
+		chmod -R u+w work
+		cd work
+		export HOME="$PWD"
+		export CALLER_PATH="$PATH" CALLER_LIBS="\${LIBRARY_PATH:-/caller}" CALLER_CC="$(command -v cc)"
+		export LIBRARY_PATH="$CALLER_LIBS"
+		unset DEFAULT CPATH
+		env CFLAGS_aarch64-unknown-linux-gnu=-O2 REMOVE-ME=caller EMPTY="" EXISTING=caller REMOVED=caller ORDER=middle RUSTFLAGS="--cfg before" ${launcher} bash -c "$SCRIPT" -- build --offline
+		./target/debug/hello-codegen > ${tg.output}
+	`
+		.env(self(), std.sdk(), {
+			EXPECTED_LITERAL: literal,
+			SCRIPT: script,
+			TOOLS: tools,
+		})
+		.then(tg.File.expect);
+	tg.assert((await output.text).trim() === "generated at build time");
 	return output;
 }
 
