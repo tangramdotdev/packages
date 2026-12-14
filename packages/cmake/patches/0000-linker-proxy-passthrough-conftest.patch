@@ -1,3 +1,28 @@
+diff --git a/Modules/CheckTypeSize.cmake b/Modules/CheckTypeSize.cmake
+--- a/Modules/CheckTypeSize.cmake
++++ b/Modules/CheckTypeSize.cmake
+@@ -341,6 +341,9 @@ function(__check_type_size_impl type var result_var map builtin language)
+   set(bin ${CMAKE_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/CheckTypeSize/${var}.bin)
+   file(READ ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/CheckTypeSize.c.in src_content)
+   string(CONFIGURE "${src_content}" src_content @ONLY)
++  # CMake reads the size from the probe executable, so keep it unwrapped.
++  set(_saved_passthrough "$ENV{TANGRAM_LINKER_PASSTHROUGH}")
++  set(ENV{TANGRAM_LINKER_PASSTHROUGH} "TRUE")
+   try_compile(${result_var} SOURCE_FROM_VAR "${src}" src_content
+     COMPILE_DEFINITIONS ${CMAKE_REQUIRED_DEFINITIONS}
+     ${_CTS_ADD_LINK_OPTIONS}
+@@ -351,6 +354,11 @@ function(__check_type_size_impl type var result_var map builtin language)
+       "${_CTS_LINK_DIRECTORIES}"
+     COPY_FILE ${bin}
+     )
++  if(_saved_passthrough STREQUAL "")
++    unset(ENV{TANGRAM_LINKER_PASSTHROUGH})
++  else()
++    set(ENV{TANGRAM_LINKER_PASSTHROUGH} "${_saved_passthrough}")
++  endif()
+
+   if(${result_var})
+     # The check compiled.  Load information from the binary.
 diff --git a/Modules/TestBigEndian.cmake b/Modules/TestBigEndian.cmake
 index 03c8588f..6f8f7213 100644
 --- a/Modules/TestBigEndian.cmake

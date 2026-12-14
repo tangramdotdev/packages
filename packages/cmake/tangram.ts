@@ -465,6 +465,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 }
 
 export async function test() {
+	await testCheckTypeSize();
 	await testDependencyXattrs();
 	await testInstallTargets();
 	await testUnwrapped();
@@ -478,6 +479,28 @@ export async function test() {
 }
 
 export const testUnwrapped = () => std.sdkModule.cmake.testUnwrapped(build);
+
+/** Check that CMake can read a type size and still run the next compiler probe. */
+export async function testCheckTypeSize() {
+	const source = await tg.directory({
+		"CMakeLists.txt": tg.file(`cmake_minimum_required(VERSION 3.28)
+project(type_size C)
+include(CheckTypeSize)
+check_type_size("int16_t" INT16_SIZE LANGUAGE C)
+if(NOT INT16_SIZE EQUAL 2)
+  message(FATAL_ERROR "expected a two-byte int16_t")
+endif()
+include(CheckCSourceRuns)
+check_c_source_runs("int main(void) { return 0; }" PROBE_RUNS)
+if(NOT PROBE_RUNS)
+  message(FATAL_ERROR "the probe after the type size check failed")
+endif()
+install(FILES CMakeLists.txt DESTINATION .)
+`),
+	});
+	await build({ source });
+	return true;
+}
 
 /** Check that cmake copies keep a file's dependencies, including when the source is a symlink. */
 export async function testDependencyXattrs() {
