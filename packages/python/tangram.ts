@@ -96,7 +96,7 @@ export type Arg = std.autotools.Arg &
 		/** The Python version to build. Defaults to the latest version. */
 		pythonVersion?: keyof typeof versions;
 
-		/** Build with --enable-optimizations? Not supported on macOS at the moment, enabled by default on Linux. */
+		/** Whether to configure with `--enable-optimizations`, which builds with profile-guided optimization. Default: true. */
 		enableOptimizations?: boolean;
 	};
 
@@ -126,10 +126,7 @@ export async function self(...args: tg.Args<Arg>) {
 	const build = customOptions.build ?? host;
 	const os = std.triple.os(host);
 
-	if (os === "darwin" && enableOptimizations_ === true) {
-		throw new Error("enableOptimizations is not supported on macOS.");
-	}
-	const enableOptimizations = enableOptimizations_ ?? false;
+	const enableOptimizations = enableOptimizations_ ?? true;
 
 	// Get individual artifacts for libraryPaths wrapping.
 	const artifacts = await std.deps.artifacts(deps, {
@@ -153,11 +150,19 @@ export async function self(...args: tg.Args<Arg>) {
 		makeArgs.push(
 			"RUNSHARED=DYLD_FALLBACK_LIBRARY_PATH=$DYLD_FALLBACK_LIBRARY_PATH",
 		);
+		// Skip the profiling test that runs `/usr/bin/defaults`, which the sandbox does not allow, because a failed test fails the profiling run and the build.
+		if (enableOptimizations) {
+			configureArgs.push(
+				"'PROFILE_TASK=-m test --pgo --timeout=$(TESTTIMEOUT) --ignore test_strftime_invalid_format'",
+			);
+		}
 	}
 
 	const arg = await std.autotools.arg(
 		{
 			source: await source(versionKey),
+			// Build in a copy of the source when optimizing, because the tests that the profiling run executes remove files beside the modules in the source's `Lib` directory.
+			buildInTree: enableOptimizations,
 			deps,
 			opt: "3",
 			setRuntimeLibraryPath: true,
