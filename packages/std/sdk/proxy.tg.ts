@@ -62,7 +62,7 @@ export async function env(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		(proxyCompiler || proxyLinker || proxyStrip)
 	) {
 		return tg.unimplemented(
-			"Wrapping Mach-O outputs on a Linux build machine is not supported. Disable the compiler, linker, and strip proxies to produce standalone outputs.",
+			"Wrapping Mach-O outputs on a Linux build machine is not supported. Disable the compiler, linker, and strip proxies to produce unwrapped outputs.",
 		);
 	}
 

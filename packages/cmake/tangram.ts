@@ -206,9 +206,6 @@ export type BuildArg = {
 	/** The source to build. Can be a Directory or a template path that resolves to a directory. */
 	source?: tg.Directory | tg.Template | null;
 
-	/** Export native executables in bin, sbin, and libexec using only system runtime libraries. Select static dependencies through the project's CMake options. */
-	standalone?: boolean | std.sdk.StandaloneArg;
-
 	/** Environment to propagate to all dependencies in the subtree. */
 	subtreeEnv?: std.env.Arg;
 
@@ -220,6 +217,9 @@ export type BuildArg = {
 
 	/** The computer this build produces executables for. */
 	target?: string | null;
+
+	/** Export native executables in bin, sbin, and libexec without Tangram wrappers or artifact dependencies. Select static dependencies through the project's CMake options. */
+	unwrapped?: boolean | std.sdk.UnwrappedArg;
 };
 
 /** The result of arg() - a BuildArg with build, host, and source guaranteed to be resolved. */
@@ -340,9 +340,9 @@ export async function build(...args: tg.Args<BuildArg>) {
 		prefixPath = tg`${tg.output}`,
 		sdk: sdkArg,
 		source,
-		standalone = false,
 		stripExecutables = true,
 		target: target_,
+		unwrapped = false,
 	} = resolved;
 
 	const target = target_ ?? host;
@@ -353,7 +353,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 
 	// Add C/C++ compiler environment (flags, SDK, build tools).
 	const ccEnv = await std.cc.env({
-		host: standalone ? target : host,
+		host: unwrapped ? target : host,
 		build: build_,
 		extended,
 		fortifySource: fortifySource_ ?? 2,
@@ -365,8 +365,8 @@ export async function build(...args: tg.Args<BuildArg>) {
 		pipe,
 		pkgConfig,
 		...std.args.optional("sdk", sdkArg),
-		standalone,
 		stripExecutables,
+		unwrapped,
 	});
 	envs.push(ccEnv);
 
@@ -455,19 +455,20 @@ export async function build(...args: tg.Args<BuildArg>) {
 			...(processName !== undefined ? { processName } : {}),
 		})
 		.then(tg.Directory.expect);
-	return standalone
-		? std.directory.standalone(
+	return unwrapped
+		? std.directory.unwrapped(
 				output,
 				target,
-				typeof standalone === "object" ? standalone : undefined,
+				typeof unwrapped === "object" ? unwrapped : undefined,
 			)
 		: output;
 }
 
 export async function test() {
+	await testCheckTypeSize();
 	await testDependencyXattrs();
 	await testInstallTargets();
-	await testStandalone();
+	await testUnwrapped();
 
 	const spec = std.assert.defaultSpec(metadata);
 	await std.assert.pkg(self, spec);
@@ -477,7 +478,29 @@ export async function test() {
 	return true;
 }
 
-export const testStandalone = () => std.sdkModule.cmake.testStandalone(build);
+export const testUnwrapped = () => std.sdkModule.cmake.testUnwrapped(build);
+
+/** Check that CMake can read a type size and still run the next compiler probe. */
+export async function testCheckTypeSize() {
+	const source = await tg.directory({
+		"CMakeLists.txt": tg.file(`cmake_minimum_required(VERSION 3.28)
+project(type_size C)
+include(CheckTypeSize)
+check_type_size("int16_t" INT16_SIZE LANGUAGE C)
+if(NOT INT16_SIZE EQUAL 2)
+  message(FATAL_ERROR "expected a two-byte int16_t")
+endif()
+include(CheckCSourceRuns)
+check_c_source_runs("int main(void) { return 0; }" PROBE_RUNS)
+if(NOT PROBE_RUNS)
+  message(FATAL_ERROR "the probe after the type size check failed")
+endif()
+install(FILES CMakeLists.txt DESTINATION .)
+`),
+	});
+	await build({ source });
+	return true;
+}
 
 /** Check that cmake copies keep a file's dependencies, including when the source is a symlink. */
 export async function testDependencyXattrs() {

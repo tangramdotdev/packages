@@ -159,7 +159,7 @@ export type EnvArg = FlagsArg & {
 	sdk?: std.sdk.Arg;
 
 	/** Link native executables for export with system runtime libraries. Wrappers are retained until the build helper exports the installed executables. */
-	standalone?: boolean | std.sdk.StandaloneArg;
+	unwrapped?: boolean | std.sdk.UnwrappedArg;
 
 	/** Any environment to merge with lower precedence than the C/C++ flags. */
 	env?: std.env.Arg;
@@ -258,7 +258,7 @@ export async function env(arg: EnvArg): Promise<std.env.Arg> {
 		host,
 		pkgConfig = true,
 		sdk: sdkArg,
-		standalone = false,
+		unwrapped = false,
 		// Extract flag-related args.
 		fortifySource,
 		fullRelro,
@@ -275,10 +275,10 @@ export async function env(arg: EnvArg): Promise<std.env.Arg> {
 	const detectedHost = std.sdk.canonicalTriple(std.triple.host());
 	const canUsePrebuiltBuildTools = build === detectedHost;
 	const envs: tg.Args<std.env.Arg> = [];
-	if (standalone) {
-		tg.assert(sdkArg !== "none", "standalone builds require an SDK");
-		const options = await std.sdk.standalone({
-			...(typeof standalone === "object" ? standalone : {}),
+	if (unwrapped) {
+		tg.assert(sdkArg !== "none", "unwrapped builds require an SDK");
+		const options = await std.sdk.unwrapped({
+			...(typeof unwrapped === "object" ? unwrapped : {}),
 			host: build,
 			target: host,
 		});
@@ -316,11 +316,11 @@ export async function env(arg: EnvArg): Promise<std.env.Arg> {
 		// carries a concrete `target`, so pin it alongside the host - otherwise the
 		// incoming target leaks through and produces an unwanted cross SDK.
 		const sdkHost = canUsePrebuiltBuildTools ? detectedHost : build;
-		// A standalone build links its outputs without the embedded wrapper, which is the native SDK's job unless a cross SDK produces the outputs.
-		const standaloneSdkArg = standalone
+		// An unwrapped build links its outputs without the embedded wrapper, which is the native SDK's job unless a cross SDK produces the outputs.
+		const unwrappedSdkArg = unwrapped
 			? { ...std.sdk.argObject(sdkArg), embedWrapper: false, proxyLinker: true }
 			: undefined;
-		const options = isCross ? sdkArg : (standaloneSdkArg ?? sdkArg);
+		const options = isCross ? sdkArg : (unwrappedSdkArg ?? sdkArg);
 		const sdk =
 			options !== undefined
 				? await tg
@@ -328,7 +328,7 @@ export async function env(arg: EnvArg): Promise<std.env.Arg> {
 						.named("sdk")
 				: await tg.build(std.sdk, { host: sdkHost }).named("sdk");
 		envs.push(sdk);
-		if (standalone && !isCross) {
+		if (unwrapped && !isCross) {
 			envs.push({
 				CC: tg.Mutation.setIfUnset(tg`${sdk}/bin/cc`),
 				CXX: tg.Mutation.setIfUnset(tg`${sdk}/bin/c++`),
@@ -364,7 +364,7 @@ export async function env(arg: EnvArg): Promise<std.env.Arg> {
 		// Add a cross SDK if necessary.
 		if (isCross) {
 			// SDK runs on `build`, produces code for `host`.
-			const crossSdkArg = standaloneSdkArg ?? sdkArg;
+			const crossSdkArg = unwrappedSdkArg ?? sdkArg;
 			const crossSdk = await tg
 				.build(std.sdk, ...(crossSdkArg !== undefined ? [crossSdkArg] : []), {
 					host: build,
@@ -372,7 +372,7 @@ export async function env(arg: EnvArg): Promise<std.env.Arg> {
 				})
 				.named("cross sdk");
 			envs.push(crossSdk);
-			if (standalone) {
+			if (unwrapped) {
 				const prefix = `${std.sdk.canonicalTriple(host)}-`;
 				envs.push({
 					CC: tg.Mutation.setIfUnset(tg`${crossSdk}/bin/${prefix}cc`),

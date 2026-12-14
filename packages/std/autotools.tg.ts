@@ -115,11 +115,11 @@ export type Arg = {
 	/** The source to build, which must be an autotools binary distribution bundle. This means there must be a configure script in the root of the source code. If necessary, autoreconf must be run before calling this function. */
 	source?: tg.Directory | null;
 
-	/** Export native executables in bin, sbin, and libexec using only system runtime libraries. Select static dependencies through the package's configure arguments. */
-	standalone?: boolean | std.sdk.StandaloneArg;
-
 	/** Should executables be stripped? Default is true. */
 	stripExecutables?: boolean;
+
+	/** Export native executables in bin, sbin, and libexec without Tangram wrappers or artifact dependencies. Select static dependencies through the package's configure arguments. */
+	unwrapped?: boolean | std.sdk.UnwrappedArg;
 };
 
 export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
@@ -177,8 +177,8 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		removeLibtoolArchives = true,
 		setRuntimeLibraryPath = false,
 		source,
-		standalone = false,
 		stripExecutables = true,
+		unwrapped = false,
 	} = { ...resolved, env: depsEnv };
 	const isCross = build !== host;
 	const hostOs = std.triple.os(host);
@@ -202,8 +202,8 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		pipe,
 		pkgConfig,
 		...(effectiveSdk !== undefined ? { sdk: effectiveSdk } : {}),
-		standalone,
 		stripExecutables,
+		unwrapped,
 	});
 	envs.push(ccEnv);
 
@@ -321,16 +321,16 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		processName: processName ?? null,
 	});
 	const output = await result.then(tg.Directory.expect);
-	return standalone
-		? std.directory.standalone(
+	return unwrapped
+		? std.directory.unwrapped(
 				output,
 				host,
-				typeof standalone === "object" ? standalone : undefined,
+				typeof unwrapped === "object" ? unwrapped : undefined,
 			)
 		: output;
 }
 
-export async function testStandalone() {
+export async function testUnwrapped() {
 	const source = await tg.directory({
 		configure: tg.file({
 			contents: `#!/bin/sh
@@ -346,22 +346,23 @@ printf 'prefix = %s\\nall:\\n\\t./program\\ninstall:\\n\\tmkdir -p $(prefix)/bin
 			executable: true,
 		}),
 		"main.c": tg.file(
-			'#include <stdio.h>\nint main(void) { puts("standalone autotools"); return 0; }\n',
+			'#include <stdio.h>\nint main(void) { puts("unwrapped autotools"); return 0; }\n',
 		),
 	});
-	const output = await build({ source, standalone: { glibcVersion: "2.39" } });
+	const output = await build({ source, unwrapped: { glibcVersion: "2.39" } });
 	const executable = await output.get("bin/program").then(tg.File.expect);
 	tg.assert((await std.wrap.Manifest.read(executable)) === undefined);
+	tg.assert(Object.keys(await executable.dependencies).length === 0);
 	const stdout = await std.$`${std.wrap(executable)} > ${tg.output}`.then(
 		tg.File.expect,
 	);
-	tg.assert((await stdout.text) === "standalone autotools\n");
+	tg.assert((await stdout.text) === "unwrapped autotools\n");
 
 	return output;
 }
 
 /** A configure script that compiles a program without running it, so that it works for any host. */
-const standaloneCrossSource = () =>
+const unwrappedCrossSource = () =>
 	tg.directory({
 		configure: tg.file({
 			contents: `#!/bin/sh
@@ -376,22 +377,22 @@ printf 'prefix = %s\\nall:\\ninstall:\\n\\tmkdir -p $(prefix)/bin\\n\\tcp progra
 			executable: true,
 		}),
 		"main.c": tg.file(
-			'#include <stdio.h>\n#include <stdlib.h>\nint main(int argc, char **argv) { puts("standalone autotools"); return argc > 1 ? (int)strtol(argv[1], NULL, 10) : 0; }\n',
+			'#include <stdio.h>\n#include <stdlib.h>\nint main(int argc, char **argv) { puts("unwrapped autotools"); return argc > 1 ? (int)strtol(argv[1], NULL, 10) : 0; }\n',
 		),
 	});
 
-export async function testStandaloneCross() {
+export async function testUnwrappedCross() {
 	const build_ = std.sdk.canonicalTriple(std.triple.host());
 	const os = std.triple.os(build_);
 	const arch = std.triple.arch(build_) === "x86_64" ? "aarch64" : "x86_64";
 	const host =
 		os === "linux" ? `${arch}-unknown-linux-gnu` : `${arch}-apple-darwin`;
-	const source = await standaloneCrossSource();
+	const source = await unwrappedCrossSource();
 	const output = await build({
 		build: build_,
 		host,
 		source,
-		standalone: { glibcVersion: "2.35" },
+		unwrapped: { glibcVersion: "2.35" },
 	});
 	const executable = await output.get("bin/program").then(tg.File.expect);
 	const metadata = await std.file.executableMetadata(executable);
@@ -404,16 +405,16 @@ export async function testStandaloneCross() {
 	return output;
 }
 
-/** Build standalone macOS executables for both architectures on a Linux build machine. */
-export async function testStandaloneLinuxToDarwin() {
+/** Build unwrapped macOS executables for both architectures on a Linux build machine. */
+export async function testUnwrappedLinuxToDarwin() {
 	const build_ = std.sdk.canonicalTriple(std.triple.host());
 	if (std.triple.os(build_) !== "linux") {
 		console.log(
-			"skipped autotools.tg.ts#testStandaloneLinuxToDarwin: requires Linux",
+			"skipped autotools.tg.ts#testUnwrappedLinuxToDarwin: requires Linux",
 		);
 		return null;
 	}
-	const source = await standaloneCrossSource();
+	const source = await unwrappedCrossSource();
 	const results = await Promise.all(
 		["aarch64", "x86_64"].map(async (arch) => {
 			const host = `${arch}-apple-darwin`;
@@ -421,7 +422,7 @@ export async function testStandaloneLinuxToDarwin() {
 				build: build_,
 				host,
 				source,
-				standalone: true,
+				unwrapped: true,
 			});
 			const executable = await output.get("bin/program").then(tg.File.expect);
 			const metadata = await std.file.executableMetadata(executable);

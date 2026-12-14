@@ -187,7 +187,8 @@ export namespace sdk {
 	/** The minimum macOS version that produced binaries should support. */
 	export const macOsDeploymentTarget = "14.0";
 
-	export type StandaloneArg = {
+	/** Options for exporting native executables without a Tangram wrapper or artifact dependencies. */
+	export type UnwrappedArg = {
 		/** The glibc version to link against on GNU/Linux. Defaults to the SDK's libc. */
 		glibcVersion?: GlibcVersion;
 
@@ -196,14 +197,14 @@ export namespace sdk {
 	};
 
 	/** Get the target compiler and linker options for an executable that uses system libraries without a Tangram wrapper. `compileArgs` select the headers of the deployment libc, and `args` and `libraryPaths` link against it. */
-	export async function standalone(
-		arg: StandaloneArg & { host?: string; target?: string } = {},
+	export async function unwrapped(
+		arg: UnwrappedArg & { host?: string; target?: string } = {},
 	) {
 		const host = canonicalTriple(arg.host ?? std.triple.host());
 		const target = canonicalTriple(arg.target ?? host);
 		tg.assert(
 			host === canonicalTriple(std.triple.host()),
-			"standalone builds must run on their host",
+			"unwrapped builds must run on their host",
 		);
 		// A Linux target links against a deployment sysroot. A macOS target needs no options, because its compiler driver already selects the macOS SDK and the deployment target.
 		const args: Array<tg.Template> = [];
@@ -345,7 +346,7 @@ export namespace sdk {
 
 		validateCrossTarget({ host, target });
 
-		// A Linux host targets macOS only with the LLVM toolchain and produces standalone Mach-O outputs, because Tangram cannot yet wrap Mach-O outputs on a Linux build machine. The proxies are therefore always off.
+		// A Linux host targets macOS only with the LLVM toolchain and produces unwrapped Mach-O outputs, because Tangram cannot yet wrap Mach-O outputs on a Linux build machine. The proxies are therefore always off.
 		if (hostOs === "linux" && std.triple.os(target) === "darwin") {
 			if (toolchain_ === "gnu") {
 				throw new Error(
