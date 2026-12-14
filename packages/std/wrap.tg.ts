@@ -1706,13 +1706,14 @@ async function interpreterFromArg(
 ): Promise<wrap.Interpreter> {
 	const host = hostArg ?? std.triple.host();
 	const buildTriple = buildArg ?? host;
-	// If the arg is an executable, then wrap it and create a normal interpreter.
+
+	// Wrap the interpreter in the caller, which can access the manifest references even when a copy lost its dependency metadata.
 	if (
 		arg instanceof tg.File ||
 		arg instanceof tg.Symlink ||
 		arg instanceof tg.Template
 	) {
-		const executable = await tg.build(std.wrap, {
+		const executable = await wrap({
 			...std.args.optional("buildToolchain", buildToolchainArg),
 			build: buildTriple,
 			host,
@@ -3396,6 +3397,9 @@ export async function testRewrapWithoutDependencies() {
 		executable: true,
 	});
 	tg.assert((await copy.dependencyObjects).length === 0);
+
+	// Rewrap the copy both as a script interpreter and as an executable.
+	const script = await wrap("script", { interpreter: copy });
 	const wrapper = await wrap(copy);
 	const dependencies = new Set(
 		(await wrapper.dependencyObjects).map((object) => object.id),
@@ -3404,12 +3408,21 @@ export async function testRewrapWithoutDependencies() {
 		tg.assert(dependencies.has(dependency.id));
 	}
 
-	const output = await std
-		.build(std.shBootstrap`${wrapper} > ${tg.output}`)
-		.then(tg.File.expect);
-	const text = await output.text;
-	tg.assert(text.includes("recovered argument"));
-	tg.assert(text.includes("RECOVERED="));
+	for (const file of [script, wrapper]) {
+		const output = await std
+			.build(std.shBootstrap`${file} > ${tg.output}`)
+			.then(tg.File.expect);
+		const text = await output.text;
+		tg.assert(text.includes("recovered argument"));
+		tg.assert(
+			text
+				.split("\n")
+				.some(
+					(line) =>
+						line.startsWith("RECOVERED=") && line.endsWith(dependency.id),
+				),
+		);
+	}
 
 	return true;
 }
