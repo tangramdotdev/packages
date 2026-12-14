@@ -131,12 +131,9 @@ export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
 }
 
 /** The args for running Cargo on the host, with dependencies compiled through Tangram by default. */
-export type RunArg = Omit<CommonArg, "env"> & {
+export type RunArg = CommonArg & {
 	/** Cargo.lock file for vendoring (alternative to providing full source). An unwrapped build requires the full source instead. */
 	cargoLock?: tg.File;
-
-	/** Apply the dependencies and then these environments in order before running `pre` and Cargo. Since `std.env.compose` drops `unset`, an inherited variable keeps its value. An unwrapped build uses the SDK's build environment. */
-	env?: std.env.Arg | Array<std.env.Arg>;
 
 	/** When proxy is true, whether workspace members should be compiled directly via passthrough. An unwrapped build compiles workspace members through the proxy and does not support passthrough. Default: true. */
 	passthrough?: boolean;
@@ -160,7 +157,7 @@ export async function runArg(
 }
 
 /** The fields of both `Arg` and `RunArg`, which `build` merges before it selects a mode from `targetDir`. */
-type MergedArg = Omit<Arg, "env"> &
+type MergedArg = Arg &
 	Omit<RunArg, "targetDir"> & { targetDir?: boolean | string };
 
 /** Merge cargo args and resolve the build and host machines. */
@@ -173,8 +170,7 @@ async function mergeArgs(...args: tg.Args<MergedArg>) {
 		args,
 		map: async (arg) => arg,
 		reduce: {
-			// Keep the environments separate until the build selects the host or the sandbox.
-			env: (a, b) => (a == null ? b : [a, b ?? null].flat()),
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
 			features: "append",
 			sdk: (a, b) => std.sdk.mergeArg(a, b),
 			subtreeEnv: (a, b) => std.env.arg(a ?? null, b ?? null),
@@ -199,13 +195,10 @@ async function mergeArgs(...args: tg.Args<MergedArg>) {
 async function requireSource(
 	merged: Awaited<ReturnType<typeof mergeArgs>>,
 ): Promise<ResolvedArg> {
-	const { env, source, targetDir: _, ...rest } = merged;
+	const { source, targetDir: _, ...rest } = merged;
 	tg.assert(source !== undefined, "source must be defined");
-	let buildEnv: std.env.Arg = null;
-	for (const arg of [env].flat()) {
-		if (arg != null) buildEnv = await std.env.arg(buildEnv, arg);
-	}
-	return { source, ...rest, ...std.args.optional("env", buildEnv) };
+	if (rest.env) rest.env = await std.env.arg(rest.env);
+	return { source, ...rest };
 }
 
 /** Create a command to run Cargo on the host. The command uses the host's default target directory and enables the rustc proxy unless overridden. */
@@ -379,8 +372,9 @@ export TGRUSTC_SOURCE_DIR="$PWD"`;
 		? `exec cargo "$1" ${insertedFlags} "\${@:2}"`
 		: `exec cargo "$@"`;
 
-	// Apply only the requested dependencies and environment. The proxy adds the SDK to PATH inside its sandboxes.
-	const shell = await hostShell(resolved, exported);
+	const env = await std.deps.env(resolved.deps, resolved, { utils: false });
+	const names = Object.keys(env);
+	exported.push(...names);
 
 	// Give the build scripts that Cargo runs on the host a fixed source date, unless the caller sets one, so that a C compiler expands `__DATE__` and `__TIME__` to the same text in every build. A library that a build script compiles, such as mimalloc, otherwise differs between builds, and so does the key of each compilation that links it.
 	const sourceDateSetup = exported.includes("SOURCE_DATE_EPOCH")
@@ -430,38 +424,10 @@ ${execLine}
 	return tg.command({
 		args: ["-c", script, "--"],
 		env: exports,
-		executable: shell ?? { path: "/bin/bash" },
+		executable: names.length
+			? std.wrap(std.wrap.defaultShell({ includeUtils: false }), { env })
+			: { path: "/bin/bash" },
 	});
-}
-
-/** Wrap Bash so the dependencies and each environment apply to the caller's values in order. */
-async function hostShell(
-	{ env, ...context }: ResolvedRunArg,
-	exported: Array<string>,
-) {
-	const args = [env].flat();
-	if (context.deps) {
-		const deps = await std.deps.artifacts(context.deps, context);
-		const artifacts = Object.values(deps).filter((dep) => dep !== undefined);
-		args.unshift(await std.env.compose(...artifacts));
-	}
-
-	// The outermost wrapper runs first. Keep the wrappers separate so a prefix and a suffix can surround the inherited value.
-	let shell: tg.File | undefined;
-	for (const arg of args.reverse()) {
-		if (arg == null) continue;
-		const changes = await std.env.compose(arg);
-		const names = Object.keys(changes);
-		if (names.length === 0) continue;
-		exported.push(...names);
-		shell ??= await std.wrap.defaultShell({ includeUtils: false });
-		shell = await std.wrap(shell, {
-			env: changes,
-			interpreter: null,
-			merge: false,
-		});
-	}
-	return shell;
 }
 
 /** The value of `SOURCE_DATE_EPOCH` in a host build whose caller sets none, which is the value in every std shell: midnight UTC on January 1, 2000, in seconds. */
@@ -1766,7 +1732,7 @@ export async function testHostEnv() {
 				RUSTFLAGS: tg.Mutation.suffix("--cfg after", " "),
 			},
 			pre: `test "$(printenv CFLAGS_aarch64-unknown-linux-gnu)" = "-O2 -DEXTRA"
-				test "$ORDER" = "first:middle last"
+				test "$ORDER" = "last:first:middle"
 				test "$DEFAULT" = default
 				test "$EMPTY" = ""
 				test "$EXISTING" = caller
@@ -1774,7 +1740,7 @@ export async function testHostEnv() {
 				test "$SOURCE_DATE_EPOCH" = 456
 				test "$RUSTFLAGS" = "--cfg before --cfg after"
 				test "$(cargo-env-tool)" = dependency
-				test "$PATH" = "$TOOLS/bin:$CALLER_PATH:/extra"
+				test "$PATH" = "/extra:$TOOLS/bin:$CALLER_PATH"
 				test "$CPATH" = "$TOOLS/include"
 				test "$LIBRARY_PATH" = "$TOOLS/lib:$CALLER_LIBS"
 				test "$(command -v cc)" = "$CALLER_CC"`,
