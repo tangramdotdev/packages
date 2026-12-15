@@ -61,7 +61,7 @@ import * as cargo_ from "./cargo.tg.ts";
 export * as cargo from "./cargo.tg.ts";
 
 export const metadata = {
-	builds: { exports: ["default", "self"] },
+	builds: { exports: ["default", "env", "self"] },
 	homepage: "https://www.rust-lang.org",
 	license: "MIT",
 	name: "rust",
@@ -81,7 +81,27 @@ export type ToolchainArg = {
 	targets?: Array<string>;
 };
 
-export async function self(unresolvedArg?: tg.Unresolved<ToolchainArg>) {
+export type EnvArg = ToolchainArg & {
+	/** Proxy dependency compilations through Tangram by default. */
+	proxy?: boolean;
+	sdk?: std.sdk.Arg;
+};
+
+export async function self(arg?: tg.Unresolved<EnvArg>) {
+	return (await cargo_.development(await tg.resolve(arg ?? {}))).rust;
+}
+
+/** Run a command in the Rust development environment or compose it into a build. */
+export async function env(arg?: tg.Unresolved<EnvArg>) {
+	const { rust, sdks } = await cargo_.development(await tg.resolve(arg ?? {}));
+	return std.env(...sdks, rust);
+}
+
+/** Install the compiler separately so that Cargo can build its own proxy. */
+export async function toolchain(
+	unresolvedArg?: tg.Unresolved<ToolchainArg>,
+	development = false,
+) {
 	const arg = await tg.resolve(unresolvedArg ?? null);
 	// Determine the list of target triples to support other than the inferred host.
 	const detectedHost = std.triple.host();
@@ -132,6 +152,16 @@ export async function self(unresolvedArg?: tg.Unresolved<ToolchainArg>) {
 	// Get all the available packages for the selected profile and target.
 	const packageNames = manifest.profiles[PROFILE];
 	tg.assert(Array.isArray(packageNames));
+	if (development) {
+		for (const tool of ["clippy", "rustfmt"]) {
+			const name = manifest.renames[tool]?.to ?? tool;
+			tg.assert(
+				manifest.pkg[name]?.target[host]?.available,
+				`the ${channel} toolchain does not provide ${tool} for ${host}`,
+			);
+			packageNames.push(name);
+		}
+	}
 	const packages = packageNames.flatMap((packageName) => {
 		const data = manifest.pkg[packageName];
 		const pkg = data?.target[host];
@@ -214,6 +244,15 @@ export async function self(unresolvedArg?: tg.Unresolved<ToolchainArg>) {
 		"bin/rust-gdbgui",
 		"bin/rust-lldb",
 	];
+
+	if (development) {
+		executables.push(
+			"bin/cargo-clippy",
+			"bin/clippy-driver",
+			"bin/cargo-fmt",
+			"bin/rustfmt",
+		);
+	}
 
 	let artifact = tg.directory();
 
@@ -330,6 +369,7 @@ export async function test() {
 	const tests = [];
 
 	tests.push(testHostToolchain());
+	tests.push(testEnv());
 	tests.push(testLlvm());
 	tests.push(testRustObjcopy());
 	tests.push(testCargo());
@@ -347,6 +387,44 @@ export async function testHostToolchain() {
 	console.log("RUST", await rustArtifact.store());
 	await $`rustc --version && cargo --version`.env(rustArtifact);
 	return rustArtifact;
+}
+
+/** Build a workspace executable and an external dependency with the development environment. */
+export async function testEnv() {
+	const dependency = await tg.directory({
+		"Cargo.toml": tg.file(
+			'[package]\nname = "answer"\nversion = "0.1.0"\nedition = "2021"\n',
+		),
+		"src/lib.rs": tg.file("pub fn answer() -> u32 { 42 }"),
+	});
+	const binary = await std.build`
+		export CARGO_HOME="$PWD/cargo-home"
+		export TGRUSTC_SPAWN_LOG="$PWD/spawns"
+		mkdir src
+		cat > Cargo.toml <<EOF
+[package]
+name = "example"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+answer = { path = "${dependency}" }
+EOF
+		echo 'fn main(){println!("{}", answer::answer());}' > src/main.rs
+		cargo fmt
+		cargo fmt --check
+		cargo build --offline
+		test -s "$TGRUSTC_SPAWN_LOG"
+		test "$(target/debug/example)" = 42
+		cargo clippy --offline -- -D warnings
+		cp target/debug/example ${tg.output}
+	`
+		.env(env())
+		.then(tg.File.expect);
+	tg.assert(
+		await std.wrap.Manifest.tryRead(binary),
+		"Cargo did not produce a wrapped executable",
+	);
+	return binary;
 }
 
 import llvmTest from "./tests/llvm.c" with { type: "file" };

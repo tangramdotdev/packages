@@ -3,7 +3,7 @@ import { $ } from "std" with { source: "../std" };
 import openssl from "openssl" with { source: "../openssl.tg.ts" };
 import pkgconf from "pkgconf" with { source: "../pkgconf.tg.ts" };
 import * as proxy_ from "./proxy.tg.ts";
-import { rustTriple, self } from "./tangram.ts";
+import { rustTriple, toolchain, type EnvArg } from "./tangram.ts";
 
 /** Fields shared between sandboxed `build()` and unsandboxed `run()`. */
 type CommonArg = {
@@ -337,11 +337,8 @@ VENDORCFG`;
 		}
 		const sandboxSdk = await tg.build(std.sdk, ...sdkArgs);
 
-		// The host's bare rustup toolchain is not sandbox-safe; the std.wrap-ed
-		// `self()` toolchain runs without a system dynamic linker. Pinning the
-		// same channel as the host means the two rustc binaries produce ABI-
-		// identical rlibs so cargo's per-crate fingerprint accepts both.
-		const toolchainDir = await self({
+		// Match the host compiler channel so that Cargo can use the sandboxed dependencies.
+		const toolchainDir = await toolchain({
 			host: rustHost,
 			channel: effectiveChannel,
 		});
@@ -582,7 +579,7 @@ export async function build(
 	const channel =
 		channel_ ??
 		(runOnHost ? ((await readToolchainChannel(source)) ?? "stable") : "stable");
-	const rustArtifact = await self({
+	const rustArtifact = await toolchain({
 		host: rustHost,
 		target,
 		channel,
@@ -725,25 +722,13 @@ fi`
 		? tg`find "$SCRATCH_TARGET_DIR" -type d -name incremental -prune -exec rm -rf {} +\nmv "$SCRATCH_TARGET_DIR" "${tg.output}/target"`
 		: null;
 
-	// Use the SDK's `gcc` to enable Tangram linking on non-cross builds.
-	let compilerName = "gcc";
-	if (os === "darwin") {
-		compilerName = "clang";
-	}
-	const toolchainEnv = {
-		[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`]: compilerName,
-		RUST_TARGET: target,
-		CARGO_REGISTRIES_CRATES_IO_PROTOCOL: "sparse",
-	};
-	envs.push(toolchainEnv);
-
-	// Point rustc, the cc crate, and build scripts at the macOS SDK for a macOS target on any build machine. On a Linux build machine, the cc crate cannot run `xcrun` to find the SDK.
-	if (std.triple.os(target) === "darwin") {
-		envs.push({
-			MACOSX_DEPLOYMENT_TARGET: std.sdk.macOsDeploymentTarget,
-			SDKROOT: tg`${await std.bootstrap.macOsSdk(undefined, host)}/MacOSX.sdk`,
-		});
-	}
+	const {
+		env: linkerEnv,
+		targetLinkerName,
+		filterLld,
+		lldFilter,
+	} = await linkerEnvironment(rustHost, target, proxyDir);
+	envs.push(linkerEnv);
 
 	if (network) {
 		const certFile = tg`${std.caCertificates()}/cacert.pem`;
@@ -757,53 +742,10 @@ fi`
 		envs.push({ CARGO_NET_OFFLINE: "true" });
 	}
 
-	if (crossCompiling) {
-		const crossEnv = {
-			[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`]: `${target}-cc`,
-			[`AR_${tripleToEnvVar(target)}`]: tg.Mutation.setIfUnset(`${target}-ar`),
-			[`AR_${target}`]: tg.Mutation.setIfUnset(`${target}-ar`),
-			[`CC_${tripleToEnvVar(target)}`]: tg.Mutation.setIfUnset(`${target}-cc`),
-			[`CC_${target}`]: tg.Mutation.setIfUnset(`${target}-cc`),
-			[`CXX_${tripleToEnvVar(target)}`]: tg.Mutation.setIfUnset(
-				`${target}-c++`,
-			),
-			[`CXX_${target}`]: tg.Mutation.setIfUnset(`${target}-c++`),
-		};
-		envs.push(crossEnv);
-	}
-
-	// Link Linux targets other than x86_64 through a script that drops the `-fuse-ld=lld` with which rustc selects its self-contained lld, because that lld cannot run in the sandbox and stable rustc rejects the flag that turns it off on these targets.
-	const targetLinkerName = crossCompiling ? `${target}-cc` : compilerName;
-	const filterLld =
-		std.triple.os(target) === "linux" && std.triple.arch(target) !== "x86_64";
-	const lldFilter = lldFilterScript("TANGRAM_CARGO_TARGET_LINKER");
-	if (filterLld) {
-		const lldFilterEnv = {
-			[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`]: lldFilter,
-			TANGRAM_CARGO_TARGET_LINKER: targetLinkerName,
-		};
-		envs.push(lldFilterEnv);
-	}
-
-	// Link build scripts and proc macros the same way when cross-compiling from a Linux machine other than x86_64, because Cargo links them with the build machine's linker.
-	if (
-		crossCompiling &&
-		os === "linux" &&
-		std.triple.arch(rustHost) !== "x86_64"
-	) {
-		const hostLldFilterEnv = {
-			[`CARGO_TARGET_${tripleToEnvVar(rustHost, true)}_LINKER`]:
-				lldFilterScript("TANGRAM_CARGO_HOST_LINKER"),
-			TANGRAM_CARGO_HOST_LINKER: compilerName,
-		};
-		envs.push(hostLldFilterEnv);
-	}
-
 	if (proxy && proxyDir !== undefined) {
 		const sandboxToolchain = rustArtifact;
 		const sandboxSdk = sdk;
 		const proxyEnv: tg.Unresolved<std.env.Arg> = {
-			RUSTC_WRAPPER: tg`${proxyDir}/bin/tgrustc`,
 			TGRUSTC_SANDBOX_TOOLCHAIN: sandboxToolchain,
 			TGRUSTC_SANDBOX_SDK: sandboxSdk,
 		};
@@ -831,37 +773,6 @@ fi`
 			};
 			envs.push(jobsEnv);
 		}
-	}
-
-	// Link x86_64 GNU/Linux artifacts, including build scripts, with the SDK's linker rather than the Rust toolchain's self-contained lld. Stable rustc selects that lld, and accepts the flag that turns it off, only for x86_64 GNU/Linux, so a cross build passes the flag only to the invocations for that target, which are the ones that name the target when it is the target and the ones that do not when it is the build machine. An x86_64 musl target gets no flag, because rustc does not select lld for it and rejects the flag. The linker script above covers the other Linux architectures.
-	const hostIsX8664 = std.triple.arch(rustHost) === "x86_64";
-	const targetIsX8664Linux =
-		std.triple.arch(target) === "x86_64" &&
-		std.triple.os(target) === "linux" &&
-		std.triple.environment(target) !== "musl";
-	if (os === "linux" && (hostIsX8664 || targetIsX8664Linux)) {
-		const linkerFeatures = "-C linker-features=-lld";
-		// Add the flag to each invocation rather than to `RUSTFLAGS`, so that Cargo still reads the Rust flags in its configuration. Run the script with Bash, because it passes on the variables that Cargo names after hyphenated targets, such as `CARGO_BIN_EXE_my-bin`, which the sandbox's `/bin/sh` removes from the environment.
-		const shebang = "#!/usr/bin/env bash";
-		const namesTarget = `case " $* " in *" --target ${target} "*)`;
-		const exec =
-			proxy && proxyDir !== undefined
-				? 'exec "$TANGRAM_CARGO_RUSTC_PROXY" "$@"'
-				: 'exec "$@"';
-		let script = `${shebang}\n${exec} ${linkerFeatures}\n`;
-		if (!targetIsX8664Linux) {
-			script = `${shebang}\n${namesTarget} ${exec} ;; esac\n${exec} ${linkerFeatures}\n`;
-		} else if (!hostIsX8664) {
-			script = `${shebang}\n${namesTarget} ${exec} ${linkerFeatures} ;; esac\n${exec}\n`;
-		}
-		const wrapper = tg.file(script, { executable: true });
-		const linkerEnv = {
-			RUSTC_WRAPPER: wrapper,
-			...(proxy && proxyDir !== undefined
-				? { TANGRAM_CARGO_RUSTC_PROXY: tg`${proxyDir}/bin/tgrustc` }
-				: {}),
-		};
-		envs.push(linkerEnv);
 	}
 
 	if (verbose) {
@@ -1286,7 +1197,7 @@ export async function cargoVendor(
 		cd "${tg.output}"
 		cargo vendor --versioned-dirs --locked --manifest-path $TGRUSTC_SOURCE_DIR/${manifestPathArg} tg_vendor_dir > "${tg.output}/config"
 	`;
-	const rustArtifact = self();
+	const rustArtifact = toolchain();
 	const sdk = std.sdk();
 	return std.build`${vendorScript}`
 		.checksum("sha256:any")
@@ -1432,6 +1343,165 @@ function trackedEnvValue(names: Array<string>) {
 /** Quote a string as one word of a shell script. */
 function shellQuote(value: string) {
 	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/** Configure Cargo for direct use from a shell, including builds outside a Tangram sandbox. */
+export async function development(arg: EnvArg) {
+	const host = rustTriple(arg.host ?? std.triple.host());
+	const target = arg.target ? rustTriple(arg.target) : host;
+	const rust = await toolchain({ ...arg, host, target }, true);
+	const options = std.sdk.argObject(arg.sdk ?? {}) ?? {};
+	const native = await tg.build(std.sdk, options, { host, target: host });
+	const sdk =
+		host === target
+			? native
+			: await tg.build(std.sdk, options, { host, target });
+	const sdks = host === target ? [native] : [native, sdk];
+	const proxyDir = arg.proxy === false ? undefined : await proxy_.proxy();
+	const linker = await linkerEnvironment(host, target, proxyDir);
+	const env = await std.env.arg(...sdks, rust, linker.env, {
+		...(host === target ? {} : { CARGO_BUILD_TARGET: target }),
+		...(proxyDir
+			? {
+					TGRUSTC_HOST_CARGO: "1",
+					TGRUSTC_COPY_OUTPUTS: "1",
+					TGRUSTC_SANDBOX_TOOLCHAIN: rust,
+					TGRUSTC_SANDBOX_SDK: sdk,
+				}
+			: {}),
+	});
+
+	// Resolve the project directory at invocation time so the same Cargo works in different workspaces.
+	const setup = proxyDir
+		? await tg`
+${callerEnvScript(proxyDir, Object.keys(env))}
+export SOURCE_DATE_EPOCH="\${SOURCE_DATE_EPOCH:-${String(sourceDateEpoch)}}"
+export TGRUSTC_SOURCE_DIR="$PWD"
+export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$PWD"
+`
+		: "";
+	const cargo = await std.wrap(std.wrap.defaultShell({ includeUtils: false }), {
+		args: [
+			"-c",
+			tg`${setup}
+exec "${rust}/bin/cargo" "$@"`,
+			"cargo",
+		],
+		env,
+	});
+	return {
+		rust: await tg.directory(rust, { "bin/cargo": cargo }),
+		sdks,
+	};
+}
+
+async function linkerEnvironment(
+	rustHost: string,
+	target: string,
+	proxyDir?: tg.Unresolved<tg.Directory>,
+) {
+	const os = std.triple.os(rustHost);
+	const crossCompiling = target !== rustHost;
+	const envs: tg.Args<std.env.Arg> = [];
+	if (proxyDir) {
+		envs.push({ RUSTC_WRAPPER: tg`${proxyDir}/bin/tgrustc` });
+	}
+
+	// Select the SDK compiler so the linker proxy wraps the executable.
+	const compilerName = os === "darwin" ? "clang" : "gcc";
+	const targetLinkerName = crossCompiling ? `${target}-cc` : compilerName;
+	const toolchainEnv = {
+		[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`]: targetLinkerName,
+		RUST_TARGET: target,
+		CARGO_REGISTRIES_CRATES_IO_PROTOCOL: "sparse",
+	};
+	envs.push(toolchainEnv);
+
+	// Point rustc, the cc crate, and build scripts at the macOS SDK for a macOS target on any build machine. On a Linux build machine, the cc crate cannot run `xcrun` to find the SDK.
+	if (std.triple.os(target) === "darwin") {
+		envs.push({
+			MACOSX_DEPLOYMENT_TARGET: std.sdk.macOsDeploymentTarget,
+			SDKROOT: tg`${await std.bootstrap.macOsSdk(undefined, rustHost)}/MacOSX.sdk`,
+		});
+	}
+
+	if (crossCompiling) {
+		const crossEnv = {
+			[`AR_${tripleToEnvVar(target)}`]: tg.Mutation.setIfUnset(`${target}-ar`),
+			[`AR_${target}`]: tg.Mutation.setIfUnset(`${target}-ar`),
+			[`CC_${tripleToEnvVar(target)}`]: tg.Mutation.setIfUnset(`${target}-cc`),
+			[`CC_${target}`]: tg.Mutation.setIfUnset(`${target}-cc`),
+			[`CXX_${tripleToEnvVar(target)}`]: tg.Mutation.setIfUnset(
+				`${target}-c++`,
+			),
+			[`CXX_${target}`]: tg.Mutation.setIfUnset(`${target}-c++`),
+		};
+		envs.push(crossEnv);
+	}
+
+	// Link Linux targets other than x86_64 through a script that drops the `-fuse-ld=lld` with which rustc selects its self-contained lld, because that lld cannot run in the sandbox and stable rustc rejects the flag that turns it off on these targets.
+	const filterLld =
+		std.triple.os(target) === "linux" && std.triple.arch(target) !== "x86_64";
+	const lldFilter = lldFilterScript("TANGRAM_CARGO_TARGET_LINKER");
+	if (filterLld) {
+		const lldFilterEnv = {
+			[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`]: lldFilter,
+			TANGRAM_CARGO_TARGET_LINKER: targetLinkerName,
+		};
+		envs.push(lldFilterEnv);
+	}
+
+	// Link build scripts and proc macros the same way when cross-compiling from a Linux machine other than x86_64, because Cargo links them with the build machine's linker.
+	if (
+		crossCompiling &&
+		os === "linux" &&
+		std.triple.arch(rustHost) !== "x86_64"
+	) {
+		const hostLldFilterEnv = {
+			[`CARGO_TARGET_${tripleToEnvVar(rustHost, true)}_LINKER`]:
+				lldFilterScript("TANGRAM_CARGO_HOST_LINKER"),
+			TANGRAM_CARGO_HOST_LINKER: compilerName,
+		};
+		envs.push(hostLldFilterEnv);
+	}
+
+	// Link x86_64 GNU/Linux artifacts, including build scripts, with the SDK's linker rather than the Rust toolchain's self-contained lld. Stable rustc selects that lld, and accepts the flag that turns it off, only for x86_64 GNU/Linux, so a cross build passes the flag only to the invocations for that target, which are the ones that name the target when it is the target and the ones that do not when it is the build machine. An x86_64 musl target gets no flag, because rustc does not select lld for it and rejects the flag. The linker script above covers the other Linux architectures.
+	const hostIsX8664 = std.triple.arch(rustHost) === "x86_64";
+	const targetIsX8664Linux =
+		std.triple.arch(target) === "x86_64" &&
+		std.triple.os(target) === "linux" &&
+		std.triple.environment(target) !== "musl";
+	if (os === "linux" && (hostIsX8664 || targetIsX8664Linux)) {
+		const linkerFeatures = "-C linker-features=-lld";
+		// Add the flag to each invocation rather than to `RUSTFLAGS`, so that Cargo still reads the Rust flags in its configuration. Run the script with Bash, because it passes on the variables that Cargo names after hyphenated targets, such as `CARGO_BIN_EXE_my-bin`, which the sandbox's `/bin/sh` removes from the environment.
+		const shebang = "#!/usr/bin/env bash";
+		const namesTarget = `case " $* " in *" --target ${target} "*)`;
+		const exec =
+			proxyDir !== undefined
+				? 'exec "$TANGRAM_CARGO_RUSTC_PROXY" "$@"'
+				: 'exec "$@"';
+		let script = `${shebang}\n${exec} ${linkerFeatures}\n`;
+		if (!targetIsX8664Linux) {
+			script = `${shebang}\n${namesTarget} ${exec} ;; esac\n${exec} ${linkerFeatures}\n`;
+		} else if (!hostIsX8664) {
+			script = `${shebang}\n${namesTarget} ${exec} ${linkerFeatures} ;; esac\n${exec}\n`;
+		}
+		const wrapper = tg.file(script, { executable: true });
+		const linkerEnv = {
+			RUSTC_WRAPPER: wrapper,
+			...(proxyDir !== undefined
+				? { TANGRAM_CARGO_RUSTC_PROXY: tg`${proxyDir}/bin/tgrustc` }
+				: {}),
+		};
+		envs.push(linkerEnv);
+	}
+
+	return {
+		env: await std.env.compose(...envs),
+		targetLinkerName,
+		filterLld,
+		lldFilter,
+	};
 }
 
 /** Create a linker script that drops the `-fuse-ld=lld` argument and runs the linker named by the environment variable. */
@@ -1758,7 +1828,7 @@ export async function testHostEnv() {
 		env CFLAGS_aarch64-unknown-linux-gnu=-O2 EMPTY="" EXISTING=caller SOURCE_DATE_EPOCH=123 ORDER=middle RUSTFLAGS="--cfg before" ${variables} ${shell} -c "$SCRIPT" -- build --offline
 		./target/debug/hello-codegen > ${tg.output}
 	`
-		.env(self(), std.sdk(), {
+		.env(toolchain(), std.sdk(), {
 			EXPECTED_LITERAL: literal,
 			SCRIPT: script,
 			TOOLS: tools,
