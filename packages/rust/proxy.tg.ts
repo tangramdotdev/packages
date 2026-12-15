@@ -782,26 +782,19 @@ function crateStats(stats: Array<RustcStats>) {
 /** The development Cargo reuses a dependency, a build script, and its output from a default sandboxed build with the same profile. */
 export async function testDevelopmentCache() {
 	const source = await tests.get("hello-world").then(tg.Directory.expect);
-	const lock = await source.get("Cargo.lock").then(tg.File.expect);
-	const vendor = await tg.build(cargo.vendorDependencies, lock);
 	const sandbox = await cargo.build({ source, captureStderr: true });
-	const log = await std.build`
+	const direct = await std.build`
 		export CARGO_HOME="$PWD/home"
 		export CARGO_TARGET_DIR="$PWD/target"
-		mkdir "$CARGO_HOME"
-		cat > "$CARGO_HOME/config.toml" <<EOF
-[source.crates-io]
-replace-with = "vendored-sources"
-[source.vendored-sources]
-directory = "${vendor}"
-EOF
+		mkdir "$CARGO_HOME" "${tg.output}"
+		echo '${cargo.vendoredSources({ source })}' > "$CARGO_HOME/config.toml"
+		log="${tg.output}/cargo-stderr.log"
 		cd ${source}
-		cargo build --release --offline 2> "${tg.output}" || { cat "${tg.output}"; exit 1; }
-		find "$CARGO_TARGET_DIR" -name stderr -exec cat {} + >> "${tg.output}"
+		cargo build --release --offline 2> "$log" || { cat "$log"; exit 1; }
+		find "$CARGO_TARGET_DIR" -name stderr -exec cat {} + >> "$log"
 	`
 		.env(developmentEnv())
-		.then(tg.File.expect);
-	const direct = await tg.directory({ "cargo-stderr.log": log });
+		.then(tg.Directory.expect);
 	await assertUnchanged(sandbox, direct, {
 		itoa: true,
 		"build_script_build(hello_world)": true,

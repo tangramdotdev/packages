@@ -59,6 +59,7 @@ export {
 
 import * as cargo_ from "./cargo.tg.ts";
 export * as cargo from "./cargo.tg.ts";
+export { testDevelopmentWorkspace as testEnv } from "./cargo.tg.ts";
 
 export const metadata = {
 	builds: { exports: ["default", "env", "self"] },
@@ -245,13 +246,12 @@ export async function toolchain(
 		"bin/rust-lldb",
 	];
 
+	const subcommands = ["bin/cargo-clippy", "bin/cargo-fmt"];
+	const gnuLinux =
+		std.triple.os(host) === "linux" && std.triple.environment(host) !== "musl";
 	if (development) {
-		executables.push(
-			"bin/cargo-clippy",
-			"bin/clippy-driver",
-			"bin/cargo-fmt",
-			"bin/rustfmt",
-		);
+		executables.push("bin/clippy-driver", "bin/rustfmt");
+		if (!gnuLinux) executables.push(...subcommands);
 	}
 
 	let artifact = tg.directory();
@@ -266,6 +266,32 @@ export async function toolchain(
 		artifact = tg.directory(artifact, {
 			[executable]: wrapped,
 		});
+	}
+
+	// The Cargo subcommands look for their drivers beside /proc/self/exe, which points to the loader on Linux.
+	if (development && gnuLinux) {
+		const { ldso, libDir } = await std.sdk.toolchainComponents({
+			env,
+			host,
+			target: host,
+		});
+		tg.assert(ldso);
+		const drivers = tg.directory(artifact, { "bin/ld.so": ldso });
+		const interpreter = {
+			kind: "normal" as const,
+			executable: tg.symlink(tg`${drivers}/bin/ld.so`),
+			args: [
+				"--inhibit-cache",
+				"--library-path",
+				tg`${libDir}:${rustInstall}/lib`,
+			],
+		};
+		for (const executable of subcommands) {
+			const unwrapped = rustInstall.get(executable).then(tg.File.expect);
+			artifact = tg.directory(artifact, {
+				[executable]: std.wrap(unwrapped, { interpreter }),
+			});
+		}
 	}
 
 	return artifact;
@@ -369,7 +395,6 @@ export async function test() {
 	const tests = [];
 
 	tests.push(testHostToolchain());
-	tests.push(testEnv());
 	tests.push(testDevelopmentRustc());
 	tests.push(testLlvm());
 	tests.push(testRustObjcopy());
@@ -404,44 +429,6 @@ export async function testDevelopmentRustc() {
 		"rustc did not produce a wrapped executable",
 	);
 	return true;
-}
-
-/** Build a workspace executable and an external dependency with the development environment. */
-export async function testEnv() {
-	const dependency = await tg.directory({
-		"Cargo.toml": tg.file(
-			'[package]\nname = "answer"\nversion = "0.1.0"\nedition = "2021"\n',
-		),
-		"src/lib.rs": tg.file("pub fn answer() -> u32 { 42 }"),
-	});
-	const binary = await std.build`
-		export CARGO_HOME="$PWD/cargo-home"
-		export TGRUSTC_SPAWN_LOG="$PWD/spawns"
-		mkdir src
-		cat > Cargo.toml <<EOF
-[package]
-name = "example"
-version = "0.1.0"
-edition = "2021"
-[dependencies]
-answer = { path = "${dependency}" }
-EOF
-		echo 'fn main(){println!("{}", answer::answer());}' > src/main.rs
-		cargo fmt
-		cargo fmt --check
-		cargo build --offline
-		test -s "$TGRUSTC_SPAWN_LOG"
-		test "$(target/debug/example)" = 42
-		cargo clippy --offline -- -D warnings
-		cp target/debug/example ${tg.output}
-	`
-		.env(env())
-		.then(tg.File.expect);
-	tg.assert(
-		await std.wrap.Manifest.tryRead(binary),
-		"Cargo did not produce a wrapped executable",
-	);
-	return binary;
 }
 
 import llvmTest from "./tests/llvm.c" with { type: "file" };

@@ -623,11 +623,6 @@ directory = "${vendoredDir}"`;
 
 	const proxyDir = proxy ? tg.build(proxy_.proxy) : undefined;
 
-	// Compile build scripts through the proxy and leave launchers for Cargo to run them in the sandbox.
-	if (proxy && proxyDir !== undefined) {
-		envs.push({ TGRUSTC_PROXY_BUILD_SCRIPTS: tg`${proxyDir}/bin/tgrustc` });
-	}
-
 	// In a proxied host build, copy cached outputs so that the user owns them, and turn off incremental compilation, because a compilation in a sandbox cannot use the incremental directory, whose path in the target directory would vary its key.
 	if (proxy && runOnHost) {
 		envs.push({
@@ -662,9 +657,12 @@ directory = "${vendoredDir}"`;
 	const manifestPathArg = manifestSubdir
 		? `${manifestSubdir}/Cargo.toml`
 		: `"Cargo.toml"`;
-	// Match Cargo's native compilation mode so that it computes the same crate metadata in the development environment.
+	// Match native Cargo's crate metadata unless we need to override a configured target or build for a specific target.
 	const explicitTarget =
-		crossCompiling || runOnHost || target_ !== undefined || !!unwrapped;
+		target_ !== undefined ||
+		!!unwrapped ||
+		(env_ && "CARGO_BUILD_TARGET" in env_) ||
+		(await hasConfiguredTarget(source, manifestSubdir));
 	const targetDirectory = explicitTarget ? `${target}/` : "";
 	const cargoArgs = [
 		`${profileFlag} ${profile}`,
@@ -738,7 +736,6 @@ fi`
 	const {
 		env: linkerEnv,
 		targetLinkerName,
-		filterLld,
 		lldFilter,
 	} = await linkerEnvironment(rustHost, target, proxyDir);
 	envs.push(linkerEnv);
@@ -755,14 +752,12 @@ fi`
 		envs.push({ CARGO_NET_OFFLINE: "true" });
 	}
 
-	if (proxy && proxyDir !== undefined) {
-		const sandboxToolchain = rustArtifact;
-		const sandboxSdk = sdk;
-		const proxyEnv: tg.Unresolved<std.env.Arg> = {
-			TGRUSTC_SANDBOX_TOOLCHAIN: sandboxToolchain,
-			TGRUSTC_SANDBOX_SDK: sandboxSdk,
-		};
-		envs.push(proxyEnv);
+	if (proxyDir) {
+		envs.push({
+			TGRUSTC_PROXY_BUILD_SCRIPTS: tg`${proxyDir}/bin/tgrustc`,
+			TGRUSTC_SANDBOX_TOOLCHAIN: rustArtifact,
+			TGRUSTC_SANDBOX_SDK: sdk,
+		});
 	}
 
 	if (trackedEnv.length > 0) {
@@ -832,7 +827,7 @@ fi`
 		const linkerEnv =
 			linker === undefined
 				? {}
-				: filterLld
+				: lldFilter
 					? {
 							[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`]:
 								lldFilter,
@@ -1306,6 +1301,23 @@ export async function vendorPackage(
 	});
 }
 
+/** Cargo searches the manifest directory and its ancestors for a default target, which changes the output directory even for native builds. */
+async function hasConfiguredTarget(source: tg.Directory, manifestSubdir = "") {
+	const parts = manifestSubdir.split("/").filter(Boolean);
+	do {
+		const path = [...parts, ".cargo/config"].join("/");
+		const file =
+			(await source.tryGet(path)) ?? (await source.tryGet(`${path}.toml`));
+		if (file instanceof tg.File) {
+			const config = tg.encoding.toml.decode(await file.text) as {
+				build?: { target?: unknown };
+			};
+			if (config.build?.target !== undefined) return true;
+		}
+	} while (parts.pop());
+	return false;
+}
+
 /** Read the toolchain channel from rust-toolchain.toml if present in a source directory. */
 async function readToolchainChannel(
 	dir: tg.Directory,
@@ -1353,20 +1365,17 @@ function shellQuote(value: string) {
 	return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-// Keep the first occurrence of each search directory when a build or a wrapper adds the SDK and the utilities again.
+// Keep the SDK paths once and omit the development launchers from the proxy's inputs.
 const normalizePaths = `
 for name in PATH CPATH LIBRARY_PATH; do
-	if [[ -n "\${!name:-}" ]]; then
-		IFS=: read -r -a directories <<< "\${!name}"
-		unique=()
-		for directory in "\${directories[@]}"; do
-			for previous in "\${unique[@]}"; do
-				if [[ "$directory" = "$previous" ]]; then continue 2; fi
-			done
-			unique+=("$directory")
-		done
-		printf -v "$name" '%s' "$(IFS=:; echo "\${unique[*]}")"
-	fi
+	[[ -n "\${!name:-}" ]] || continue
+	IFS=: read -r -a directories <<< "\${!name}"
+	unique=
+	for directory in "\${directories[@]}"; do
+		[[ "$name" = PATH && "$directory/../libexec/toolchain" -ef "$TGRUSTC_SANDBOX_TOOLCHAIN" ]] && continue
+		[[ ":$unique:" = *":$directory:"* ]] || unique+="\${unique:+:}$directory"
+	done
+	printf -v "$name" '%s' "$unique"
 done
 `;
 
@@ -1385,7 +1394,7 @@ for arg in "$@"; do
 	previous="$arg"
 done
 project_dir="$PWD"
-if manifest="$("$cargo" locate-project --workspace --message-format plain "\${manifest_args[@]}" 2>/dev/null)"; then
+if manifest="$("$TGRUSTC_SANDBOX_TOOLCHAIN/bin/cargo" locate-project --workspace --message-format plain "\${manifest_args[@]}" 2>/dev/null)"; then
 	project_dir="\${manifest%/*}"
 fi
 project_dir="$(cd "$project_dir" && pwd -P)"
@@ -1406,30 +1415,18 @@ export async function development(arg: EnvArg) {
 	const proxyDir =
 		arg.proxy === false ? undefined : await tg.build(proxy_.proxy);
 	const linker = await linkerEnvironment(host, target, proxyDir);
-	const rustcWrapper = proxyDir
-		? await std.env.tryGetKey({ env: linker.env, key: "RUSTC_WRAPPER" })
-		: undefined;
 
-	// Give each variable a default rather than a value, so that the caller can choose another linker.
+	// Let the caller override the linker and disable the proxy with an empty RUSTC_WRAPPER.
+	let rustcWrapper: tg.Template | undefined;
 	const defaults: std.env.EnvObject = {};
 	if (host !== target) {
 		defaults["CARGO_BUILD_TARGET"] = await tg.Mutation.setIfUnset(target);
 	}
-	for (const [name, value] of Object.entries<tg.MaybeMutation<tg.Template.Arg>>(
-		linker.env as Record<string, tg.MaybeMutation<tg.Template.Arg>>,
-	)) {
-		// The script below sets the proxy.
+	for await (const [name, value] of std.env.envVars(linker.env)) {
 		if (proxyDir && name === "RUSTC_WRAPPER") {
-			continue;
-		}
-		if (!(value instanceof tg.Mutation)) {
+			rustcWrapper = value;
+		} else if (value !== undefined) {
 			defaults[name] = await tg.Mutation.setIfUnset(value);
-		} else if (value.inner.kind === "set") {
-			defaults[name] = await tg.Mutation.setIfUnset(
-				value.inner.value as tg.Template.Arg,
-			);
-		} else {
-			defaults[name] = value;
 		}
 	}
 	const env = await std.env.arg(
@@ -1439,27 +1436,26 @@ export async function development(arg: EnvArg) {
 		defaults,
 	);
 
-	// Proxy dependencies and build scripts unless the caller sets `RUSTC_WRAPPER`, which can be empty.
-	const setup = proxyDir
-		? await tg`
+	const setup =
+		proxyDir && rustcWrapper
+			? await tg`
 if [ -z "\${RUSTC_WRAPPER+set}" ]; then
 	${callerEnvScript(proxyDir, [...Object.keys(env), "GCONV_PATH", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE"])}
 	export SOURCE_DATE_EPOCH="\${SOURCE_DATE_EPOCH:-${String(sourceDateEpoch)}}"
 	${std.triple.os(host) === "darwin" ? 'export ZERO_AR_DATE="${ZERO_AR_DATE:-1}"' : ""}
-	cargo="${rust}/bin/cargo"
+	export TGRUSTC_SANDBOX_TOOLCHAIN="${rust}"
 	source "${tg.file(workspaceSetup)}"
-	export RUSTC_WRAPPER="${rustcWrapper ?? null}"
+	export RUSTC_WRAPPER="${rustcWrapper}"
 	export TGRUSTC_COPY_OUTPUTS=1
 	export TGRUSTC_HOST_CARGO=1
 	export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$project_dir"
 	export TGRUSTC_SANDBOX_SDK="${sdk}"
-	export TGRUSTC_SANDBOX_TOOLCHAIN="${rust}"
 	export TGRUSTC_SOURCE_DIR="$project_dir"
 	export TGRUSTC_RUNNER_WORKSPACE="$project_dir"
 	export TGRUSTC_PROXY_BUILD_SCRIPTS="${proxyDir}/bin/tgrustc"
 fi
 `
-		: "";
+			: "";
 	const shell = std.wrap.defaultShell({ includeUtils: false });
 	const configured = std.wrap(shell, {
 		args: [
@@ -1478,15 +1474,6 @@ exec "${rust}/bin/cargo" "$@"`,
 			tg`if [ -n "\${TGRUSTC_HOST_CARGO+set}\${TGRUSTC_SOURCE_DIR+set}" ]; then
 	exec "${rust}/bin/cargo" "$@"
 fi
-# Remove the development launchers from the search path before adding the underlying toolchain.
-IFS=: read -r -a paths <<< "$PATH"
-for directory in "\${paths[@]}"; do
-	if [[ "$directory/../libexec/toolchain" -ef "${rust}" ]]; then
-		path=":$PATH:"
-		path="\${path//:"$directory":/:}"
-		PATH="\${path:1:\${#path}-2}"
-	fi
-done
 exec "${configured}" "$@"`,
 			"cargo",
 		],
@@ -1499,14 +1486,16 @@ exec "${configured}" "$@"`,
 	return {
 		rust: await tg.directory(rust, {
 			"bin/cargo": cargo,
-			"libexec/toolchain": tg.symlink({ artifact: rust }),
+			...(proxyDir
+				? { "libexec/toolchain": tg.symlink({ artifact: rust }) }
+				: {}),
 			...(rustc ? { "bin/rustc": rustc } : {}),
 		}),
 		sdks,
 	};
 }
 
-/** Use the SDK driver for configured Linux targets and preserve explicit linker choices. */
+/** Prepend the SDK linker for configured Linux targets so that a later linker argument takes precedence. */
 async function developmentRustc(
 	rust: tg.Directory,
 	sdks: tg.Directory[],
@@ -1528,8 +1517,6 @@ previous=
 for arg in "$@"; do
 	case "$arg" in
 		--target=*) target="\${arg#--target=}" ;;
-		-Clinker=*|--codegen=linker=*) exec "${rust}/bin/rustc" "$@" ;;
-		linker=*) if [[ "$previous" = -C || "$previous" = --codegen ]]; then exec "${rust}/bin/rustc" "$@"; fi ;;
 		*) if [ "$previous" = --target ]; then target="$arg"; fi ;;
 	esac
 	previous="$arg"
@@ -1553,70 +1540,50 @@ async function linkerEnvironment(
 ) {
 	const os = std.triple.os(rustHost);
 	const crossCompiling = target !== rustHost;
-	const envs: tg.Args<std.env.Arg> = [];
-	if (proxyDir) {
-		envs.push({ RUSTC_WRAPPER: tg`${proxyDir}/bin/tgrustc` });
-	}
-
-	// Select the SDK compiler so the linker proxy wraps the executable.
 	const compilerName = os === "darwin" ? "clang" : "gcc";
 	const targetLinkerName = crossCompiling ? `${target}-cc` : compilerName;
-	const toolchainEnv = {
-		[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`]: targetLinkerName,
+	const proxy = proxyDir ? await tg`${proxyDir}/bin/tgrustc` : undefined;
+
+	// On Linux targets other than x86_64, stable rustc needs a linker script to drop -fuse-ld=lld.
+	const lldFilter =
+		std.triple.os(target) === "linux" && std.triple.arch(target) !== "x86_64"
+			? await lldFilterScript("TANGRAM_CARGO_TARGET_LINKER")
+			: undefined;
+	const env: std.env.EnvObject = {
+		[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`]:
+			lldFilter ?? targetLinkerName,
 		RUST_TARGET: target,
 		CARGO_REGISTRIES_CRATES_IO_PROTOCOL: "sparse",
 	};
-	envs.push(toolchainEnv);
+	if (proxy) env["RUSTC_WRAPPER"] = proxy;
+	if (lldFilter) env["TANGRAM_CARGO_TARGET_LINKER"] = targetLinkerName;
 
-	// Point rustc, the cc crate, and build scripts at the macOS SDK for a macOS target on any build machine. On a Linux build machine, the cc crate cannot run `xcrun` to find the SDK.
+	// Build scripts on a Linux host cannot use xcrun to find the macOS SDK.
 	if (std.triple.os(target) === "darwin") {
-		envs.push({
-			MACOSX_DEPLOYMENT_TARGET: std.sdk.macOsDeploymentTarget,
-			SDKROOT: tg`${await std.bootstrap.macOsSdk(undefined, rustHost)}/MacOSX.sdk`,
-		});
+		env["MACOSX_DEPLOYMENT_TARGET"] = std.sdk.macOsDeploymentTarget;
+		env["SDKROOT"] =
+			await tg`${std.bootstrap.macOsSdk(undefined, rustHost)}/MacOSX.sdk`;
 	}
 
 	if (crossCompiling) {
-		const crossEnv = {
-			[`AR_${tripleToEnvVar(target)}`]: tg.Mutation.setIfUnset(`${target}-ar`),
-			[`AR_${target}`]: tg.Mutation.setIfUnset(`${target}-ar`),
-			[`CC_${tripleToEnvVar(target)}`]: tg.Mutation.setIfUnset(`${target}-cc`),
-			[`CC_${target}`]: tg.Mutation.setIfUnset(`${target}-cc`),
-			[`CXX_${tripleToEnvVar(target)}`]: tg.Mutation.setIfUnset(
-				`${target}-c++`,
-			),
-			[`CXX_${target}`]: tg.Mutation.setIfUnset(`${target}-c++`),
-		};
-		envs.push(crossEnv);
+		for (const [name, tool] of Object.entries({
+			AR: "ar",
+			CC: "cc",
+			CXX: "c++",
+		})) {
+			const value = await tg.Mutation.setIfUnset(`${target}-${tool}`);
+			env[`${name}_${tripleToEnvVar(target)}`] = value;
+			env[`${name}_${target}`] = value;
+		}
+		// Build scripts and procedural macros also need the native linker.
+		if (os === "linux" && std.triple.arch(rustHost) !== "x86_64") {
+			env[`CARGO_TARGET_${tripleToEnvVar(rustHost, true)}_LINKER`] =
+				await lldFilterScript("TANGRAM_CARGO_HOST_LINKER");
+			env["TANGRAM_CARGO_HOST_LINKER"] = compilerName;
+		}
 	}
 
-	// Link Linux targets other than x86_64 through a script that drops the `-fuse-ld=lld` with which rustc selects its self-contained lld, because that lld cannot run in the sandbox and stable rustc rejects the flag that turns it off on these targets.
-	const filterLld =
-		std.triple.os(target) === "linux" && std.triple.arch(target) !== "x86_64";
-	const lldFilter = lldFilterScript("TANGRAM_CARGO_TARGET_LINKER");
-	if (filterLld) {
-		const lldFilterEnv = {
-			[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`]: lldFilter,
-			TANGRAM_CARGO_TARGET_LINKER: targetLinkerName,
-		};
-		envs.push(lldFilterEnv);
-	}
-
-	// Link build scripts and proc macros the same way when cross-compiling from a Linux machine other than x86_64, because Cargo links them with the build machine's linker.
-	if (
-		crossCompiling &&
-		os === "linux" &&
-		std.triple.arch(rustHost) !== "x86_64"
-	) {
-		const hostLldFilterEnv = {
-			[`CARGO_TARGET_${tripleToEnvVar(rustHost, true)}_LINKER`]:
-				lldFilterScript("TANGRAM_CARGO_HOST_LINKER"),
-			TANGRAM_CARGO_HOST_LINKER: compilerName,
-		};
-		envs.push(hostLldFilterEnv);
-	}
-
-	// Link x86_64 GNU/Linux artifacts, including build scripts, with the SDK's linker rather than the Rust toolchain's self-contained lld. Stable rustc selects that lld, and accepts the flag that turns it off, only for x86_64 GNU/Linux, so a cross build passes the flag only to the invocations for that target, which are the ones that name the target when it is the target and the ones that do not when it is the build machine. An x86_64 musl target gets no flag, because rustc does not select lld for it and rejects the flag. The linker script above covers the other Linux architectures.
+	// Only x86_64 GNU/Linux accepts the flag that disables the self-contained lld.
 	const hostIsX8664 = std.triple.arch(rustHost) === "x86_64";
 	const targetIsX8664Linux =
 		std.triple.arch(target) === "x86_64" &&
@@ -1624,35 +1591,21 @@ async function linkerEnvironment(
 		std.triple.environment(target) !== "musl";
 	if (os === "linux" && (hostIsX8664 || targetIsX8664Linux)) {
 		const linkerFeatures = "-C linker-features=-lld";
-		// Add the flag to each invocation rather than to `RUSTFLAGS`, so that Cargo still reads the Rust flags in its configuration. Run the script with Bash, because it passes on the variables that Cargo names after hyphenated targets, such as `CARGO_BIN_EXE_my-bin`, which the sandbox's `/bin/sh` removes from the environment.
+		// Preserve project rustflags and use Bash to pass through variables with hyphens in their names.
 		const shebang = "#!/usr/bin/env bash";
 		const namesTarget = `case " $* " in *" --target ${target} "*)`;
-		const exec =
-			proxyDir !== undefined
-				? 'exec "$TANGRAM_CARGO_RUSTC_PROXY" "$@"'
-				: 'exec "$@"';
+		const exec = proxy ? 'exec "$TANGRAM_CARGO_RUSTC_PROXY" "$@"' : 'exec "$@"';
 		let script = `${shebang}\n${exec} ${linkerFeatures}\n`;
 		if (!targetIsX8664Linux) {
 			script = `${shebang}\n${namesTarget} ${exec} ;; esac\n${exec} ${linkerFeatures}\n`;
 		} else if (!hostIsX8664) {
 			script = `${shebang}\n${namesTarget} ${exec} ${linkerFeatures} ;; esac\n${exec}\n`;
 		}
-		const wrapper = tg.file(script, { executable: true });
-		const linkerEnv = {
-			RUSTC_WRAPPER: wrapper,
-			...(proxyDir !== undefined
-				? { TANGRAM_CARGO_RUSTC_PROXY: tg`${proxyDir}/bin/tgrustc` }
-				: {}),
-		};
-		envs.push(linkerEnv);
+		env["RUSTC_WRAPPER"] = await tg.file(script, { executable: true });
+		if (proxy) env["TANGRAM_CARGO_RUSTC_PROXY"] = proxy;
 	}
 
-	return {
-		env: await std.env.compose(...envs),
-		targetLinkerName,
-		filterLld,
-		lldFilter,
-	};
+	return { env, targetLinkerName, lldFilter };
 }
 
 /** Create a linker script that drops the `-fuse-ld=lld` argument and runs the linker named by the environment variable. */
@@ -1729,34 +1682,41 @@ function developmentWorkspace() {
 
 /** The development environment proxies only the dependency outside of the workspace, and Clippy succeeds, wherever Cargo runs. */
 export async function testDevelopmentWorkspace() {
-	await std.build`
+	const binary = await std.build`
 		cp -R ${developmentWorkspace()} source
 		chmod -R u+w source
 		ln -s source link
 		root="$PWD"
 		export CARGO_HOME="$root/cargo-home"
+		export CARGO_TARGET_DIR="$root/target"
 		check() {
 			directory="$1"
 			shift
-			for subcommand in build clippy; do
-				export CARGO_TARGET_DIR="$root/target"
-				export TGRUSTC_SPAWN_LOG="$root/spawns"
-				rm -rf "$CARGO_TARGET_DIR" "$TGRUSTC_SPAWN_LOG"
+			for subcommand in clippy build; do
+				rm -rf "$CARGO_TARGET_DIR"
 				(cd "$directory" && cargo "$subcommand" --offline "$@") 2> log || { cat log; exit 1; }
 				cat log
 				grep -q 'proxy_complete crate_name=dependency' log
 				test "$(grep -c proxy_complete log)" = 1
 			done
 		}
+		(cd source/workspace && cargo fmt --all --check)
 		check "$root/source/workspace"
 		check "$root/source/workspace/app"
 		check "$root/link/workspace"
 		check "$root/link/workspace/app"
 		check "$root" --manifest-path source/workspace/app/Cargo.toml
 		check "$root" --manifest-path=link/workspace/Cargo.toml
-		echo passed > ${tg.output}
-	`.env(developmentEnv());
-	return true;
+		test "$("$CARGO_TARGET_DIR/debug/app")" = 3
+		cp "$CARGO_TARGET_DIR/debug/app" "${tg.output}"
+	`
+		.env(developmentEnv())
+		.then(tg.File.expect);
+	tg.assert(
+		await std.wrap.Manifest.tryRead(binary),
+		"Cargo did not produce a wrapped executable",
+	);
+	return binary;
 }
 
 /** The caller can replace the linker and turn off the proxy of the development environment, and `build` keeps its own configuration when its environment includes the development Cargo. */
@@ -2743,6 +2703,9 @@ export async function testConfig() {
 		".cargo": fixture.get(".cargo"),
 		project: tg.directory(fixture, {
 			".cargo/config.toml": tg.file(`
+[build]
+target = "${rustTriple(std.triple.host())}"
+
 [env]
 TANGRAM_CONFIG_MESSAGE = { value = "message.txt", relative = true }
 `),
