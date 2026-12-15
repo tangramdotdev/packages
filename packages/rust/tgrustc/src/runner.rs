@@ -174,10 +174,11 @@ fn substitutions(
 
 // The source a build script runs against, with the host directory that it stands for. A crate inside the Cargo source gets the workspace from `TGRUSTC_RUNNER_WORKSPACE` with its own crate grafted in. A sandboxed build filters that workspace, so editing another crate's Rust code does not change the inputs. Any other crate gets only its own directory, because a package from a registry or a vendor directory cannot rely on files outside of it.
 async fn source(manifest_dir: &Path) -> tg::Result<(tg::Artifact, PathBuf)> {
-	let crate_artifact = source::crate_source(manifest_dir).await?;
-	if std::env::var_os("TGRUSTC_RUNNER_WORKSPACE").is_none() {
+	let output = outer::checkin(manifest_dir).await?;
+	let crate_artifact = tg::Artifact::with_referent(output.artifact);
+	let Some(workspace) = outer::checkin_env_artifact("TGRUSTC_RUNNER_WORKSPACE").await? else {
 		return Ok((crate_artifact, manifest_dir.to_owned()));
-	}
+	};
 	let source_dir = std::env::var_os("TGRUSTC_SOURCE_DIR").ok_or_else(|| {
 		tg::error!("TGRUSTC_SOURCE_DIR must be set with TGRUSTC_RUNNER_WORKSPACE")
 	})?;
@@ -188,9 +189,7 @@ async fn source(manifest_dir: &Path) -> tg::Result<(tg::Artifact, PathBuf)> {
 	if subpath.as_os_str().is_empty() {
 		return Ok((crate_artifact, manifest_dir.to_owned()));
 	}
-	let workspace = outer::checkin_env_artifact("TGRUSTC_RUNNER_WORKSPACE")
-		.await?
-		.ok_or_else(|| tg::error!("expected a runner workspace"))?
+	let workspace = workspace
 		.try_unwrap_directory()
 		.map_err(|_| tg::error!("expected TGRUSTC_RUNNER_WORKSPACE to be a directory"))?;
 	let workspace = graft(workspace, subpath, crate_artifact).await?;
@@ -400,13 +399,11 @@ fn replace_rerun_paths(stdout: &str, source_dir: &str) -> String {
 // Leave the variables that the build tracks and the caller's variables of a host build out of a build script's run, and return the values that it held for them.
 fn exclude_env(env: &mut tg::value::Map) -> tg::Result<tg::value::Map> {
 	let mut excluded = caller::exclude_tracked(env, &caller::tracked());
-	let caller = caller::read().unwrap_or_default();
+	let Some(caller) = caller::read() else {
+		return Ok(excluded);
+	};
 	let caller = caller::exclude(env, &caller, |name| std::env::var_os(name))?;
 	excluded.extend(caller);
-
-	// Nested Cargo invocations in the runner have no network access.
-	env.entry("CARGO_NET_OFFLINE".to_owned())
-		.or_insert_with(|| "true".to_owned().into());
 	Ok(excluded)
 }
 

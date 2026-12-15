@@ -141,10 +141,10 @@ export type RunArg = CommonArg & {
 	/** Cargo.lock file for vendoring (alternative to providing full source). An unwrapped build requires the full source instead. */
 	cargoLock?: tg.File;
 
-	/** When proxy is true, whether workspace members should be compiled directly via passthrough. An unwrapped build compiles workspace members through the proxy and does not support passthrough. Default: true. */
+	/** When proxy is true, whether workspace members should be compiled directly via passthrough. An unwrapped build compiles workspace members through the proxy and does not support passthrough. Defaults to true when `targetDir` is set and false otherwise. */
 	passthrough?: boolean;
 
-	/** The target directory, which is outside of Tangram. `true` uses the directory that the host's Cargo would choose, and a path uses that directory. Default: true. */
+	/** Share a target directory with the host's Cargo, which then compiles the workspace incrementally with the host's toolchain. `true` uses the directory that the host's Cargo would choose, and a path uses that directory. By default, Cargo runs with Tangram's toolchain, compiles every crate and runs every build script through the proxy, and writes to `target/tangram` in the workspace, unless the caller sets `CARGO_TARGET_DIR`. */
 	targetDir?: true | string;
 };
 
@@ -207,7 +207,7 @@ async function requireSource(
 	return { source, ...rest };
 }
 
-/** Create a command to run Cargo on the host. The command uses the host's default target directory and enables the rustc proxy unless overridden. */
+/** Create a command to run Cargo on the host. The command builds like `build` does, with Tangram's toolchain and the rustc proxy, unless `targetDir` selects a target directory to share with the host's Cargo. */
 export async function run(...args: tg.Args<RunArg>): Promise<tg.Command> {
 	const resolved = await runArg(...args);
 	if (resolved.unwrapped) {
@@ -231,7 +231,6 @@ async function runCommand(resolved: ResolvedRunArg): Promise<tg.Command> {
 		host,
 		manifestSubdir,
 		parallelJobs,
-		passthrough = true,
 		pre,
 		proxy = true,
 		source,
@@ -240,6 +239,8 @@ async function runCommand(resolved: ResolvedRunArg): Promise<tg.Command> {
 		trackedEnv = [],
 		useCargoVendor = false,
 	} = resolved;
+	const shareTarget = targetDir !== undefined;
+	const passthrough = resolved.passthrough ?? shareTarget;
 	const rustHost = rustTriple(host);
 	const target = target_ ? rustTriple(target_) : rustHost;
 	const crossCompiling = target !== rustHost;
@@ -301,7 +302,7 @@ VENDORCFG`;
 		exports["CARGO_TARGET_DIR"] = targetDir;
 	}
 
-	if (crossCompiling) {
+	if (crossCompiling && shareTarget) {
 		exports["CARGO_BUILD_TARGET"] = target;
 		exports[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`] =
 			`${target}-cc`;
@@ -328,9 +329,23 @@ VENDORCFG`;
 		exported.push("TGRUSTC_PASSTHROUGH_PROJECT_DIR");
 	}
 
-	const proxyDir = proxy ? tg.build(proxy_.proxy) : undefined;
+	const tools = shareTarget
+		? undefined
+		: await developmentTools({
+				channel: effectiveChannel,
+				host,
+				proxy,
+				...std.args.optional("sdk", resolved.sdk),
+				target,
+			});
+	const proxyDir = tools ? tools.proxyDir : proxy ? proxy_.proxy() : undefined;
 	let proxySetup: string | tg.Template = "";
-	if (proxyDir !== undefined) {
+	if (tools) {
+		proxySetup = await tg`${workspaceSetup(tools.rust)}
+export CARGO_TARGET_DIR="\${CARGO_TARGET_DIR:-$project_dir/target/tangram}"
+${proxyScript(tools)}`;
+		exported.push("CARGO_TARGET_DIR", ...proxyVariables);
+	} else if (proxyDir !== undefined) {
 		const sdkArgs: Array<std.sdk.ArgObject> = [
 			{ host: rustHost, target: rustHost },
 		];
@@ -343,7 +358,10 @@ VENDORCFG`;
 		}
 		const sandboxSdk = await tg.build(std.sdk, ...sdkArgs);
 
-		// Match the host compiler channel so that Cargo can use the sandboxed dependencies.
+		// The host's bare rustup toolchain is not sandbox-safe; the std.wrap-ed
+		// `toolchain()` runs without a system dynamic linker. Pinning the
+		// same channel as the host means the two rustc binaries produce ABI-
+		// identical rlibs so cargo's per-crate fingerprint accepts both.
 		const toolchainDir = await toolchain({
 			host: rustHost,
 			channel: effectiveChannel,
@@ -352,17 +370,13 @@ VENDORCFG`;
 export TGRUSTC_SANDBOX_TOOLCHAIN="${toolchainDir}"
 export TGRUSTC_SANDBOX_SDK="${sandboxSdk}"
 export TGRUSTC_COPY_OUTPUTS=1
-export TGRUSTC_SOURCE_DIR="$(pwd -P)"
-export TGRUSTC_RUNNER_WORKSPACE="$TGRUSTC_SOURCE_DIR"
-export TGRUSTC_PROXY_BUILD_SCRIPTS="${proxyDir}/bin/tgrustc"`;
+export TGRUSTC_SOURCE_DIR="$PWD"`;
 		exported.push(
 			"RUSTC_WRAPPER",
 			"TGRUSTC_SANDBOX_TOOLCHAIN",
 			"TGRUSTC_SANDBOX_SDK",
 			"TGRUSTC_COPY_OUTPUTS",
 			"TGRUSTC_SOURCE_DIR",
-			"TGRUSTC_PROXY_BUILD_SCRIPTS",
-			"TGRUSTC_RUNNER_WORKSPACE",
 		);
 	}
 
@@ -379,7 +393,8 @@ export TGRUSTC_PROXY_BUILD_SCRIPTS="${proxyDir}/bin/tgrustc"`;
 		? `exec cargo "$1" ${insertedFlags} "\${@:2}"`
 		: `exec cargo "$@"`;
 
-	const env = await std.deps.env(resolved.deps, resolved, { utils: false });
+	const depsEnv = await std.deps.env(resolved.deps, resolved, { utils: false });
+	const env = tools ? await std.env.compose(tools.env, depsEnv) : depsEnv;
 	const names = Object.keys(env);
 	exported.push(...names);
 
@@ -589,10 +604,11 @@ export async function build(
 	const channel =
 		channel_ ??
 		(runOnHost ? ((await readToolchainChannel(source)) ?? "stable") : "stable");
-	const rustArtifact = await toolchain(
-		{ host: rustHost, target, channel },
-		proxy,
-	);
+	const rustArtifact = await toolchain({
+		host: rustHost,
+		target,
+		channel,
+	});
 	envs.push(rustArtifact);
 	if (pkgConfig) {
 		envs.push(await tg.build(pkgconf, { host }));
@@ -621,7 +637,12 @@ replace-with = "vendored-sources"
 directory = "${vendoredDir}"`;
 	}
 
-	const proxyDir = proxy ? tg.build(proxy_.proxy) : undefined;
+	const proxyDir = proxy ? proxy_.proxy() : undefined;
+
+	// Compile build scripts outside the project through the proxy, which links each one to run in the runner's sandbox and leaves a launcher in its place, so that Cargo runs every such build script through the runner.
+	if (proxy && proxyDir !== undefined) {
+		envs.push({ TGRUSTC_PROXY_BUILD_SCRIPTS: tg`${proxyDir}/bin/tgrustc` });
+	}
 
 	// In a proxied host build, copy cached outputs so that the user owns them, and turn off incremental compilation, because a compilation in a sandbox cannot use the incremental directory, whose path in the target directory would vary its key.
 	if (proxy && runOnHost) {
@@ -657,19 +678,12 @@ directory = "${vendoredDir}"`;
 	const manifestPathArg = manifestSubdir
 		? `${manifestSubdir}/Cargo.toml`
 		: `"Cargo.toml"`;
-	// Match native Cargo's crate metadata unless we need to override a configured target or build for a specific target.
-	const explicitTarget =
-		target_ !== undefined ||
-		!!unwrapped ||
-		(env_ && "CARGO_BUILD_TARGET" in env_) ||
-		(await hasConfiguredTarget(source, manifestSubdir));
-	const targetDirectory = explicitTarget ? `${target}/` : "";
 	const cargoArgs = [
 		`${profileFlag} ${profile}`,
 		...(runOnHost ? [] : [`--target-dir "$SCRATCH_TARGET_DIR"`]),
 		`--manifest-path "$TGRUSTC_SOURCE_DIR/${manifestPathArg}"`,
 		`--features "${features.join(",")}"`,
-		...(explicitTarget ? ["--target $RUST_TARGET"] : []),
+		"--target $RUST_TARGET",
 	];
 	for (const name of packages) {
 		cargoArgs.push(`--package ${name}`);
@@ -709,12 +723,12 @@ fi`
 	const install =
 		!runOnHost && subcommandName === "build"
 			? tg`
-		for executable in "$SCRATCH_TARGET_DIR/${targetDirectory}${profileDir}"/*; do
+		for executable in "$SCRATCH_TARGET_DIR/${target}/${profileDir}"/*; do
 			if [ -f "$executable" ] && [ -x "$executable" ]; then
 				cp -aL "$executable" "${tg.output}/bin/"
 			fi
 		done
-		for library in "$SCRATCH_TARGET_DIR/${targetDirectory}${profileDir}"/*.a; do
+		for library in "$SCRATCH_TARGET_DIR/${target}/${profileDir}"/*.a; do
 			if [ -f "$library" ]; then
 				mkdir -p "${tg.output}/lib"
 				cp -aL "$library" "${tg.output}/lib/"
@@ -754,7 +768,6 @@ fi`
 
 	if (proxyDir) {
 		envs.push({
-			TGRUSTC_PROXY_BUILD_SCRIPTS: tg`${proxyDir}/bin/tgrustc`,
 			TGRUSTC_SANDBOX_TOOLCHAIN: rustArtifact,
 			TGRUSTC_SANDBOX_SDK: sdk,
 		});
@@ -902,7 +915,6 @@ fi`
 		pre ?? null,
 		enterSource,
 		prepareBuildDir,
-		proxyDir ? normalizePaths : null,
 		buildCommand,
 		// Append the stderr that Cargo captured from each build script, which holds the runner's statistics. A build that starts from an earlier target directory appends only the stderr of the build scripts that ran again.
 		captureStderr
@@ -1264,7 +1276,7 @@ export async function vendorDependencies(cargoLockArg: tg.Unresolved<tg.File>) {
 	return tg.directory(...downloads);
 }
 
-/** Keep the published crate intact and add the checksum file that Cargo requires for vendoring. */
+/** Strip extraneous files from a downloaded crate and generate .cargo-checksum.json. */
 export async function vendorPackage(
 	pkg: tg.Directory,
 	checksum: tg.Checksum,
@@ -1273,6 +1285,12 @@ export async function vendorPackage(
 		files: Record<string, string>;
 		package: string;
 	};
+
+	pkg = await tg.directory(pkg, {
+		[".cargo_vcs_info.json"]: null,
+		[".gitignore"]: null,
+		["Cargo.toml.orig"]: null,
+	});
 
 	const cargoChecksum: CargoChecksum = {
 		files: {},
@@ -1299,23 +1317,6 @@ export async function vendorPackage(
 	return tg.directory(pkg, {
 		[".cargo-checksum.json"]: tg.file(JSON.stringify(cargoChecksum)),
 	});
-}
-
-/** Cargo searches the manifest directory and its ancestors for a default target, which changes the output directory even for native builds. */
-async function hasConfiguredTarget(source: tg.Directory, manifestSubdir = "") {
-	const parts = manifestSubdir.split("/").filter(Boolean);
-	do {
-		const path = [...parts, ".cargo/config"].join("/");
-		const file =
-			(await source.tryGet(path)) ?? (await source.tryGet(`${path}.toml`));
-		if (file instanceof tg.File) {
-			const config = tg.encoding.toml.decode(await file.text) as {
-				build?: { target?: unknown };
-			};
-			if (config.build?.target !== undefined) return true;
-		}
-	} while (parts.pop());
-	return false;
 }
 
 /** Read the toolchain channel from rust-toolchain.toml if present in a source directory. */
@@ -1365,23 +1366,9 @@ function shellQuote(value: string) {
 	return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-// Keep the SDK paths once and omit the development launchers from the proxy's inputs.
-const normalizePaths = `
-for name in PATH CPATH LIBRARY_PATH; do
-	[[ -n "\${!name:-}" ]] || continue
-	IFS=: read -r -a directories <<< "\${!name}"
-	unique=
-	for directory in "\${directories[@]}"; do
-		[[ "$name" = PATH && "$directory/../libexec/toolchain" -ef "$TGRUSTC_SANDBOX_TOOLCHAIN" ]] && continue
-		[[ ":$unique:" = *":$directory:"* ]] || unique+="\${unique:+:}$directory"
-	done
-	printf -v "$name" '%s' "$unique"
-done
-`;
-
-// Resolve the workspace when Cargo runs, including from a member directory or a symlink.
-const workspaceSetup = `
-manifest_args=()
+/** Find the workspace when Cargo runs, including from a member directory or through a symlink, and set `project_dir` to its directory. Keep the path as Cargo spells it, because the proxy compares it with the manifest directories that Cargo passes. */
+function workspaceSetup(rust: tg.Directory) {
+	return tg`manifest_args=()
 previous=
 for arg in "$@"; do
 	if [ "$arg" = -- ]; then
@@ -1394,26 +1381,58 @@ for arg in "$@"; do
 	previous="$arg"
 done
 project_dir="$PWD"
-if manifest="$("$TGRUSTC_SANDBOX_TOOLCHAIN/bin/cargo" locate-project --workspace --message-format plain "\${manifest_args[@]}" 2>/dev/null)"; then
+if manifest="$("${rust}/bin/cargo" locate-project --workspace --message-format plain \${manifest_args[@]+"\${manifest_args[@]}"} 2>/dev/null)"; then
 	project_dir="\${manifest%/*}"
-fi
-project_dir="$(cd "$project_dir" && pwd -P)"
-${normalizePaths}`;
+fi`;
+}
 
-/** Configure Cargo for direct use from a shell, including builds outside a Tangram sandbox. */
-export async function development(arg: EnvArg) {
+/** The variables that `proxyScript` exports. */
+const proxyVariables = [
+	"CARGO_INCREMENTAL",
+	"RUSTC_WRAPPER",
+	"TGRUSTC_COPY_OUTPUTS",
+	"TGRUSTC_HOST_CARGO",
+	"TGRUSTC_PROXY_BUILD_SCRIPTS",
+	"TGRUSTC_RUNNER_WORKSPACE",
+	"TGRUSTC_SANDBOX_SDK",
+	"TGRUSTC_SANDBOX_TOOLCHAIN",
+	"TGRUSTC_SOURCE_DIR",
+];
+
+type DevelopmentTools = Awaited<ReturnType<typeof developmentTools>>;
+
+/** Compile every crate and run every build script of the workspace in `project_dir` through the proxy. Turn off incremental compilation, because a compilation in a sandbox cannot use the incremental directory. */
+function proxyScript(tools: DevelopmentTools) {
+	const { proxyDir, rust, rustcWrapper, sdk } = tools;
+	if (!proxyDir || !rustcWrapper) return "";
+	return tg`export CARGO_INCREMENTAL=0
+export RUSTC_WRAPPER="${rustcWrapper}"
+export TGRUSTC_COPY_OUTPUTS=1
+export TGRUSTC_HOST_CARGO=1
+export TGRUSTC_PROXY_BUILD_SCRIPTS="${proxyDir}/bin/tgrustc"
+export TGRUSTC_RUNNER_WORKSPACE="$project_dir"
+export TGRUSTC_SANDBOX_SDK="${sdk}"
+export TGRUSTC_SANDBOX_TOOLCHAIN="${rust}"
+export TGRUSTC_SOURCE_DIR="$project_dir"`;
+}
+
+/** Get the toolchain, the SDK, and the proxy to run Cargo outside of a sandboxed build, with the environment that selects the SDK's linker. */
+async function developmentTools(arg: EnvArg) {
 	const host = rustTriple(arg.host ?? std.triple.host());
 	const target = arg.target ? rustTriple(arg.target) : host;
 	const rust = await toolchain({ ...arg, host, target }, true);
 	const options = std.sdk.argObject(arg.sdk ?? {}) ?? {};
+	if (std.triple.os(host) === "linux" && options.toolchain === "llvm") {
+		// Rust expects libgcc_s on Linux.
+		options.toolchain = "gnu";
+	}
 	const native = await tg.build(std.sdk, options, { host, target: host });
 	const sdk =
 		host === target
 			? native
 			: await tg.build(std.sdk, options, { host, target });
 	const sdks = host === target ? [native] : [native, sdk];
-	const proxyDir =
-		arg.proxy === false ? undefined : await tg.build(proxy_.proxy);
+	const proxyDir = arg.proxy === false ? undefined : await proxy_.proxy();
 	const linker = await linkerEnvironment(host, target, proxyDir);
 
 	// Let the caller override the linker and disable the proxy with an empty RUSTC_WRAPPER.
@@ -1429,33 +1448,26 @@ export async function development(arg: EnvArg) {
 			defaults[name] = await tg.Mutation.setIfUnset(value);
 		}
 	}
-	const env = await std.env.arg(
-		...sdks,
-		rust,
-		tg.build(pkgconf, { host: arg.host ?? std.triple.host() }),
-		defaults,
-	);
+	const env = await std.env.arg(...sdks, rust, defaults);
 
-	const setup =
-		proxyDir && rustcWrapper
-			? await tg`
+	return { env, host, proxyDir, rust, rustcWrapper, sdk, sdks, target };
+}
+
+/** Configure Cargo for direct use from a shell, including builds outside a Tangram sandbox. */
+export async function development(arg: EnvArg) {
+	const tools = await developmentTools(arg);
+	const { env, host, proxyDir, rust, sdks, target } = tools;
+
+	const setup = proxyDir
+		? await tg`
 if [ -z "\${RUSTC_WRAPPER+set}" ]; then
-	${callerEnvScript(proxyDir, [...Object.keys(env), "GCONV_PATH", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE"])}
+	${callerEnvScript(proxyDir, Object.keys(env))}
 	export SOURCE_DATE_EPOCH="\${SOURCE_DATE_EPOCH:-${String(sourceDateEpoch)}}"
-	${std.triple.os(host) === "darwin" ? 'export ZERO_AR_DATE="${ZERO_AR_DATE:-1}"' : ""}
-	export TGRUSTC_SANDBOX_TOOLCHAIN="${rust}"
-	source "${tg.file(workspaceSetup)}"
-	export RUSTC_WRAPPER="${rustcWrapper}"
-	export TGRUSTC_COPY_OUTPUTS=1
-	export TGRUSTC_HOST_CARGO=1
-	export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$project_dir"
-	export TGRUSTC_SANDBOX_SDK="${sdk}"
-	export TGRUSTC_SOURCE_DIR="$project_dir"
-	export TGRUSTC_RUNNER_WORKSPACE="$project_dir"
-	export TGRUSTC_PROXY_BUILD_SCRIPTS="${proxyDir}/bin/tgrustc"
+	${workspaceSetup(rust)}
+	${proxyScript(tools)}
 fi
 `
-			: "";
+		: "";
 	const shell = std.wrap.defaultShell({ includeUtils: false });
 	const configured = std.wrap(shell, {
 		args: [
@@ -1486,9 +1498,6 @@ exec "${configured}" "$@"`,
 	return {
 		rust: await tg.directory(rust, {
 			"bin/cargo": cargo,
-			...(proxyDir
-				? { "libexec/toolchain": tg.symlink({ artifact: rust }) }
-				: {}),
 			...(rustc ? { "bin/rustc": rustc } : {}),
 		}),
 		sdks,
@@ -1633,6 +1642,7 @@ export async function test() {
 	tests.push(testConfig());
 	tests.push(testDevelopmentOverrides());
 	tests.push(testDevelopmentWorkspace());
+	tests.push(testRunTargetDir());
 	tests.push(testInTreeOutsideImport());
 	tests.push(testInTreeSiblingFile());
 	tests.push(testNestedCargoOffline());
@@ -1680,7 +1690,7 @@ function developmentWorkspace() {
 	});
 }
 
-/** The development environment proxies only the dependency outside of the workspace, and Clippy succeeds, wherever Cargo runs. */
+/** The development environment compiles every crate through the proxy, Clippy checks the workspace directly, and both succeed wherever Cargo runs. */
 export async function testDevelopmentWorkspace() {
 	const binary = await std.build`
 		cp -R ${developmentWorkspace()} source
@@ -1697,7 +1707,12 @@ export async function testDevelopmentWorkspace() {
 				(cd "$directory" && cargo "$subcommand" --offline "$@") 2> log || { cat log; exit 1; }
 				cat log
 				grep -q 'proxy_complete crate_name=dependency' log
-				test "$(grep -c proxy_complete log)" = 1
+				if [ "$subcommand" = build ]; then
+					grep -q 'proxy_complete crate_name=member' log
+					grep -q 'proxy_complete crate_name=app' log
+				else
+					test "$(grep -c proxy_complete log)" = 1
+				fi
 			done
 		}
 		(cd source/workspace && cargo fmt --all --check)
@@ -1719,6 +1734,48 @@ export async function testDevelopmentWorkspace() {
 	return binary;
 }
 
+/** By default, `run` compiles every crate through the proxy with Tangram's toolchain and writes a wrapped executable to `target/tangram`. With `targetDir`, it compiles the workspace directly into the host's target directory and keeps the data of incremental compilation. */
+export async function testRunTargetDir() {
+	const source = developmentWorkspace();
+	const isolated = await hostInvocation(await run());
+	const shared = await hostInvocation(await run({ targetDir: true }));
+	const output = await std.build`
+		cp -R ${source} source
+		chmod -R u+w source
+		export CARGO_HOME="$PWD/cargo-home"
+		mkdir "${tg.output}"
+		cd source/workspace/app
+
+		env ${isolated.variables} ${isolated.shell} -c "$ISOLATED" -- build --offline 2> log || { cat log; exit 1; }
+		cat log
+		for crate in dependency member app; do
+			grep -q "proxy_complete crate_name=$crate" log
+		done
+		test ! -e ../target/debug
+		test "$(../target/tangram/debug/app)" = 3
+		cp ../target/tangram/debug/app "${tg.output}/isolated"
+
+		cd ..
+		env ${shared.variables} ${shared.shell} -c "$SHARED" -- build --offline 2> log || { cat log; exit 1; }
+		cat log
+		grep -q 'proxy_complete crate_name=dependency' log
+		test "$(grep -c proxy_complete log)" = 1
+		test "$(target/debug/app)" = 3
+		test -n "$(ls target/debug/incremental)"
+	`
+		.env(toolchain(), std.sdk(), {
+			ISOLATED: isolated.script,
+			SHARED: shared.script,
+		})
+		.then(tg.Directory.expect);
+	const binary = await output.get("isolated").then(tg.File.expect);
+	tg.assert(
+		await std.wrap.Manifest.tryRead(binary),
+		"run did not produce a wrapped executable",
+	);
+	return true;
+}
+
 /** The caller can replace the linker and turn off the proxy of the development environment, and `build` keeps its own configuration when its environment includes the development Cargo. */
 export async function testDevelopmentOverrides() {
 	const linker = `CARGO_TARGET_${tripleToEnvVar(rustTriple(std.triple.host()), true)}_LINKER`;
@@ -1734,7 +1791,7 @@ exec cc "\\$@"
 EOF
 		chmod +x linker
 		cd source/workspace
-		${linker}="$root/linker" cargo build --offline
+		RUSTC_WRAPPER= ${linker}="$root/linker" cargo build --offline
 		test -s "$root/linked"
 		rm -rf target
 		RUSTC_WRAPPER= cargo check --offline 2> log || { cat log; exit 1; }
@@ -2007,6 +2064,7 @@ export async function testHostEnv() {
 				SOURCE_DATE_EPOCH: "456",
 			},
 			source,
+			targetDir: true,
 		},
 		{
 			env: {
@@ -2059,7 +2117,7 @@ export async function testHostScriptQuoting() {
 		"OWNER'S_SETTING": "declared",
 		OTHER_SETTING: "declared",
 	};
-	const runCommand = await run({ env, source });
+	const runCommand = await run({ env, source, targetDir: true });
 	const unwrappedCommand = tg.Command.expect(
 		await build({
 			channel: "stable",
@@ -2703,9 +2761,6 @@ export async function testConfig() {
 		".cargo": fixture.get(".cargo"),
 		project: tg.directory(fixture, {
 			".cargo/config.toml": tg.file(`
-[build]
-target = "${rustTriple(std.triple.host())}"
-
 [env]
 TANGRAM_CONFIG_MESSAGE = { value = "message.txt", relative = true }
 `),

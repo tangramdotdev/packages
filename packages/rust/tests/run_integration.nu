@@ -237,7 +237,7 @@ def main [
 
     # ── Mode 1: tg run without proxy ──────────────────────────────────
     print $"=== Mode 1: tg run without proxy [($profile)] ==="
-    write_tangram_ts $import_line "cargo.run({ proxy: false })"
+    write_tangram_ts $import_line "cargo.run({ proxy: false, targetDir: true })"
 
     print "  cargo build (full)..."
     let r = (run_cargo_build $cargo_flags)
@@ -343,7 +343,7 @@ def main [
         print $"=== Mode 3: tg run with proxy, passthrough=false [($profile)] ==="
 
         ^rm -rf target
-        write_tangram_ts $import_line "cargo.run({ proxy: true, passthrough: false, source })"
+        write_tangram_ts $import_line "cargo.run({ proxy: true, passthrough: false, source, targetDir: true })"
 
         print "  tg run build (proxy, no passthrough, full from clean)..."
         let r = (tg_run_build "tg run (proxy, no passthrough, full)" $cargo_flags)

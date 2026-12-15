@@ -83,7 +83,7 @@ export type ToolchainArg = {
 };
 
 export type EnvArg = ToolchainArg & {
-	/** Proxy dependency compilations through Tangram by default. */
+	/** Compile every crate and run every build script through the rustc proxy. Default: true. */
 	proxy?: boolean;
 	sdk?: std.sdk.Arg;
 };

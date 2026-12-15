@@ -6,13 +6,7 @@ import openssl from "openssl" with { source: "../openssl.tg.ts" };
 import pkgconf from "pkgconf" with { source: "../pkgconf.tg.ts" };
 import xz from "xz" with { source: "../xz.tg.ts" };
 
-import {
-	cargo,
-	env as developmentEnv,
-	rustTriple,
-	toolchain,
-	VERSION,
-} from "./tangram.ts";
+import { cargo, rustTriple, toolchain, VERSION } from "./tangram.ts";
 
 import cargoToml from "./tgrustc/Cargo.toml" with { type: "file" };
 import cargoLock from "./tgrustc/Cargo.lock" with { type: "file" };
@@ -84,6 +78,7 @@ export async function runProcMacroDeps() {
 			TGRUSTC_SANDBOX_SDK: sandboxSdk,
 		},
 		pre: 'export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$PWD"',
+		targetDir: true,
 	});
 }
 
@@ -248,7 +243,7 @@ export async function testProbe() {
 /** A host Cargo configuration can name an unavailable linker. A sandboxed Cargo build can supply its own linker and flags. */
 export async function testLinkerSelection() {
 	const target = rustTriple(std.triple.host());
-	const command = await cargo.run({ source: probeFixture, passthrough: false });
+	const command = await cargo.run({ source: probeFixture });
 	const { script, shell, variables } = await cargo.hostInvocation(command);
 	const host = await std.build`
 		cp -R ${probeFixture} work
@@ -262,7 +257,7 @@ linker = "/missing/host-cc"
 rustflags = ["-C", "link-arg=-fuse-ld=missing"]
 EOF
 		env ${variables} ${shell} -c "$HOST_CARGO" -- build --offline
-		target/debug/probe > "${tg.output}"
+		target/tangram/debug/probe > "${tg.output}"
 	`
 		.env(toolchain(), { HOST_CARGO: script })
 		.then(tg.File.expect);
@@ -717,7 +712,6 @@ async function hostBuilds(arg: HostBuildsArg) {
 	const invocation = async (env: std.env.Arg | undefined) => {
 		const command = await cargo.run({
 			...std.args.optional("env", env),
-			passthrough: false,
 			source,
 			...std.args.optional("trackedEnv", trackedEnv),
 		});
@@ -740,7 +734,7 @@ async function hostBuilds(arg: HostBuildsArg) {
 				cat "$log/cargo-stderr.log" >&2
 				exit 1
 			fi
-			"\${CARGO_TARGET_DIR:-target}/debug/${executable}" > "$log/stdout"
+			"\${CARGO_TARGET_DIR:-target/tangram}/debug/${executable}" > "$log/stdout"
 		}
 
 		${first} build first ${firstCommand.variables} ${firstCommand.shell} -c "$HOST_CARGO"
@@ -777,35 +771,6 @@ function crateStats(stats: Array<RustcStats>) {
 	return stats.filter(
 		(s) => s.crate_name !== "___" && s.crate_name !== "unknown",
 	);
-}
-
-/** The development Cargo reuses a dependency, a build script, and its output from a default sandboxed build with the same profile. */
-export async function testDevelopmentCache() {
-	const source = await tests.get("hello-world").then(tg.Directory.expect);
-	const sandbox = await cargo.build({ source, captureStderr: true });
-	const direct = await std.build`
-		export CARGO_HOME="$PWD/home"
-		export CARGO_TARGET_DIR="$PWD/target"
-		mkdir "$CARGO_HOME" "${tg.output}"
-		echo '${cargo.vendoredSources({ source })}' > "$CARGO_HOME/config.toml"
-		log="${tg.output}/cargo-stderr.log"
-		cd ${source}
-		cargo build --release --offline 2> "$log" || { cat "$log"; exit 1; }
-		find "$CARGO_TARGET_DIR" -name stderr -exec cat {} + >> "$log"
-	`
-		.env(developmentEnv())
-		.then(tg.Directory.expect);
-	await assertUnchanged(sandbox, direct, {
-		itoa: true,
-		"build_script_build(hello_world)": true,
-	});
-	await assertUnchanged(
-		sandbox,
-		direct,
-		{ "hello-world": true },
-		"runner_complete",
-	);
-	return true;
 }
 
 /** Legacy fixture: hello-world with build.rs, OUT_DIR, include_bytes!, itoa vendored. */
@@ -1944,11 +1909,10 @@ export async function testStableLinkerPassthrough() {
 	return result;
 }
 
-/** Stable: a proxied build sets no `RUSTC_BOOTSTRAP` in Cargo's environment, so a stable Cargo would reject any unstable option that the build passed. The fixture asserts this while it builds. Request passthrough for both the crate and its build script so that they see Cargo's own environment. */
+/** Stable: a proxied build sets no `RUSTC_BOOTSTRAP` in Cargo's environment, so a stable Cargo would reject any unstable option that the build passed. The fixture asserts this while it builds. The crate compiles directly and its build script runs directly, because both belong to the passthrough project, so both see Cargo's own environment. */
 export async function testStableBootstrapEnv() {
 	const result = await cargo.build({
 		source: tests.get("stable-bootstrap-env").then(tg.Directory.expect),
-		env: { TGRUSTC_RUNNER_PASSTHROUGH: "stable-bootstrap-env" },
 		channel: "stable",
 		pre: tg`export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$TGRUSTC_SOURCE_DIR"`,
 		proxy: true,
@@ -2009,7 +1973,6 @@ export async function test() {
 		testProcMacroDeps(),
 		testWorkspaceMode2(),
 		testHello(),
-		testDevelopmentCache(),
 		testProcMacro(),
 		testProcMacroWithDeps(),
 		testProcMacroCross(),
