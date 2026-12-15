@@ -175,7 +175,7 @@ export async function build(...args: tg.Args<Arg>) {
 	const env = std.env.arg(...envs, env_ ?? null);
 
 	// Run the rustc command.
-	const result = await $`${pre}\n${rustcCommand}`
+	const result = await std.build`${pre}\n${rustcCommand}`
 		.env(env)
 		.then(tg.Directory.expect);
 
