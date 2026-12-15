@@ -92,6 +92,13 @@ impl Args {
 		})
 	}
 
+	// Whether Cargo runs rustc through a workspace wrapper, such as `clippy-driver`, which then takes the place of rustc and receives the path of rustc as its first argument. Cargo does so only for the members of the workspace.
+	pub fn has_workspace_wrapper(&self) -> bool {
+		self.passthrough
+			.first()
+			.is_some_and(|arg| Path::new(arg).file_name() == Some("rustc".as_ref()))
+	}
+
 	// Whether this compiles a build script. A library, or a binary that Cargo names in `CARGO_BIN_NAME`, can have a name with the same prefix.
 	pub fn is_build_script(&self) -> bool {
 		let name = self

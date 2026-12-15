@@ -3,7 +3,13 @@ import { $ } from "std" with { source: "../std" };
 import openssl from "openssl" with { source: "../openssl.tg.ts" };
 import pkgconf from "pkgconf" with { source: "../pkgconf.tg.ts" };
 import * as proxy_ from "./proxy.tg.ts";
-import { rustTriple, toolchain, type EnvArg } from "./tangram.ts";
+import {
+	env as developmentEnv,
+	rustTriple,
+	self,
+	toolchain,
+	type EnvArg,
+} from "./tangram.ts";
 
 /** Fields shared between sandboxed `build()` and unsandboxed `run()`. */
 type CommonArg = {
@@ -1359,28 +1365,69 @@ export async function development(arg: EnvArg) {
 	const sdks = host === target ? [native] : [native, sdk];
 	const proxyDir = arg.proxy === false ? undefined : await proxy_.proxy();
 	const linker = await linkerEnvironment(host, target, proxyDir);
-	const env = await std.env.arg(...sdks, rust, linker.env, {
-		...(host === target ? {} : { CARGO_BUILD_TARGET: target }),
-		...(proxyDir
-			? {
-					TGRUSTC_HOST_CARGO: "1",
-					TGRUSTC_COPY_OUTPUTS: "1",
-					TGRUSTC_SANDBOX_TOOLCHAIN: rust,
-					TGRUSTC_SANDBOX_SDK: sdk,
-				}
-			: {}),
-	});
+	const rustcWrapper = proxyDir
+		? await std.env.tryGetKey({ env: linker.env, key: "RUSTC_WRAPPER" })
+		: undefined;
 
-	// Resolve the project directory at invocation time so the same Cargo works in different workspaces.
+	// Give each variable a default rather than a value, so that the caller can choose another linker.
+	const defaults: std.env.EnvObject = {};
+	if (host !== target) {
+		defaults["CARGO_BUILD_TARGET"] = await tg.Mutation.setIfUnset(target);
+	}
+	for (const [name, value] of Object.entries<tg.MaybeMutation<tg.Template.Arg>>(
+		linker.env as Record<string, tg.MaybeMutation<tg.Template.Arg>>,
+	)) {
+		// The script below sets the proxy.
+		if (proxyDir && name === "RUSTC_WRAPPER") {
+			continue;
+		}
+		if (!(value instanceof tg.Mutation)) {
+			defaults[name] = await tg.Mutation.setIfUnset(value);
+		} else if (value.inner.kind === "set") {
+			defaults[name] = await tg.Mutation.setIfUnset(
+				value.inner.value as tg.Template.Arg,
+			);
+		} else {
+			defaults[name] = value;
+		}
+	}
+	const env = await std.env.arg(...sdks, rust, defaults);
+
+	// Proxy the dependencies unless the caller sets `RUSTC_WRAPPER`, which can be empty. Resolve the workspace when Cargo runs, so that the same Cargo works in different workspaces, and so that the proxy compiles every crate in the workspace directly, also when Cargo runs in a member's directory or through a symlink.
 	const setup = proxyDir
 		? await tg`
-${callerEnvScript(proxyDir, Object.keys(env))}
-export SOURCE_DATE_EPOCH="\${SOURCE_DATE_EPOCH:-${String(sourceDateEpoch)}}"
-export TGRUSTC_SOURCE_DIR="$PWD"
-export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$PWD"
+if [ -z "\${RUSTC_WRAPPER+set}" ]; then
+	${callerEnvScript(proxyDir, Object.keys(env))}
+	export SOURCE_DATE_EPOCH="\${SOURCE_DATE_EPOCH:-${String(sourceDateEpoch)}}"
+	manifest_args=()
+	previous=
+	for arg in "$@"; do
+		if [ "$arg" = -- ]; then
+			break
+		elif [ "$previous" = --manifest-path ]; then
+			manifest_args=(--manifest-path "$arg")
+		elif [ "\${arg#--manifest-path=}" != "$arg" ]; then
+			manifest_args=("$arg")
+		fi
+		previous="$arg"
+	done
+	project_dir="$PWD"
+	if manifest="$("${rust}/bin/cargo" locate-project --workspace --message-format plain "\${manifest_args[@]}" 2>/dev/null)"; then
+		project_dir="\${manifest%/*}"
+	fi
+	project_dir="$(cd "$project_dir" && pwd -P)"
+	export RUSTC_WRAPPER="${rustcWrapper ?? null}"
+	export TGRUSTC_COPY_OUTPUTS=1
+	export TGRUSTC_HOST_CARGO=1
+	export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$project_dir"
+	export TGRUSTC_SANDBOX_SDK="${sdk}"
+	export TGRUSTC_SANDBOX_TOOLCHAIN="${rust}"
+	export TGRUSTC_SOURCE_DIR="$project_dir"
+fi
 `
 		: "";
-	const cargo = await std.wrap(std.wrap.defaultShell({ includeUtils: false }), {
+	const shell = std.wrap.defaultShell({ includeUtils: false });
+	const configured = std.wrap(shell, {
 		args: [
 			"-c",
 			tg`${setup}
@@ -1388,6 +1435,18 @@ exec "${rust}/bin/cargo" "$@"`,
 			"cargo",
 		],
 		env,
+	});
+
+	// Run Cargo without the development environment inside `cargo.build` and `cargo.run`, which set these variables and configure the linker, the SDK, and the proxy themselves.
+	const cargo = await std.wrap(shell, {
+		args: [
+			"-c",
+			tg`if [ -n "\${TGRUSTC_HOST_CARGO+set}\${TGRUSTC_SOURCE_DIR+set}" ]; then
+	exec "${rust}/bin/cargo" "$@"
+fi
+exec "${configured}" "$@"`,
+			"cargo",
+		],
 	});
 	return {
 		rust: await tg.directory(rust, { "bin/cargo": cargo }),
@@ -1527,6 +1586,8 @@ export async function test() {
 	const tests = [];
 
 	tests.push(testConfig());
+	tests.push(testDevelopmentOverrides());
+	tests.push(testDevelopmentWorkspace());
 	tests.push(testInTreeOutsideImport());
 	tests.push(testInTreeSiblingFile());
 	tests.push(testNestedCargoOffline());
@@ -1547,6 +1608,106 @@ export async function test() {
 	tests.push(testWarmTargetDir());
 	await Promise.all(tests);
 
+	return true;
+}
+
+/** A workspace with two members, and a dependency outside of the workspace. */
+function developmentWorkspace() {
+	const manifest = (name: string, dependencies = "") =>
+		tg.file(
+			`[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n${dependencies}`,
+		);
+	return tg.directory({
+		"dependency/Cargo.toml": manifest("dependency"),
+		"dependency/src/lib.rs": tg.file("pub fn one() -> u32 {\n    1\n}\n"),
+		"workspace/Cargo.toml": tg.file(
+			'[workspace]\nmembers = ["app", "member"]\nresolver = "2"\n',
+		),
+		"workspace/app/Cargo.toml": manifest(
+			"app",
+			'dependency = { path = "../../dependency" }\nmember = { path = "../member" }\n',
+		),
+		"workspace/app/src/main.rs": tg.file(
+			'fn main() {\n    println!("{}", dependency::one() + member::two());\n}\n',
+		),
+		"workspace/member/Cargo.toml": manifest("member"),
+		"workspace/member/src/lib.rs": tg.file("pub fn two() -> u32 {\n    2\n}\n"),
+	});
+}
+
+/** The development environment proxies only the dependency outside of the workspace, and Clippy succeeds, wherever Cargo runs. */
+export async function testDevelopmentWorkspace() {
+	await std.build`
+		cp -R ${developmentWorkspace()} source
+		chmod -R u+w source
+		ln -s source link
+		root="$PWD"
+		export CARGO_HOME="$root/cargo-home"
+		check() {
+			directory="$1"
+			shift
+			for subcommand in build clippy; do
+				export CARGO_TARGET_DIR="$root/target"
+				export TGRUSTC_SPAWN_LOG="$root/spawns"
+				rm -rf "$CARGO_TARGET_DIR" "$TGRUSTC_SPAWN_LOG"
+				(cd "$directory" && cargo "$subcommand" --offline "$@") 2> log || { cat log; exit 1; }
+				cat log
+				grep -q 'proxy_complete crate_name=dependency' log
+				test "$(grep -c proxy_complete log)" = 1
+			done
+		}
+		check "$root/source/workspace"
+		check "$root/source/workspace/app"
+		check "$root/link/workspace"
+		check "$root/link/workspace/app"
+		check "$root" --manifest-path source/workspace/app/Cargo.toml
+		check "$root" --manifest-path=link/workspace/Cargo.toml
+		echo passed > ${tg.output}
+	`.env(developmentEnv());
+	return true;
+}
+
+/** The caller can replace the linker and turn off the proxy of the development environment, and `build` keeps its own configuration when its environment includes the development Cargo. */
+export async function testDevelopmentOverrides() {
+	const linker = `CARGO_TARGET_${tripleToEnvVar(rustTriple(std.triple.host()), true)}_LINKER`;
+	await std.build`
+		cp -R ${developmentWorkspace()} source
+		chmod -R u+w source
+		root="$PWD"
+		export CARGO_HOME="$root/cargo-home"
+		cat > linker <<EOF
+#!/bin/sh
+echo linked >> "$root/linked"
+exec cc "\\$@"
+EOF
+		chmod +x linker
+		cd source/workspace
+		${linker}="$root/linker" cargo build --offline
+		test -s "$root/linked"
+		rm -rf target
+		RUSTC_WRAPPER= cargo check --offline 2> log || { cat log; exit 1; }
+		cat log
+		! grep -q proxy_complete log
+		echo passed > ${tg.output}
+	`.env(developmentEnv());
+
+	const source = await tests.get("hello-world").then(tg.Directory.expect);
+	for (const proxy of [false, true]) {
+		const output = await build({
+			captureStderr: true,
+			env: std.env.arg(self()),
+			proxy,
+			source,
+		});
+		const log = await output
+			.get("cargo-stderr.log")
+			.then(tg.File.expect)
+			.then((file) => file.text);
+		tg.assert(
+			log.includes("proxy_complete") === proxy,
+			`expected the build to honor proxy: ${proxy}`,
+		);
+	}
 	return true;
 }
 

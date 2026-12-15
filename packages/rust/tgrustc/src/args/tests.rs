@@ -109,3 +109,23 @@ fn links_unless_every_crate_type_is_a_library() {
 		assert_eq!(args.links(), expected, "{passthrough:?}");
 	}
 }
+
+#[test]
+fn has_workspace_wrapper_requires_rustc_as_the_first_argument() {
+	for (passthrough, expected) in [
+		(&["rustc", "--crate-name", "app", "src/main.rs"][..], true),
+		(&["/toolchain/bin/rustc", "-vV"], true),
+		(&["--crate-name", "rustc", "src/lib.rs"], false),
+		(&["-vV"], false),
+		(&[], false),
+	] {
+		let args = Args {
+			crate_name: None,
+			extra_filename: None,
+			out_dir: None,
+			passthrough: passthrough.iter().map(|arg| (*arg).to_owned()).collect(),
+			rustc: "clippy-driver".to_owned(),
+		};
+		assert_eq!(args.has_workspace_wrapper(), expected, "{passthrough:?}");
+	}
+}

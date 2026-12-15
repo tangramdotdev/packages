@@ -14,6 +14,10 @@ use tangram_client::prelude::*;
 // inside the project dir) and probe invocations (no source file) also
 // passthrough; vendored deps go through the sandbox.
 pub fn applies(args: &Args) -> tg::Result<bool> {
+	// Compile a workspace member directly when a workspace wrapper, such as Clippy, takes the place of rustc.
+	if args.has_workspace_wrapper() {
+		return Ok(true);
+	}
 	let Ok(project_dir) = std::env::var("TGRUSTC_PASSTHROUGH_PROJECT_DIR") else {
 		return Ok(false);
 	};
