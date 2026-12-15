@@ -59,9 +59,10 @@ export {
 
 import * as cargo_ from "./cargo.tg.ts";
 export * as cargo from "./cargo.tg.ts";
+export { testDevelopmentWorkspace as testEnv } from "./cargo.tg.ts";
 
 export const metadata = {
-	builds: { exports: ["default", "self"] },
+	builds: { exports: ["default", "env", "self"] },
 	homepage: "https://www.rust-lang.org",
 	license: "MIT",
 	name: "rust",
@@ -81,7 +82,27 @@ export type ToolchainArg = {
 	targets?: Array<string>;
 };
 
-export async function self(unresolvedArg?: tg.Unresolved<ToolchainArg>) {
+export type EnvArg = ToolchainArg & {
+	/** Compile every crate and run every build script through the rustc proxy. Default: true. */
+	proxy?: boolean;
+	sdk?: std.sdk.Arg;
+};
+
+export async function self(arg?: tg.Unresolved<EnvArg>) {
+	return (await cargo_.development(await tg.resolve(arg ?? {}))).rust;
+}
+
+/** Run a command in the Rust development environment or compose it into a build. */
+export async function env(arg?: tg.Unresolved<EnvArg>) {
+	const { rust, sdks } = await cargo_.development(await tg.resolve(arg ?? {}));
+	return std.env(...sdks, rust);
+}
+
+/** Install the compiler separately so that Cargo can build its own proxy. */
+export async function toolchain(
+	unresolvedArg?: tg.Unresolved<ToolchainArg>,
+	development = false,
+) {
 	const arg = await tg.resolve(unresolvedArg ?? null);
 	// Determine the list of target triples to support other than the inferred host.
 	const detectedHost = std.triple.host();
@@ -132,6 +153,16 @@ export async function self(unresolvedArg?: tg.Unresolved<ToolchainArg>) {
 	// Get all the available packages for the selected profile and target.
 	const packageNames = manifest.profiles[PROFILE];
 	tg.assert(Array.isArray(packageNames));
+	if (development) {
+		for (const tool of ["clippy", "rustfmt"]) {
+			const name = manifest.renames[tool]?.to ?? tool;
+			tg.assert(
+				manifest.pkg[name]?.target[host]?.available,
+				`the ${channel} toolchain does not provide ${tool} for ${host}`,
+			);
+			packageNames.push(name);
+		}
+	}
 	const packages = packageNames.flatMap((packageName) => {
 		const data = manifest.pkg[packageName];
 		const pkg = data?.target[host];
@@ -215,6 +246,14 @@ export async function self(unresolvedArg?: tg.Unresolved<ToolchainArg>) {
 		"bin/rust-lldb",
 	];
 
+	const subcommands = ["bin/cargo-clippy", "bin/cargo-fmt"];
+	const gnuLinux =
+		std.triple.os(host) === "linux" && std.triple.environment(host) !== "musl";
+	if (development) {
+		executables.push("bin/clippy-driver", "bin/rustfmt");
+		if (!gnuLinux) executables.push(...subcommands);
+	}
+
 	let artifact = tg.directory();
 
 	for (const executable of executables) {
@@ -227,6 +266,32 @@ export async function self(unresolvedArg?: tg.Unresolved<ToolchainArg>) {
 		artifact = tg.directory(artifact, {
 			[executable]: wrapped,
 		});
+	}
+
+	// The Cargo subcommands look for their drivers beside /proc/self/exe, which points to the loader on Linux.
+	if (development && gnuLinux) {
+		const { ldso, libDir } = await std.sdk.toolchainComponents({
+			env,
+			host,
+			target: host,
+		});
+		tg.assert(ldso);
+		const drivers = tg.directory(artifact, { "bin/ld.so": ldso });
+		const interpreter = {
+			kind: "normal" as const,
+			executable: tg.symlink(tg`${drivers}/bin/ld.so`),
+			args: [
+				"--inhibit-cache",
+				"--library-path",
+				tg`${libDir}:${rustInstall}/lib`,
+			],
+		};
+		for (const executable of subcommands) {
+			const unwrapped = rustInstall.get(executable).then(tg.File.expect);
+			artifact = tg.directory(artifact, {
+				[executable]: std.wrap(unwrapped, { interpreter }),
+			});
+		}
 	}
 
 	return artifact;
@@ -330,6 +395,7 @@ export async function test() {
 	const tests = [];
 
 	tests.push(testHostToolchain());
+	tests.push(testDevelopmentRustc());
 	tests.push(testLlvm());
 	tests.push(testRustObjcopy());
 	tests.push(testCargo());
@@ -347,6 +413,22 @@ export async function testHostToolchain() {
 	console.log("RUST", await rustArtifact.store());
 	await $`rustc --version && cargo --version`.env(rustArtifact);
 	return rustArtifact;
+}
+
+/** Verify that plain rustc links a wrapped executable with the development SDK. */
+export async function testDevelopmentRustc() {
+	const binary = await std.build`
+		echo 'fn main() { println!("wrapped"); }' > main.rs
+		rustc main.rs -o "${tg.output}"
+		test "$("${tg.output}")" = wrapped
+	`
+		.env(env({ proxy: false }))
+		.then(tg.File.expect);
+	tg.assert(
+		await std.wrap.Manifest.tryRead(binary),
+		"rustc did not produce a wrapped executable",
+	);
+	return true;
 }
 
 import llvmTest from "./tests/llvm.c" with { type: "file" };

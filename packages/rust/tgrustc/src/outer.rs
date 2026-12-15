@@ -56,7 +56,14 @@ fn emit_proxy_complete(
 
 pub async fn run(args: Args) -> tg::Result<()> {
 	let run_start = Instant::now();
-	let cwd = std::env::current_dir().map_err(|error| tg::error!("failed to read cwd: {error}"))?;
+	let mut cwd =
+		std::env::current_dir().map_err(|error| tg::error!("failed to read cwd: {error}"))?;
+	// Spell the workspace's directory as Cargo does in the manifest directories, because the current directory has no symbolic links.
+	if let Some(source_dir) = std::env::var_os("TGRUSTC_SOURCE_DIR").map(PathBuf::from)
+		&& std::fs::canonicalize(&source_dir).is_ok_and(|path| path == cwd)
+	{
+		cwd = source_dir;
+	}
 	// Scope the source to the crate's directory and the files that it includes from elsewhere in the Cargo source, so that a sibling crate's edits do not change this crate's key. Fall back to the current directory when Cargo is absent.
 	let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
 	let source = async {

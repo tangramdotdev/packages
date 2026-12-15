@@ -6,7 +6,7 @@ import openssl from "openssl" with { source: "../openssl.tg.ts" };
 import pkgconf from "pkgconf" with { source: "../pkgconf.tg.ts" };
 import xz from "xz" with { source: "../xz.tg.ts" };
 
-import { cargo, rustTriple, self, VERSION } from "./tangram.ts";
+import { cargo, rustTriple, toolchain, VERSION } from "./tangram.ts";
 
 import cargoToml from "./tgrustc/Cargo.toml" with { type: "file" };
 import cargoLock from "./tgrustc/Cargo.lock" with { type: "file" };
@@ -49,7 +49,7 @@ export async function proxy(...args: tg.Args<cargo.Arg>) {
  *  `TGRUSTC_SANDBOX_TOOLCHAIN` and `TGRUSTC_SANDBOX_SDK` override what the
  *  wrapper places inside the sub-sandbox. The host rustup toolchain is not
  *  sandbox-safe (its rustc has a host-system ELF interpreter); the
- *  `std.wrap`-ed `self()` toolchain is. The SDK provides `cc` for rustc's
+ *  wrapped compiler runs in the sandbox. The SDK provides `cc` for rustc's
  *  linker step on final binaries. */
 export async function runProcMacroDeps() {
 	const wrapper = await proxy();
@@ -58,7 +58,10 @@ export async function runProcMacroDeps() {
 		.then(tg.Directory.expect);
 	const host = std.triple.host();
 	const rustHost = rustTriple(host);
-	const sandboxToolchain = await self({ host: rustHost, channel: "stable" });
+	const sandboxToolchain = await toolchain({
+		host: rustHost,
+		channel: "stable",
+	});
 	const sdkArgs: Array<std.sdk.ArgObject> = [
 		{ host: rustHost, target: rustHost },
 	];
@@ -75,6 +78,7 @@ export async function runProcMacroDeps() {
 			TGRUSTC_SANDBOX_SDK: sandboxSdk,
 		},
 		pre: 'export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$PWD"',
+		targetDir: true,
 	});
 }
 
@@ -239,7 +243,7 @@ export async function testProbe() {
 /** A host Cargo configuration can name an unavailable linker. A sandboxed Cargo build can supply its own linker and flags. */
 export async function testLinkerSelection() {
 	const target = rustTriple(std.triple.host());
-	const command = await cargo.run({ source: probeFixture, passthrough: false });
+	const command = await cargo.run({ source: probeFixture });
 	const { script, shell, variables } = await cargo.hostInvocation(command);
 	const host = await std.build`
 		cp -R ${probeFixture} work
@@ -253,9 +257,9 @@ linker = "/missing/host-cc"
 rustflags = ["-C", "link-arg=-fuse-ld=missing"]
 EOF
 		env ${variables} ${shell} -c "$HOST_CARGO" -- build --offline
-		target/debug/probe > "${tg.output}"
+		target/tangram/debug/probe > "${tg.output}"
 	`
-		.env(self(), { HOST_CARGO: script })
+		.env(toolchain(), { HOST_CARGO: script })
 		.then(tg.File.expect);
 	tg.assert((await host.text).trim() === "hi from tgrustc");
 
@@ -708,7 +712,6 @@ async function hostBuilds(arg: HostBuildsArg) {
 	const invocation = async (env: std.env.Arg | undefined) => {
 		const command = await cargo.run({
 			...std.args.optional("env", env),
-			passthrough: false,
 			source,
 			...std.args.optional("trackedEnv", trackedEnv),
 		});
@@ -731,14 +734,14 @@ async function hostBuilds(arg: HostBuildsArg) {
 				cat "$log/cargo-stderr.log" >&2
 				exit 1
 			fi
-			"\${CARGO_TARGET_DIR:-target}/debug/${executable}" > "$log/stdout"
+			"\${CARGO_TARGET_DIR:-target/tangram}/debug/${executable}" > "$log/stdout"
 		}
 
 		${first} build first ${firstCommand.variables} ${firstCommand.shell} -c "$HOST_CARGO"
 		${second} CARGO_TARGET_DIR="$PWD/target/new" build second ${secondCommand.variables} ${secondCommand.shell} -c "$HOST_CARGO_SECOND"
 	`
 		.env(
-			self(),
+			toolchain(),
 			{
 				HOST_CARGO: firstCommand.script,
 				HOST_CARGO_SECOND: secondCommand.script,
@@ -824,7 +827,7 @@ export async function testProcMacroWithDeps() {
 export async function testProxyCompiles() {
 	const version = await $`tgrustc rustc - --version | tee ${tg.output}`
 		.env(proxy())
-		.env(self())
+		.env(toolchain())
 		.then(tg.File.expect);
 	const versionText = await version.text;
 	tg.assert(

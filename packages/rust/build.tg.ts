@@ -1,7 +1,7 @@
 import * as std from "std" with { source: "../std" };
 import { $ } from "std" with { source: "../std" };
 import tests from "./tests" with { type: "directory" };
-import { self, rustTriple } from "./tangram.ts";
+import { rustTriple, toolchain } from "./tangram.ts";
 
 export type Arg = {
 	/** The name of the crate. If not provided ,the ID of the source directory will be used. */
@@ -101,7 +101,7 @@ export async function build(...args: tg.Args<Arg>) {
 	// Obtain the SDK and toolchain.
 	const sdk = await std.sdk({ host, target });
 	envs.push(sdk);
-	const rustToolchain = await self({ host, target });
+	const rustToolchain = await toolchain({ host, target });
 	envs.push(rustToolchain);
 
 	// Find the main.rs or lib.rs file.
