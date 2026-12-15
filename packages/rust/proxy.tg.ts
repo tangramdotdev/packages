@@ -6,7 +6,13 @@ import openssl from "openssl" with { source: "../openssl.tg.ts" };
 import pkgconf from "pkgconf" with { source: "../pkgconf.tg.ts" };
 import xz from "xz" with { source: "../xz.tg.ts" };
 
-import { cargo, rustTriple, toolchain, VERSION } from "./tangram.ts";
+import {
+	cargo,
+	env as developmentEnv,
+	rustTriple,
+	toolchain,
+	VERSION,
+} from "./tangram.ts";
 
 import cargoToml from "./tgrustc/Cargo.toml" with { type: "file" };
 import cargoLock from "./tgrustc/Cargo.lock" with { type: "file" };
@@ -771,6 +777,42 @@ function crateStats(stats: Array<RustcStats>) {
 	return stats.filter(
 		(s) => s.crate_name !== "___" && s.crate_name !== "unknown",
 	);
+}
+
+/** The development Cargo reuses a dependency, a build script, and its output from a default sandboxed build with the same profile. */
+export async function testDevelopmentCache() {
+	const source = await tests.get("hello-world").then(tg.Directory.expect);
+	const lock = await source.get("Cargo.lock").then(tg.File.expect);
+	const vendor = await tg.build(cargo.vendorDependencies, lock);
+	const sandbox = await cargo.build({ source, captureStderr: true });
+	const log = await std.build`
+		export CARGO_HOME="$PWD/home"
+		export CARGO_TARGET_DIR="$PWD/target"
+		mkdir "$CARGO_HOME"
+		cat > "$CARGO_HOME/config.toml" <<EOF
+[source.crates-io]
+replace-with = "vendored-sources"
+[source.vendored-sources]
+directory = "${vendor}"
+EOF
+		cd ${source}
+		cargo build --release --offline 2> "${tg.output}" || { cat "${tg.output}"; exit 1; }
+		find "$CARGO_TARGET_DIR" -name stderr -exec cat {} + >> "${tg.output}"
+	`
+		.env(developmentEnv())
+		.then(tg.File.expect);
+	const direct = await tg.directory({ "cargo-stderr.log": log });
+	await assertUnchanged(sandbox, direct, {
+		itoa: true,
+		"build_script_build(hello_world)": true,
+	});
+	await assertUnchanged(
+		sandbox,
+		direct,
+		{ "hello-world": true },
+		"runner_complete",
+	);
+	return true;
 }
 
 /** Legacy fixture: hello-world with build.rs, OUT_DIR, include_bytes!, itoa vendored. */
@@ -1909,10 +1951,11 @@ export async function testStableLinkerPassthrough() {
 	return result;
 }
 
-/** Stable: a proxied build sets no `RUSTC_BOOTSTRAP` in Cargo's environment, so a stable Cargo would reject any unstable option that the build passed. The fixture asserts this while it builds. The crate compiles directly and its build script runs directly, because both belong to the passthrough project, so both see Cargo's own environment. */
+/** Stable: a proxied build sets no `RUSTC_BOOTSTRAP` in Cargo's environment, so a stable Cargo would reject any unstable option that the build passed. The fixture asserts this while it builds. Request passthrough for both the crate and its build script so that they see Cargo's own environment. */
 export async function testStableBootstrapEnv() {
 	const result = await cargo.build({
 		source: tests.get("stable-bootstrap-env").then(tg.Directory.expect),
+		env: { TGRUSTC_RUNNER_PASSTHROUGH: "stable-bootstrap-env" },
 		channel: "stable",
 		pre: tg`export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$TGRUSTC_SOURCE_DIR"`,
 		proxy: true,
@@ -1973,6 +2016,7 @@ export async function test() {
 		testProcMacroDeps(),
 		testWorkspaceMode2(),
 		testHello(),
+		testDevelopmentCache(),
 		testProcMacro(),
 		testProcMacroWithDeps(),
 		testProcMacroCross(),

@@ -40,11 +40,34 @@ pub(crate) struct DepInfo {
 	files: Vec<PathBuf>,
 }
 
+// Use the published files for both a registry crate and its vendored copy. Cargo adds a different bookkeeping file to each and a published archive can contain files ignored by Git.
+pub(crate) async fn crate_source(path: &Path) -> tg::Result<tg::Artifact> {
+	let marker = if path.join(".cargo-ok").is_file() {
+		".cargo-ok"
+	} else if path.join(".cargo-checksum.json").is_file() {
+		".cargo-checksum.json"
+	} else {
+		return Ok(tg::Artifact::with_referent(
+			outer::checkin(path).await?.artifact,
+		));
+	};
+
+	let output = outer::checkin_with_ignore(path, false).await?;
+	let directory = tg::Artifact::with_referent(output.artifact)
+		.try_unwrap_directory()
+		.map_err(|_| tg::error!("expected a crate directory"))?;
+	let mut entries = directory.entries().await?;
+	entries.remove(marker);
+	let directory = tg::Directory::with_entries(entries);
+	directory.store().await?;
+
+	Ok(directory.into())
+}
+
 // Check in the source of the crate in `crate_directory`.
 pub async fn checkin(crate_directory: &Path) -> tg::Result<Source> {
 	// Check in the crate's directory.
-	let crate_artifact =
-		tg::Artifact::with_referent(outer::checkin(crate_directory).await?.artifact);
+	let crate_artifact = crate_source(crate_directory).await?;
 
 	// Find the files that the crate includes from elsewhere in the Cargo source, and whether a variable holds a path into `OUT_DIR` relative to the crate's directory.
 	let source_directory = std::env::var_os("TGRUSTC_SOURCE_DIR").map(PathBuf::from);

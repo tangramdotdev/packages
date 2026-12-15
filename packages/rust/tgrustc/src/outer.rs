@@ -265,10 +265,11 @@ fn exclude_env(args: &Args, env: &mut tg::value::Map) -> tg::Result<tg::value::M
 	if !args.emits_dep_info() {
 		return Ok(tg::value::Map::new());
 	}
-	let mut excluded = caller::exclude_tracked(env, &caller::tracked());
-	let Some(mut caller) = caller::read() else {
-		return Ok(excluded);
-	};
+	// Cargo enforces offline mode in a sandboxed build. Restore the variable for crates that read it.
+	let mut tracked = caller::tracked();
+	tracked.insert("CARGO_NET_OFFLINE".to_owned());
+	let mut excluded = caller::exclude_tracked(env, &tracked);
+	let mut caller = caller::read().unwrap_or_default();
 
 	// Keep the variables that the package's build script sets for the compilation, because their values can be the caller's.
 	if let Some(out_dir) = std::env::var_os("OUT_DIR") {
@@ -860,7 +861,7 @@ pub(crate) fn is_denied_host_env(key: &str) -> bool {
 	if matches!(
 		key,
 		// Shell / process identity — varies per host, no rustc effect.
-		"HOME" | "USER" | "LOGNAME" | "SHELL" | "SHLVL" | "PWD" | "OLDPWD"
+		"_" | "__CF_USER_TEXT_ENCODING" | "HOME" | "USER" | "LOGNAME" | "SHELL" | "SHLVL" | "PWD" | "OLDPWD"
 		| "MAIL" | "HOSTNAME" | "TMPDIR" | "TMP" | "TEMP"
 		// The ID of the systemd unit or scope that runs the process, which differs in every run.
 		| "INVOCATION_ID"
@@ -1063,7 +1064,11 @@ async fn build_spawn_args(
 					continue;
 				};
 				if prefix.is_empty() {
-					futures.push(future::ok(vec![arg.clone().into()]).boxed_local());
+					// Preserve the same template representation as the sandboxed Cargo invocation.
+					let prefix = tg::Template::with_components([tg::template::Component::String(
+						arg.clone(),
+					)]);
+					futures.push(future::ok(vec![prefix.into()]).boxed_local());
 					raw = value;
 				} else if let Cow::Owned(value) = value {
 					raw = Cow::Owned(format!("{prefix}{value}"));
@@ -1402,10 +1407,17 @@ pub(crate) fn prepend_sdk_to_path(env: &mut tg::value::Map, sdk: tg::Artifact) {
 }
 
 pub(crate) async fn checkin(path: &Path) -> tg::Result<tg::checkin::Output> {
+	checkin_with_ignore(path, true).await
+}
+
+pub(crate) async fn checkin_with_ignore(
+	path: &Path,
+	ignore: bool,
+) -> tg::Result<tg::checkin::Output> {
 	tg::checkin(tg::checkin::Arg {
 		options: tg::checkin::Options {
 			deterministic: true,
-			ignore: true,
+			ignore,
 			root: true,
 			watch: Some(false),
 			..Default::default()

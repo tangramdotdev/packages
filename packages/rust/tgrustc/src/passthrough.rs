@@ -21,8 +21,8 @@ pub fn applies(args: &Args) -> tg::Result<bool> {
 	let Ok(project_dir) = std::env::var("TGRUSTC_PASSTHROUGH_PROJECT_DIR") else {
 		return Ok(false);
 	};
-	if args.is_build_script() && std::env::var_os("TGRUSTC_PROXY_BUILD_SCRIPTS").is_none() {
-		return Ok(true);
+	if args.is_build_script() {
+		return Ok(std::env::var_os("TGRUSTC_PROXY_BUILD_SCRIPTS").is_none());
 	}
 	let project_dir = PathBuf::from(project_dir);
 	let cwd = std::env::current_dir().map_err(|error| tg::error!("failed to read cwd: {error}"))?;

@@ -370,6 +370,7 @@ export async function test() {
 
 	tests.push(testHostToolchain());
 	tests.push(testEnv());
+	tests.push(testDevelopmentRustc());
 	tests.push(testLlvm());
 	tests.push(testRustObjcopy());
 	tests.push(testCargo());
@@ -387,6 +388,22 @@ export async function testHostToolchain() {
 	console.log("RUST", await rustArtifact.store());
 	await $`rustc --version && cargo --version`.env(rustArtifact);
 	return rustArtifact;
+}
+
+/** Verify that plain rustc links a wrapped executable with the development SDK. */
+export async function testDevelopmentRustc() {
+	const binary = await std.build`
+		echo 'fn main() { println!("wrapped"); }' > main.rs
+		rustc main.rs -o "${tg.output}"
+		test "$("${tg.output}")" = wrapped
+	`
+		.env(env({ proxy: false }))
+		.then(tg.File.expect);
+	tg.assert(
+		await std.wrap.Manifest.tryRead(binary),
+		"rustc did not produce a wrapped executable",
+	);
+	return true;
 }
 
 /** Build a workspace executable and an external dependency with the development environment. */
