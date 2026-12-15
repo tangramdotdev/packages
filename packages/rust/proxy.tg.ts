@@ -324,7 +324,7 @@ export async function testHostCallerVariable() {
 	await assertCached(second, { leaf: true, middle: true, top: false });
 }
 
-/** A crate of a host build that requires a variable of the caller's shell with `env!` fails to compile without it, and compiles again with only the variables that its dependency information names. It sees the caller's value, and every crate is a cache hit after the caller's other variables and the host entries of its `PATH` change. */
+/** A crate that requires a caller variable with `env!` compiles again with that variable. Changing unrelated variables and the host entries of `PATH` reuses each successful compilation. */
 export async function testHostCallerRequiredVariable() {
 	const fixture = await tests
 		.get("indirect-workspace-dependency")
@@ -347,8 +347,20 @@ export async function testHostCallerRequiredVariable() {
 		const text = (await stdout.text).trim();
 		tg.assert(text === "43: value", `unexpected output: ${text}`);
 	}
+	const first = await output.get("first").then(tg.Directory.expect);
 	const second = await output.get("second").then(tg.Directory.expect);
-	await assertCached(second, { leaf: true, middle: true, top: true });
+	await assertCached(second, { leaf: true, middle: true });
+
+	// With --retry, Tangram reruns the failed probe without CALLER_VARIABLE.
+	// The proxy reports cached=false for the pair even when it reuses the
+	// successful compilation, whose process ID it reports.
+	const topProcessId = async (build: tg.Directory) =>
+		getCrateStatus((await parseStats(build)) ?? [], "top")?.process_id;
+	const firstId = await topProcessId(first);
+	tg.assert(
+		firstId && firstId === (await topProcessId(second)),
+		"expected the proxy to reuse the successful compilation of top",
+	);
 }
 
 /** A compilation whose arguments name a file of more arguments, which the proxy does not read, leaves the caller's variables out like every other compilation. `RUSTFLAGS` gives every compilation the file, which sets a configuration that the executable reports, so that the test shows that rustc read the file in the sandbox. Every crate is a cache hit after the caller's variables and the host entries of its `PATH` change. */

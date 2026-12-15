@@ -1468,11 +1468,20 @@ if [ -z "\${RUSTC_WRAPPER+set}" ]; then
 fi
 `
 		: "";
+	// An empty RUSTC_WRAPPER disables the proxy. Keep the SDK linker flags
+	// that proxy: false uses, including when the caller supplies a linker.
+	const direct = await linkerFeaturesWrapper(host, target, false);
+	const fallback = direct
+		? tg`if [ -z "\${RUSTC_WRAPPER:-}" ]; then
+	export RUSTC_WRAPPER="${direct}"
+fi`
+		: "";
 	const shell = std.wrap.defaultShell({ includeUtils: false });
 	const configured = std.wrap(shell, {
 		args: [
 			"-c",
 			tg`${setup}
+${fallback}
 exec "${rust}/bin/cargo" "$@"`,
 			"cargo",
 		],
@@ -1592,29 +1601,41 @@ async function linkerEnvironment(
 		}
 	}
 
-	// Only x86_64 GNU/Linux accepts the flag that disables the self-contained lld.
-	const hostIsX8664 = std.triple.arch(rustHost) === "x86_64";
-	const targetIsX8664Linux =
-		std.triple.arch(target) === "x86_64" &&
-		std.triple.os(target) === "linux" &&
-		std.triple.environment(target) !== "musl";
-	if (os === "linux" && (hostIsX8664 || targetIsX8664Linux)) {
-		const linkerFeatures = "-C linker-features=-lld";
-		// Preserve project rustflags and use Bash to pass through variables with hyphens in their names.
-		const shebang = "#!/usr/bin/env bash";
-		const namesTarget = `case " $* " in *" --target ${target} "*)`;
-		const exec = proxy ? 'exec "$TANGRAM_CARGO_RUSTC_PROXY" "$@"' : 'exec "$@"';
-		let script = `${shebang}\n${exec} ${linkerFeatures}\n`;
-		if (!targetIsX8664Linux) {
-			script = `${shebang}\n${namesTarget} ${exec} ;; esac\n${exec} ${linkerFeatures}\n`;
-		} else if (!hostIsX8664) {
-			script = `${shebang}\n${namesTarget} ${exec} ${linkerFeatures} ;; esac\n${exec}\n`;
-		}
-		env["RUSTC_WRAPPER"] = await tg.file(script, { executable: true });
+	const wrapper = linkerFeaturesWrapper(rustHost, target, proxy !== undefined);
+	if (wrapper) {
+		env["RUSTC_WRAPPER"] = await wrapper;
 		if (proxy) env["TANGRAM_CARGO_RUSTC_PROXY"] = proxy;
 	}
 
 	return { env, targetLinkerName, lldFilter };
+}
+
+function linkerFeaturesWrapper(
+	rustHost: string,
+	target: string,
+	proxy: boolean,
+) {
+	// Only x86_64 GNU/Linux accepts the flag that disables the self-contained lld.
+	if (std.triple.os(rustHost) !== "linux") return undefined;
+	const usesLld = (triple: string) =>
+		std.triple.arch(triple) === "x86_64" &&
+		std.triple.os(triple) === "linux" &&
+		std.triple.environment(triple) !== "musl";
+	const hostLld = usesLld(rustHost);
+	const targetLld = usesLld(target);
+	if (!hostLld && !targetLld) return undefined;
+	const linkerFeatures = "-C linker-features=-lld";
+	// Preserve project rustflags and use Bash to pass through variables with hyphens in their names.
+	const shebang = "#!/usr/bin/env bash";
+	const namesTarget = `case " $* " in *" --target ${target} "*)`;
+	const exec = proxy ? 'exec "$TANGRAM_CARGO_RUSTC_PROXY" "$@"' : 'exec "$@"';
+	let script = `${shebang}\n${exec} ${linkerFeatures}\n`;
+	if (!targetLld) {
+		script = `${shebang}\n${namesTarget} ${exec} ;; esac\n${exec} ${linkerFeatures}\n`;
+	} else if (!hostLld) {
+		script = `${shebang}\n${namesTarget} ${exec} ${linkerFeatures} ;; esac\n${exec}\n`;
+	}
+	return tg.file(script, { executable: true });
 }
 
 /** Create a linker script that drops the `-fuse-ld=lld` argument and runs the linker named by the environment variable. */
@@ -1734,6 +1755,13 @@ export async function testDevelopmentWorkspace() {
 	return binary;
 }
 
+/** The tests that simulate host Cargo inside a sandbox need the SDK's linker for crates that bypass the proxy. By default x86_64 GNU/Linux rustc asks cc for its bundled lld, which cannot run in the sandbox. */
+function hostTestEnv() {
+	return std.env.arg(toolchain(), std.sdk(), {
+		CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: "gcc",
+	});
+}
+
 /** By default, `run` compiles every crate through the proxy with Tangram's toolchain and writes a wrapped executable to `target/tangram`. With `targetDir`, it compiles the workspace directly into the host's target directory and keeps the data of incremental compilation. */
 export async function testRunTargetDir() {
 	const source = developmentWorkspace();
@@ -1763,7 +1791,7 @@ export async function testRunTargetDir() {
 		test "$(target/debug/app)" = 3
 		test -n "$(ls target/debug/incremental)"
 	`
-		.env(toolchain(), std.sdk(), {
+		.env(hostTestEnv(), {
 			ISOLATED: isolated.script,
 			SHARED: shared.script,
 		})
@@ -1793,10 +1821,16 @@ EOF
 		cd source/workspace
 		RUSTC_WRAPPER= ${linker}="$root/linker" cargo build --offline
 		test -s "$root/linked"
+		test "$(target/debug/app)" = 3
 		rm -rf target
 		RUSTC_WRAPPER= cargo check --offline 2> log || { cat log; exit 1; }
 		cat log
-		! grep -q proxy_complete log
+		if grep -q proxy_complete log; then exit 1; fi
+
+		printf '%s\\n' '#!/bin/sh' 'echo called >> "$CARGO_HOME/wrapped"' 'exec "$@"' > "$root/wrapper"
+		chmod +x "$root/wrapper"
+		RUSTC_WRAPPER="$root/wrapper" cargo check --offline --target-dir other
+		test -s "$CARGO_HOME/wrapped"
 		echo passed > ${tg.output}
 	`.env(developmentEnv());
 
@@ -2099,7 +2133,7 @@ export async function testHostEnv() {
 		env CFLAGS_aarch64-unknown-linux-gnu=-O2 EMPTY="" EXISTING=caller SOURCE_DATE_EPOCH=123 ORDER=middle RUSTFLAGS="--cfg before" ${variables} ${shell} -c "$SCRIPT" -- build --offline
 		./target/debug/hello-codegen > ${tg.output}
 	`
-		.env(toolchain(), std.sdk(), {
+		.env(hostTestEnv(), {
 			EXPECTED_LITERAL: literal,
 			SCRIPT: script,
 			TOOLS: tools,
