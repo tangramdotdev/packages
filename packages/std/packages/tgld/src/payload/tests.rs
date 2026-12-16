@@ -61,8 +61,7 @@ fn repeated_artifacts_merge_authorization() {
 		};
 		authorization.push(token);
 	}
-	let entry = tg::authorization::tokens::Entry { authorization };
-	referent.options.tokens = tg::authorization::Tokens::with_local_entry(entry);
+	referent.options.tokens = tg::authorization::Tokens::with_authorization(authorization);
 	let location = tg::Location::Remote(tg::location::Remote {
 		name: "test".into(),
 		region: None,
@@ -70,13 +69,13 @@ fn repeated_artifacts_merge_authorization() {
 	referent.options.location = Some(location);
 	let raw = format!("[tg.template([{referent},\"/subpath\"]),tg.template([{referent}])]");
 	let parsed = args(&raw).unwrap();
+
+	// Give the environment token a distinct scope so the merge must retain both tokens.
 	let mut other = referent.clone();
-	let mut token = referent.options.tokens.local().unwrap().authorization[0].clone();
-	token.secret_id = 1;
-	let entry = tg::authorization::tokens::Entry {
-		authorization: vec![token],
-	};
-	other.options.tokens = tg::authorization::Tokens::with_local_entry(entry);
+	let mut token = referent.options.tokens.local_authorization()[0].clone();
+	token.body.subject = Some(tg::authorization::Subject::Root);
+	token.body.sync = Some(tg::sync::Id::new());
+	other.options.tokens = tg::authorization::Tokens::with_authorization([token]);
 	let env = env(&format!(
 		"tg.mutation({{\"kind\":\"set\",\"value\":{{\"ARTIFACT\":{other}}}}})"
 	))
@@ -100,6 +99,7 @@ fn repeated_artifacts_merge_authorization() {
 		.unwrap();
 	let mut expected = referent.options.tokens.clone();
 	expected.inherit(&other.options.tokens);
+	assert_eq!(expected.local_authorization().len(), 2);
 	assert_eq!(dependency.state().tokens(), expected);
 	assert_manifest_omits_credentials(&manifest, &expected);
 }
@@ -113,7 +113,7 @@ fn assert_manifest_omits_credentials(
 	manifest.write_to_path(output.path());
 	let bytes = std::fs::read(output.path()).unwrap();
 	let bytes = String::from_utf8_lossy(&bytes);
-	for token in &tokens.local().unwrap().authorization {
+	for token in tokens.local_authorization() {
 		assert!(!bytes.contains(&token.to_string()));
 	}
 	let restored = common::Manifest::read_from_path(output.path())
