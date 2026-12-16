@@ -195,16 +195,8 @@ export async function toolchain(
 		});
 	}
 
-	// Use tg.build to create cacheable build nodes matching the std release.
-	const sdks: Array<tg.Unresolved<std.env.Arg>> = [tg.build(std.sdk, { host })];
-	for (const target of targets) {
-		// The rust-std installer only copies files, so a macOS target on a Linux host does not need the cross SDK.
-		if (std.triple.os(host) === "linux" && std.triple.os(target) === "darwin") {
-			continue;
-		}
-		sdks.push(tg.build(std.sdk, { host, target }));
-	}
-	const env = await std.env.arg(...sdks);
+	// The rust-std installers only copy files. The host SDK provides the tools for installation and the rust-objcopy proxy.
+	const env = await std.env.arg(tg.build(std.sdk, { host }));
 
 	// Install each package.
 	let rustInstall = await std.build`
@@ -254,15 +246,38 @@ export async function toolchain(
 		if (!gnuLinux) executables.push(...subcommands);
 	}
 
+	const darwin = std.triple.os(host) === "darwin";
+	const shell = darwin
+		? std.wrap.defaultShell({ includeUtils: false })
+		: undefined;
 	let artifact = tg.directory();
 
 	for (const executable of executables) {
-		// Filter dynamic libraries while retaining the Rust sysroot structure.
+		// On macOS, the loader can report a hard link to the compiler driver in another installation. Supply the sysroot unless the caller selects one.
+		if (shell && (executable === "bin/rustc" || executable === "bin/rustdoc")) {
+			const wrapped = std.wrap(shell, {
+				args: [
+					"-c",
+					tg`
+export DYLD_LIBRARY_PATH="${rustInstall}/lib\${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+for arg in "$@"; do
+	case "$arg" in
+		--sysroot|--sysroot=*) exec "$0" "$@" ;;
+	esac
+done
+exec "$0" --sysroot "${rustInstall}" "$@"
+`,
+					tg`${rustInstall}/${executable}`,
+				],
+			});
+			artifact = tg.directory(artifact, { [executable]: wrapped });
+			continue;
+		}
+
 		const unwrapped = rustInstall.get(executable).then(tg.File.expect);
 		const wrapped = std.wrap(unwrapped, {
 			libraryPaths: [{ path: tg`${rustInstall}/lib`, preserve: true }],
 		});
-
 		artifact = tg.directory(artifact, {
 			[executable]: wrapped,
 		});
@@ -411,7 +426,13 @@ export async function test() {
 export async function testHostToolchain() {
 	const rustArtifact = await self();
 	console.log("RUST", await rustArtifact.store());
-	await $`rustc --version && cargo --version`.env(rustArtifact);
+	await std.build`
+		rustc --version
+		cargo --version
+		test -x "$(rustc --print sysroot)/bin/clippy-driver"
+		test "$(rustc --sysroot "$PWD" --print sysroot)" = "$PWD"
+		test "$(rustc --sysroot="$PWD" --print sysroot)" = "$PWD"
+	`.env(rustArtifact);
 	return rustArtifact;
 }
 
@@ -436,7 +457,7 @@ import llvmTest from "./tests/llvm.c" with { type: "file" };
 export async function testLlvm() {
 	const host = std.triple.host();
 	const toolchain = await self({ host });
-	const output = await $`
+	const output = await std.build`
 		cc -x c ${llvmTest} -ldl -o load-llvm
 		sysroot=$(rustc --print sysroot)
 		unset LD_LIBRARY_PATH DYLD_LIBRARY_PATH
@@ -483,7 +504,11 @@ export async function testCrossToolchain() {
 
 	const crossRust = await self({ targets: [target] });
 
-	await $`rustc --version && cargo --version`.env(crossRust);
+	await std.build`
+		rustc --version && cargo --version
+		echo 'pub fn answer() -> u32 { 42 }' > lib.rs
+		rustc --target ${target} --crate-type lib --emit metadata lib.rs
+	`.env(crossRust);
 	return crossRust;
 }
 
