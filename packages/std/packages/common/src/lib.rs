@@ -61,10 +61,12 @@ pub async fn checkout_artifact(artifact: tg::Artifact) -> tg::Result<PathBuf> {
 	Ok(paths.pop().unwrap())
 }
 
-/// Check out a single artifact to the given path, overwriting whatever is already there.
-pub async fn checkout_artifact_to_path(artifact: tg::Artifact, path: PathBuf) -> tg::Result<()> {
-	// Materialize dependencies in the store so the output can run immediately.
-	checkout_artifact(artifact.clone()).await?;
+/// Check out an artifact to the given path, overwriting the destination and returning the artifact's path in the store.
+pub async fn checkout_artifact_to_path(
+	artifact: tg::Artifact,
+	path: PathBuf,
+) -> tg::Result<PathBuf> {
+	let store_path = checkout_artifact(artifact.clone()).await?;
 	tg::checkout(tg::checkout::Arg {
 		dependencies: false,
 		extension: None,
@@ -74,7 +76,7 @@ pub async fn checkout_artifact_to_path(artifact: tg::Artifact, path: PathBuf) ->
 		path: Some(path),
 	})
 	.await?;
-	Ok(())
+	Ok(store_path)
 }
 
 /// Check in a path with its authorization and containing root/subpath context.

@@ -840,7 +840,7 @@ export async function testFull() {
 			}
 		`),
 	});
-	let file = std.$`
+	const file = std.build`
 		gcc ${source}/main.c -o ${tg.output}
 	`
 		.env(toolchain)

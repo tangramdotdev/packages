@@ -1,7 +1,11 @@
 import * as bootstrap from "../bootstrap.tg.ts";
 import * as std from "../tangram.ts";
 import * as sdk from "../sdk.tg.ts";
-import { manifestValueDependencies, wrap } from "../wrap.tg.ts";
+import {
+	manifestDependencies,
+	manifestValueDependencies,
+	wrap,
+} from "../wrap.tg.ts";
 import * as injection from "../wrap/injection.tg.ts";
 import * as workspace from "../wrap/workspace.tg.ts";
 import * as gnu from "./gnu.tg.ts";
@@ -1122,6 +1126,8 @@ int main(void) { return ANSWER != 42; }
 			printf '#define ANSWER 42\\n' > "z includes/answer.h"
 			printf '#define ANSWER 0\\n' > "a includes/answer.h"
 			${proxy} -I"./z includes" -I"./a includes" -I"./z includes" "./source with spaces/alias.c" -o ${tg.output}
+			test ! ${tg.output} -ot "source with spaces/main.c"
+			${tg.output}
 		`)
 		.env(toolchain, {
 			TGCC_ENABLE: "1",
@@ -1130,11 +1136,24 @@ int main(void) { return ANSWER != 42; }
 				'[tg.template(["transported through tgcc"])]',
 		})
 		.then(tg.File.expect);
-	await std.assert.stdoutIncludes(output, "");
 	const manifest = await wrap.Manifest.read(output);
 	tg.assert(
-		manifest?.args?.[0]?.components[0]?.value === "transported through tgcc",
+		manifest !== undefined,
+		"expected the compiler to produce a wrapper",
 	);
+	tg.assert(
+		manifest.args?.[0]?.components[0]?.value === "transported through tgcc",
+	);
+	const dependencies = new Set(
+		(await output.dependencyObjects).map((object) => object.id),
+	);
+	for (const dependency of manifestDependencies(manifest)) {
+		tg.assert(
+			dependencies.has(dependency.id),
+			`the compiler output is missing the dependency ${dependency.id}`,
+		);
+	}
+	await std.assert.stdoutIncludes(output, "");
 	return true;
 }
 
@@ -1582,11 +1601,10 @@ export async function testSharedLibraryWithDep(target?: string) {
 		ln -s libraries library-alias
 		${cmd} -shared -xc ${sources}/constants.c -Wl,${libraryNameFlag},libconstants-renamed.${dylibExt} -o libraries/libconstants.${dylibExt}
 		${cmd} -shared -Llibrary-alias -I${tg.output}/include -lconstants -xc ${sources}/printer.c -o libraries/libprinter.${dylibExt}
-		${cmd} -xc -Llibrary-alias -I${tg.output}/include -lconstants -lprinter ${sources}/main.c -o main
+		${cmd} -xc -Llibrary-alias -I${tg.output}/include -lconstants -lprinter ${sources}/main.c -o ${tg.output}/bin/main
 
 		cp libraries/libconstants.${dylibExt} ${tg.output}/lib
 		cp libraries/libprinter.${dylibExt} ${tg.output}/lib
-		cp main ${tg.output}/bin
 	`)
 		.env(
 			std.env.compose(testSDK, {

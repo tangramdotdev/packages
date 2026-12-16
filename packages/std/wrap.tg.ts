@@ -4632,6 +4632,13 @@ export async function testConcurrentRelinkTransient() {
 	const toolchain = await bootstrap.sdk(host);
 	const wrapper = await relinkWrapper(toolchain);
 
+	// On macOS, removing an executable during launch can kill it before the wrapper runs. Replace a symlink so that _NSGetExecutablePath still names the transient path.
+	const darwin = std.triple.os(host) === "darwin";
+	const prepare = darwin ? tg`cp ${wrapper} .libs/$i-wrapper` : "";
+	const stage = darwin
+		? "ln -s $i-wrapper .libs/$i-lt-prog"
+		: tg`cp ${wrapper} .libs/$i-lt-prog`;
+
 	const output = await std
 		.build(std.shBootstrap`
 		mkdir -p .libs
@@ -4640,9 +4647,10 @@ export async function testConcurrentRelinkTransient() {
 		i=1
 		while [ $i -le ${workers.toString()} ]; do
 			(
+				${prepare}
 				j=0
 				while [ $j -lt ${iterations.toString()} ]; do
-					cp ${wrapper} .libs/$i-lt-prog
+					${stage}
 					# The bootstrap "rm" still reports ENOENT with "-f" if another worker wins.
 					rm -f .libs/lt-prog || true
 					mv -f .libs/$i-lt-prog .libs/lt-prog

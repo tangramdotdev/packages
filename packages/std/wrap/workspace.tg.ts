@@ -498,7 +498,6 @@ export async function build(unresolved: tg.Unresolved<BuildArg>) {
 
 	// Set up platform-specific environment.
 	let interpreter = tg``;
-	let rustc = tg``;
 	let cargo = tg``;
 	if (hostOs === "linux") {
 		tg.assert(ldso);
@@ -507,10 +506,10 @@ export async function build(unresolved: tg.Unresolved<BuildArg>) {
 			host: system,
 		});
 		interpreter = tg`${ldso} --library-path ${libDir} --preload ${allocator}`;
-		rustc = tg`${interpreter} ${rustToolchain}/bin/rustc`;
 		cargo = tg`${interpreter} ${rustToolchain}/bin/cargo`;
 	} else if (hostOs === "darwin") {
-		rustc = tg`${rustToolchain}/bin/rustc`;
+		// The loader can resolve a hard-linked compiler to its store path, where @loader_path/../lib does not contain the Rust libraries.
+		interpreter = tg`env DYLD_LIBRARY_PATH="${rustToolchain}/lib\${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"`;
 		cargo = tg`${rustToolchain}/bin/cargo`;
 
 		if (std.triple.os(target) === "linux") {
@@ -525,6 +524,7 @@ export async function build(unresolved: tg.Unresolved<BuildArg>) {
 	}
 
 	// Define phases.
+	const rustc = tg`${interpreter} ${rustToolchain}/bin/rustc`;
 	let prepare = tg`
 		export CARGO_HOME=$PWD/cargo_home
 		mkdir -p $CARGO_HOME

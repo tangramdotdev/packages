@@ -213,29 +213,26 @@ export async function testCommandTemplate() {
 /** Test that the env mapper accepts an artifact directly, which tg's env does not. */
 export async function testCommandEnvArtifact() {
 	const cmd = await command`cc --version > ${tg.output}`.env(std.sdk());
-	const output = await tg.run(cmd).then(tg.File.expect);
+	const output = await tg.build(cmd).then(tg.File.expect);
 	const actual = await output.text;
 	tg.assert(actual.length > 0, "expected non-empty compiler version output");
 	return true;
 }
 
-/** Test that the work directory is the same for every process, so builds that embed it are reproducible. */
+/** Each sandbox starts in the same directory relative to its temporary directory, which is unique on macOS. */
 export async function testCommandWorkDirectory() {
-	const pwd = async (name: string) => {
-		const cmd = await tg.command(
-			await shBootstrap`: ${name}; pwd > ${tg.output}`,
+	for (const name of ["first", "second"]) {
+		await tg.build(
+			shBootstrap`
+				: ${name}
+				expected="\${TMPDIR:-/tmp}/work"
+				if [ "$PWD" != "$expected" ]; then
+					echo "expected the work directory to be $expected, got $PWD" >&2
+					exit 1
+				fi
+			`,
 		);
-		return await tg
-			.build(cmd)
-			.then(tg.File.expect)
-			.then((file) => file.text);
-	};
-	const first = await pwd("first");
-	const second = await pwd("second");
-	tg.assert(
-		first === second,
-		`expected the same work directory but got ${first} and ${second}`,
-	);
+	}
 	return true;
 }
 

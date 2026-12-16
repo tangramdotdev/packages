@@ -282,8 +282,11 @@ fn main_inner() -> tg::Result<()> {
 	// Get the command line arguments.
 	let args = Args::parse(std::env::args().skip(1));
 
-	// If this invocation isn't being used to generate output or needs to read from stdin, fallback on the detected C compiler.
-	if !environment.enable || args.output.is_none() || args.stdin {
+	// Leave special destinations such as /dev/null and symlinks to the compiler because a checkout replaces the destination.
+	let special_output = args.output.as_ref().is_some_and(|path| {
+		std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_file())
+	});
+	if !environment.enable || args.output.is_none() || args.stdin || special_output {
 		let error = std::process::Command::new(&environment.cc)
 			.args(std::env::args_os().skip(1))
 			.exec();
@@ -453,16 +456,23 @@ async fn run_proxy(mut environment: Environment, args: Args) -> tg::Result<()> {
 		.write_all(&stderr)
 		.map_err(|error| tg::error!(source = error, "failed to dump stdout"))?;
 
-	// Copy the output file to the destination.
+	// Check out the output with its dependencies so the wrapper can find its interpreter in another sandbox.
 	let output_file = build_directory
 		.get(&"output")
 		.await
 		.map_err(|error| tg::error!(source = error, "cc failed: no output"))?;
+	let output = std::path::absolute(output)
+		.map_err(|error| tg::error!(!error, "failed to resolve the output path"))?;
+	let store_path = common::checkout_artifact_to_path(output_file, output.clone()).await?;
 
-	let artifact_path = common::checkout_artifact(output_file).await?;
-	eprintln!("Copying {} to {output:#?}", artifact_path.display());
-	std::fs::copy(artifact_path, output)
-		.map_err(|error| tg::error!(source = error, "failed to copy file"))?;
+	// Opening the store file registers its dependencies with the VFS so the caller can run the output immediately.
+	std::fs::File::open(&store_path)
+		.map_err(|error| tg::error!(!error, "failed to open the compiler output in the store"))?;
+
+	// A checkout can inherit the store's epoch timestamp, which makes the output older than its sources.
+	let times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+	std::fs::set_times(&output, times)
+		.map_err(|error| tg::error!(!error, "failed to set the output modification time"))?;
 
 	Ok(())
 }
