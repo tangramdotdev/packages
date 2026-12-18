@@ -1,7 +1,7 @@
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://invisible-island.net/ncurses/",
 	license: "https://invisible-island.net/ncurses/ncurses-license.html",
 	name: "ncurses",
@@ -33,7 +33,7 @@ export function source() {
 
 export type Arg = std.autotools.Arg;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg(
 		{
 			source: source(),
@@ -130,9 +130,9 @@ export async function build(...args: tg.Args<Arg>) {
 	return output;
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

@@ -9,7 +9,7 @@ import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 import * as zstd from "zstd" with { source: "./zstd.tg.ts" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://git-scm.com/",
 	license: "GPL-2.0-only",
 	name: "git",
@@ -36,23 +36,23 @@ export async function source() {
 // Define dependencies - libiconv is only needed on darwin.
 export function deps() {
 	return std.deps({
-		curl: { build: curl.build, kind: "full" },
-		libpsl: libpsl.build,
+		curl: { build: curl.self, kind: "full" },
+		libpsl: libpsl.self,
 		libiconv: {
-			build: libiconv.build,
+			build: libiconv.self,
 			kind: "runtime",
 			when: { hostOs: "darwin" },
 		},
-		openssl: openssl.build,
+		openssl: openssl.self,
 		rust: { build: rust.self, kind: "buildtime" },
-		zlib: zlib.build,
-		zstd: zstd.build,
+		zlib: zlib.self,
+		zstd: zstd.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg(
 		{
 			source: source(),
@@ -98,18 +98,18 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	await std.assert.pkg(build, spec);
+	await std.assert.pkg(self, spec);
 
 	// Test that git clone works with https repositories.
 	const result = await $`
@@ -120,7 +120,7 @@ export async function test() {
 		git clone --depth 1 https://github.com/octocat/Hello-World.git
 		echo "Clone completed successfully."
 	`
-		.env(build())
+		.env(self())
 		.checksum("sha256:any")
 		.network(true)
 		.then(tg.Directory.expect);

@@ -3,7 +3,7 @@ import * as std from "std" with { source: "../std" };
 import untokenizeModule from "./untokenize.py" with { type: "file" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://pypi.org/project/docformatter/",
 	name: "docformatter",
 	license: "MIT",
@@ -37,7 +37,7 @@ type Arg = {
 	source?: tg.Directory;
 };
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const {
 		build,
 		host,
@@ -55,9 +55,9 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

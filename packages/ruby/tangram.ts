@@ -52,13 +52,13 @@ export async function source() {
 
 export function deps() {
 	return std.deps({
-		gmp: gmp.build,
-		libffi: libffi.build,
-		libyaml: libyaml.build,
-		ncurses: ncurses.build,
-		openssl: openssl.build,
-		readline: readline.build,
-		zlib: zlib.build,
+		gmp: gmp.self,
+		libffi: libffi.self,
+		libyaml: libyaml.self,
+		ncurses: ncurses.self,
+		openssl: openssl.self,
+		readline: readline.self,
+		zlib: zlib.self,
 	});
 }
 

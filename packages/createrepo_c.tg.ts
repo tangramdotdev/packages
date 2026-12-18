@@ -19,7 +19,7 @@ import * as zstd from "zstd" with { source: "./zstd.tg.ts" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build", "runtime"],
+		exports: ["default", "self", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://rpm-software-management.github.io/createrepo_c/",
@@ -50,25 +50,25 @@ export function source() {
 
 export function deps() {
 	return std.deps({
-		bzip2: bzip2.build,
-		curl: curl.build,
-		glib: glib.build,
-		libffi: libffi.build,
-		libxml2: libxml2.build,
-		openssl: openssl.build,
-		pcre2: pcre2.build,
-		popt: popt.build,
-		rpm: rpm.build,
-		sqlite: sqlite.build,
-		xz: xz.build,
-		zlib: zlib.build,
-		zstd: zstd.build,
+		bzip2: bzip2.self,
+		curl: curl.self,
+		glib: glib.self,
+		libffi: libffi.self,
+		libxml2: libxml2.self,
+		openssl: openssl.self,
+		pcre2: pcre2.self,
+		popt: popt.self,
+		rpm: rpm.self,
+		sqlite: sqlite.self,
+		xz: xz.self,
+		zlib: zlib.self,
+		zstd: zstd.self,
 	});
 }
 
 export type Arg = cmake.BuildArg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// The pkg-config files of glib and rpm require libffi, pcre2, and popt. Configure a writable copy of the source, since the project writes generated headers into its source directory. Leave out the Python bindings, the documentation, the bash completions, delta RPMs, zchunk, and libmodulemd.
 	const sourceDir = await source();
 	const arg = await cmake.arg(
@@ -100,7 +100,7 @@ export async function build(...args: tg.Args<Arg>) {
 	// The linker needs rpath-link to find the libraries that the shared libraries of the dependencies link, including those of curl and rpm that are not dependencies here.
 	const host = { build: arg.build, host: arg.host };
 	const artifacts = await std.deps.artifacts(deps, host);
-	const indirect = await Promise.all([libcap.build(host), libpsl.build(host)]);
+	const indirect = await Promise.all([libcap.self(host), libpsl.self(host)]);
 	const libDirs = [
 		...Object.values(artifacts).filter(
 			(artifact): artifact is tg.Directory => artifact !== undefined,
@@ -134,32 +134,32 @@ export async function build(...args: tg.Args<Arg>) {
 	return tg.directory(output, wrapped);
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
 
 export async function test() {
 	const runtimeDeps = [
-		bzip2.build(),
-		curl.build(),
-		glib.build(),
-		libcap.build(),
-		libffi.build(),
-		libpsl.build(),
-		libxml2.build(),
-		openssl.build(),
-		pcre2.build(),
-		popt.build(),
-		rpm.build(),
-		sqlite.build(),
-		xz.build(),
-		zlib.build(),
-		zstd.build(),
+		bzip2.self(),
+		curl.self(),
+		glib.self(),
+		libcap.self(),
+		libffi.self(),
+		libpsl.self(),
+		libxml2.self(),
+		openssl.self(),
+		pcre2.self(),
+		popt.self(),
+		rpm.self(),
+		sqlite.self(),
+		xz.self(),
+		zlib.self(),
+		zstd.self(),
 	];
 	const spec: std.assert.PackageSpec = {
 		...std.assert.defaultSpec(metadata),
@@ -171,7 +171,7 @@ export async function test() {
 			runtimeDeps,
 		})),
 	};
-	await std.assert.pkg(build, spec);
+	await std.assert.pkg(self, spec);
 
 	// Index a directory that contains an unsigned package, as the Tangram release does, and read the package back from the metadata.
 	const packages = await rpm.testPackage();
@@ -187,7 +187,7 @@ export async function test() {
 		primary=$(ls repo/repodata/*-primary.xml.zst)
 		zstd -dc "$primary" > ${tg.output}/primary.xml
 	`
-		.env(build(), zstd.build())
+		.env(self(), zstd.self())
 		.then(tg.Directory.expect);
 	const repomd = await output
 		.get("repomd.xml")

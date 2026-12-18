@@ -396,8 +396,8 @@ export async function testLinkReadline() {
 	const crateName = "native_exe_readline";
 
 	// Obtain dependencies. Readline transitively requires ncurses.
-	const readlineArtifact = readline.build();
-	const ncursesArtifact = ncurses.build();
+	const readlineArtifact = readline.self();
+	const ncursesArtifact = ncurses.self();
 	const deps = [readlineArtifact, ncursesArtifact];
 
 	// Build the test.

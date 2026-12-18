@@ -8,14 +8,14 @@ import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export function deps() {
 	return std.deps({
-		ncurses: ncurses.build,
-		perl: { build: perl.build, kind: "full" },
-		zlib: zlib.build,
+		ncurses: ncurses.self,
+		perl: { build: perl.self, kind: "full" },
+		zlib: zlib.self,
 	});
 }
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://www.gnu.org/software/texinfo/",
 	license: "GPL-3.0-or-later",
 	name: "texinfo",
@@ -52,7 +52,7 @@ export function source() {
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg(
 		{
 			source: source(),
@@ -101,7 +101,7 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 
 	// The shell scripts need sed in PATH.
-	const sedArtifact = await gnused.build({ host });
+	const sedArtifact = await gnused.self({ host });
 	const sedEnv = await std.env.arg(sedArtifact);
 
 	// Wrap texi2dvi first, as pdftexi2dvi and texi2pdf depend on it.
@@ -122,7 +122,7 @@ export async function build(...args: tg.Args<Arg>) {
 	}
 
 	// texindex execs gawk with the texindex.awk script.
-	const gawkArtifact = await gawk.build({ host });
+	const gawkArtifact = await gawk.self({ host });
 	const texindexEnv = await std.env.arg(gawkArtifact, {
 		TEXINDEX_AWK: tg.Mutation.setIfUnset(tg`${gawkArtifact}/bin/gawk`),
 		TEXINDEX_SCRIPT: tg.Mutation.setIfUnset(
@@ -137,11 +137,11 @@ export async function build(...args: tg.Args<Arg>) {
 	return binDir;
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -153,5 +153,5 @@ export async function test() {
 			pod2texi: { testArgs: ["--version"], snapshot: "0.01" },
 		}),
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

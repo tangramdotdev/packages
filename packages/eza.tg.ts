@@ -3,7 +3,7 @@ import * as std from "std" with { source: "./std" };
 import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://eza.rocks/",
 	license: "EUPL-1.2",
 	name: "eza",
@@ -28,23 +28,23 @@ export function source() {
 }
 
 export function deps() {
-	return std.deps({ zlib: zlib.build });
+	return std.deps({ zlib: zlib.self });
 }
 
 export type Arg = cargo.Arg & std.deps.Arg<typeof deps>;
 
-export function build(...args: tg.Args<Arg>) {
+export function self(...args: tg.Args<Arg>) {
 	return cargo.build({ deps, source: source() }, ...args);
 }
 
-export default build;
+export default self;
 
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 	return directory;
 }
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

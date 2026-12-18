@@ -4,7 +4,7 @@ import * as std from "std" with { source: "./std" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build", "runtime"],
+		exports: ["default", "self", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://www.netfilter.org/projects/iptables/",
@@ -42,14 +42,14 @@ export function source() {
 
 export function deps() {
 	return std.deps({
-		libmnl: libmnl.build,
-		libnftnl: libnftnl.build,
+		libmnl: libmnl.self,
+		libnftnl: libnftnl.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// Link the match and target extensions into the executables, because a shared build loads them at run time from a directory fixed at build time. Install the executables in `bin`, not `sbin`.
 	const arg = await std.autotools.arg(
 		{
@@ -73,11 +73,11 @@ export async function build(...args: tg.Args<Arg>) {
 	return std.autotools.build(arg);
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -85,5 +85,5 @@ export async function runtime(...args: tg.Args<Arg>) {
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
 	await std.assert.pkg(runtime, { binaries: spec.binaries ?? [] });
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

@@ -3,7 +3,7 @@ import * as python from "python" with { source: "./python" };
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://rockdaboot.github.io/libpsl/",
 	license: "MIT",
 	name: "libpsl",
@@ -35,7 +35,7 @@ export async function source(): Promise<tg.Directory> {
 export function deps() {
 	return std.deps({
 		libiconv: {
-			build: libiconv.build,
+			build: libiconv.self,
 			kind: "runtime",
 			when: { hostOs: "darwin" },
 		},
@@ -45,7 +45,7 @@ export function deps() {
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export function build(...args: tg.Args<Arg>) {
+export function self(...args: tg.Args<Arg>) {
 	return std.autotools.build(
 		{
 			source: source(),
@@ -64,13 +64,13 @@ export function build(...args: tg.Args<Arg>) {
 	);
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const os = std.triple.os(std.triple.host());
 	const runtimeDeps: Array<tg.Unresolved<tg.Directory>> = [];
 	if (os === "darwin") {
-		runtimeDeps.push(libiconv.build());
+		runtimeDeps.push(libiconv.self());
 	}
 	const spec = {
 		...std.assert.defaultSpec(metadata),
@@ -78,5 +78,5 @@ export async function test() {
 			runtimeDeps,
 		}),
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

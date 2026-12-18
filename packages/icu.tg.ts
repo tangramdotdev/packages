@@ -2,7 +2,7 @@ import * as python from "python" with { source: "./python" };
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://icu.unicode.org",
 	name: "icu",
 	license: "https://github.com/unicode-org/icu?tab=License-1-ov-file#readme",
@@ -53,7 +53,7 @@ export type Arg = std.autotools.Arg &
 		skipInstall?: boolean;
 	};
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// Extract custom options first.
 	const customOptions = await tg.Args.apply<
 		Arg,
@@ -78,7 +78,7 @@ export async function build(...args: tg.Args<Arg>) {
 	const host = customOptions.host ?? std.triple.host();
 	const isCross = build_ !== host;
 	if (isCross) {
-		const buildIcu = build({
+		const buildIcu = self({
 			build: build_,
 			host: build_,
 			skipInstall: true,
@@ -113,11 +113,11 @@ export async function build(...args: tg.Args<Arg>) {
 	);
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -144,5 +144,5 @@ export async function test() {
 			{ name: "icuuc", pkgConfigName: "icu-uc" },
 		],
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

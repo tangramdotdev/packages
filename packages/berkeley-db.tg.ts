@@ -2,7 +2,7 @@ import atomicCompareExchange from "./berkeley-db-atomic-compare-exchange.patch" 
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage:
 		"https://www.oracle.com/database/technologies/related/berkeleydb.html",
 	license: "Sleepycat",
@@ -33,7 +33,7 @@ export async function source() {
 
 export type Arg = std.autotools.Arg;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// The configure script is in `dist`. Compile as C17 and allow the implicit declarations of the configure checks, which predate C23 and newer compilers. Leave out the C++, Java, and Tcl interfaces and the documentation.
 	const sourceDir = await source();
 	const arg = await std.autotools.arg(
@@ -76,9 +76,9 @@ export async function build(...args: tg.Args<Arg>) {
 	return std.autotools.build(arg);
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

@@ -18,7 +18,7 @@ import * as zstd from "zstd" with { source: "./zstd.tg.ts" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build", "runtime"],
+		exports: ["default", "self", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://rpm.org",
@@ -74,24 +74,24 @@ export async function legacyOpenpgp() {
 
 export function deps() {
 	return std.deps({
-		bzip2: bzip2.build,
-		elfutils: elfutils.build,
-		file: file.build,
-		libarchive: libarchive.build,
-		libcap: libcap.build,
-		lua: lua.build,
-		openssl: openssl.build,
-		popt: popt.build,
-		sqlite: sqlite.build,
-		xz: xz.build,
-		zlib: zlib.build,
-		zstd: zstd.build,
+		bzip2: bzip2.self,
+		elfutils: elfutils.self,
+		file: file.self,
+		libarchive: libarchive.self,
+		libcap: libcap.self,
+		lua: lua.self,
+		openssl: openssl.self,
+		popt: popt.self,
+		sqlite: sqlite.self,
+		xz: xz.self,
+		zlib: zlib.self,
+		zstd: zstd.self,
 	});
 }
 
 export type Arg = cmake.BuildArg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// Use OpenSSL for digests and signatures, and the legacy OpenPGP parser instead of Sequoia, so that the build needs neither Rust nor libgcrypt and `rpmsign` and `rpmkeys` can create and verify signatures with RSA, DSA, ECDSA, and Ed25519 keys. Leave out the manual pages, which need scdoc, the Python bindings, the plugins, OpenMP, the translations, and the integrations with SELinux, D-Bus, audit, fapolicyd, ACLs, and readline.
 	const arg = await cmake.arg(
 		{
@@ -141,7 +141,7 @@ export async function build(...args: tg.Args<Arg>) {
 	const output = await cmake.build({ ...arg, env });
 
 	// Wrap the compiled programs, so that they find their configuration through `RPM_CONFIGDIR` wherever the package is, and so that librpmbuild finds the magic database of libmagic. Name the database by its path in the package, which ends in `.mgc`, because libmagic reads a file as a compiled database only under that extension.
-	const magic = tg`${file.build({ build: arg.build, host: arg.host })}/share/misc/magic.mgc`;
+	const magic = tg`${file.self({ build: arg.build, host: arg.host })}/share/misc/magic.mgc`;
 	const configDir = tg`${output}/lib/rpm`;
 	const libDir = await output.get("lib").then(tg.Directory.expect);
 	const bin = await output.get("bin").then(tg.Directory.expect);
@@ -166,11 +166,11 @@ export async function build(...args: tg.Args<Arg>) {
 	return tg.directory(output, wrapped);
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -210,17 +210,17 @@ async function fixup() {
 
 export async function test() {
 	const runtimeDeps = [
-		bzip2.build(),
-		elfutils.build(),
-		file.build(),
-		libarchive.build(),
-		libcap.build(),
-		openssl.build(),
-		popt.build(),
-		sqlite.build(),
-		xz.build(),
-		zlib.build(),
-		zstd.build(),
+		bzip2.self(),
+		elfutils.self(),
+		file.self(),
+		libarchive.self(),
+		libcap.self(),
+		openssl.self(),
+		popt.self(),
+		sqlite.self(),
+		xz.self(),
+		zlib.self(),
+		zstd.self(),
 	];
 	const spec: std.assert.PackageSpec = {
 		...std.assert.defaultSpec(metadata),
@@ -232,7 +232,7 @@ export async function test() {
 			runtimeDeps,
 		})),
 	};
-	await std.assert.pkg(build, spec);
+	await std.assert.pkg(self, spec);
 	const output = await testPackage();
 	const info = await output
 		.get("info")
@@ -287,7 +287,7 @@ export async function testSign() {
 		rpmkeys --dbpath "$PWD/db" --import key.asc
 		rpmkeys --dbpath "$PWD/db" --checksig -v hello.rpm > ${tg.output}
 	`
-		.env(build(), gnupg.build())
+		.env(self(), gnupg.self())
 		.then(tg.File.expect);
 	const text = await output.text;
 	tg.assert(
@@ -348,6 +348,6 @@ install -Dm644 "%{SOURCE1}" "%{buildroot}%{_sysconfdir}/hello/hello.conf"
 		rpm --dbpath "$PWD/db" --nodeps --nosignature --noscripts --justdb -i "$package"
 		rpm --dbpath "$PWD/db" -qa > ${tg.output}/installed
 	`
-		.env(build())
+		.env(self())
 		.then(tg.Directory.expect);
 }

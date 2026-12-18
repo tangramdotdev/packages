@@ -1,7 +1,7 @@
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://zlib.net",
 	license: "https://zlib.net/zlib_license.html",
 	name: "zlib",
@@ -29,7 +29,7 @@ export async function source() {
 
 export type Arg = std.autotools.Arg;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg(
 		{ source: source(), defaultCrossArgs: false },
 		...args,
@@ -52,9 +52,9 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

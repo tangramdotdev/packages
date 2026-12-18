@@ -2,7 +2,7 @@ import * as std from "std" with { source: "../std" };
 import patches from "./patches" with { type: "directory" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://gmplib.org",
 	license: "LGPL-3.0-or-later",
 	name: "gmp",
@@ -28,13 +28,13 @@ function source() {
 
 export type Arg = std.autotools.Arg;
 
-export function build(...args: tg.Args<Arg>) {
+export function self(...args: tg.Args<Arg>) {
 	return std.autotools.build({ source: source(), doCheck: true }, ...args);
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

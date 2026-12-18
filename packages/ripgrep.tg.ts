@@ -3,7 +3,7 @@ import { cargo } from "rust" with { source: "./rust" };
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://github.com/BurntSushi/ripgrep",
 	license: "Unlicense",
 	name: "ripgrep",
@@ -32,28 +32,28 @@ export async function source() {
 
 export function deps() {
 	return std.deps({
-		pcre2: pcre2.build,
+		pcre2: pcre2.self,
 	});
 }
 
 export type Arg = cargo.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await cargo.arg({ deps, source: source() }, ...args);
 	const enabled = await std.deps.enabled(deps, arg, "pcre2");
 	return cargo.build(arg, { features: enabled ? ["pcre2"] : [] });
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

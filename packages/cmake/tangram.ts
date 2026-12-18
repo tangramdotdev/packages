@@ -47,17 +47,17 @@ export async function source() {
 
 export function deps() {
 	return std.deps({
-		curl: curl.build,
+		curl: curl.self,
 		libiconv: {
-			build: libiconv.build,
+			build: libiconv.self,
 			kind: "runtime",
 			when: { hostOs: "darwin" },
 		},
-		libpsl: libpsl.build,
-		ncurses: ncurses.build,
-		openssl: openssl.build,
-		zlib: zlib.build,
-		zstd: zstd.build,
+		libpsl: libpsl.self,
+		ncurses: ncurses.self,
+		openssl: openssl.self,
+		zlib: zlib.self,
+		zstd: zstd.self,
 	});
 }
 
@@ -147,8 +147,8 @@ export function toolchain(
 	const host = arg.build ?? arg.host;
 	const generator =
 		arg.generator === "Unix Makefiles"
-			? tg.build(make.build, { host })
-			: tg.build(ninja.build, { host });
+			? tg.build(make.self, { host })
+			: tg.build(ninja.self, { host });
 	return std.env.compose(
 		arg.sdk === "none" ? null : std.cc.crossEnv(host, arg.host),
 		std.cc.env(arg),

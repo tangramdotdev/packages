@@ -5,7 +5,7 @@ import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build", "runtime"],
+		exports: ["default", "self", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://gitlab.alpinelinux.org/alpine/abuild",
@@ -36,14 +36,14 @@ export function source() {
 
 export function deps() {
 	return std.deps({
-		openssl: openssl.build,
-		zlib: zlib.build,
+		openssl: openssl.self,
+		zlib: zlib.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// Build only the C programs that assemble packages. The shell scripts, such as abuild and abuild-sign, expect an Alpine system, and abuild-sudo, abuild-fetch, and abuild-rm manage one.
 	const arg = await std.autotools.arg(
 		{
@@ -66,11 +66,11 @@ export async function build(...args: tg.Args<Arg>) {
 	return std.autotools.build(arg);
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -143,6 +143,6 @@ PKGINFO
 		{ tar -tzf control.tar.gz; tar -tzf data.tar.gz; } > ${tg.output}/contents
 		gzip -dc data.tar.gz | grep -a -o 'APK-TOOLS\.checksum\.SHA1=' > ${tg.output}/headers
 	`
-		.env(build())
+		.env(self())
 		.then(tg.Directory.expect);
 }

@@ -9,7 +9,7 @@ import * as glibc from "glibc" with { source: "../glibc.tg.ts" };
 import cmakeCacheDir from "./cmake" with { type: "directory" };
 
 export const metadata = {
-	builds: { exports: ["default", "libclang"] },
+	builds: { exports: ["default", "self", "libclang"] },
 	homepage: "https://llvm.org/",
 	name: "llvm",
 	license:
@@ -44,7 +44,7 @@ export type LLVMArg = {
 };
 
 /** Produce a complete clang+lld distribution using a 2-stage bootstrapping build. */
-export async function toolchain(arg?: LLVMArg) {
+export async function self(...args: tg.Args<LLVMArg>) {
 	const {
 		build: build_,
 		env: env_,
@@ -52,7 +52,7 @@ export async function toolchain(arg?: LLVMArg) {
 		lto = true,
 		sdk,
 		source: source_,
-	} = arg ?? {};
+	} = await std.packages.applyArgs<LLVMArg>(...args);
 	const host = std.sdk.canonicalTriple(host_ ?? std.triple.host());
 	const build = build_ ?? host;
 
@@ -190,7 +190,7 @@ export async function toolchain(arg?: LLVMArg) {
 	return llvmArtifact;
 }
 
-export default toolchain;
+export default self;
 
 export type LibclangArg = LLVMArg & {
 	/** The LLVM backends to build, such as `["X86", "AArch64"]`. An empty list builds none, which is enough to parse. Default: every backend. */
@@ -198,7 +198,7 @@ export type LibclangArg = LLVMArg & {
 };
 
 /** Build libclang only. */
-export async function libclang(arg?: LibclangArg) {
+export async function libclang(...args: tg.Args<LibclangArg>) {
 	const {
 		build: build_,
 		env: env_,
@@ -206,7 +206,7 @@ export async function libclang(arg?: LibclangArg) {
 		sdk,
 		source: source_,
 		targets,
-	} = arg ?? {};
+	} = await std.packages.applyArgs<LibclangArg>(...args);
 	const host = host_ ?? std.triple.host();
 	const build = build_ ?? host;
 
@@ -272,7 +272,7 @@ export async function libclang(arg?: LibclangArg) {
 }
 
 /** Build LLD only, without the 2-stage bootstrap. */
-export async function lld(arg?: LLVMArg) {
+export async function lld(...args: tg.Args<LLVMArg>) {
 	const {
 		build: build_,
 		env: env_,
@@ -280,7 +280,7 @@ export async function lld(arg?: LLVMArg) {
 		lto = true,
 		sdk,
 		source: source_,
-	} = arg ?? {};
+	} = await std.packages.applyArgs<LLVMArg>(...args);
 	const host = host_ ?? std.triple.host();
 	const build = build_ ?? host;
 
@@ -329,8 +329,16 @@ type WrapArgsArg = {
 };
 
 /** Produce the flags and environment required to properly proxy this toolchain. */
-export async function wrapArgs(arg: WrapArgsArg) {
-	const { host, target: target_, toolchainDir } = arg;
+export async function wrapArgs(...args: tg.Args<WrapArgsArg>) {
+	const {
+		host,
+		target: target_,
+		toolchainDir,
+	} = await tg.Args.apply<
+		WrapArgsArg,
+		tg.ValueOrMaybeMutationMap<WrapArgsArg>,
+		WrapArgsArg
+	>({ args, map: (arg) => arg, reduce: { host: "set", toolchainDir: "set" } });
 	const target = target_ ?? host;
 	const version = llvmMajorVersion();
 
@@ -369,7 +377,7 @@ export async function test() {
 	const expectedInterpreterName =
 		os === "darwin" ? undefined : glibc.interpreterName(host);
 
-	const directory = await toolchain({ host });
+	const directory = await self({ host });
 	tg.Directory.assert(directory);
 	console.log("toolchain dir", directory.id);
 

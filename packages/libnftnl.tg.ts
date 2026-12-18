@@ -3,7 +3,7 @@ import * as std from "std" with { source: "./std" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build"],
+		exports: ["default", "self"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://www.netfilter.org/projects/libnftnl/",
@@ -34,13 +34,13 @@ export function source() {
 
 export function deps() {
 	return std.deps({
-		libmnl: libmnl.build,
+		libmnl: libmnl.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg(
 		{
 			deps,
@@ -53,14 +53,14 @@ export async function build(...args: tg.Args<Arg>) {
 	return std.autotools.build(arg);
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec: std.assert.PackageSpec = {
 		...std.assert.defaultSpec(metadata),
 		libraries: std.assert.allLibraries(["nftnl"], {
-			runtimeDeps: [libmnl.build()],
+			runtimeDeps: [libmnl.self()],
 		}),
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

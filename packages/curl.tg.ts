@@ -7,7 +7,7 @@ import * as std from "std" with { source: "./std" };
 import { $ } from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://curl.se/",
 	license: "MIT",
 	name: "curl",
@@ -40,20 +40,20 @@ export function source() {
 export function deps() {
 	return std.deps({
 		libiconv: {
-			build: libiconv.build,
+			build: libiconv.self,
 			kind: "runtime",
 			when: { hostOs: "darwin" },
 		},
-		libpsl: libpsl.build,
-		openssl: openssl.build,
-		zlib: zlib.build,
-		zstd: zstd.build,
+		libpsl: libpsl.self,
+		openssl: openssl.self,
+		zlib: zlib.self,
+		zstd: zstd.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const caCertificates = await std.caCertificates();
 	const output = await std.autotools.build(
 		{
@@ -120,11 +120,11 @@ async function addCaCertificatesDependency(
 	return tg.directory(output, replacements);
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the curl executable, which depends only on the files that it loads at run time and the certificates that its wrapper names, so that a bundle or an image of it does not hold the toolchain that built it. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -132,19 +132,19 @@ export async function runtime(...args: tg.Args<Arg>) {
 export async function test() {
 	const os = std.triple.os(std.triple.host());
 	const runtimeDeps: Array<tg.Unresolved<tg.Directory>> = [
-		openssl.build(),
-		zlib.build(),
-		zstd.build(),
-		libpsl.build(),
+		openssl.self(),
+		zlib.self(),
+		zstd.self(),
+		libpsl.self(),
 	];
 	if (os === "darwin") {
-		runtimeDeps.push(libiconv.build());
+		runtimeDeps.push(libiconv.self());
 	}
 	const spec: std.assert.PackageSpec = {
 		...std.assert.defaultSpec(metadata),
 		libraries: std.assert.allLibraries(["curl"], { runtimeDeps }),
 	};
-	await std.assert.pkg(build, spec);
+	await std.assert.pkg(self, spec);
 
 	const result = await $`
 		set -x
@@ -154,7 +154,7 @@ export async function test() {
 		echo "Checking that we can download via HTTPS."
 		curl -o ${tg.output}/tangram https://www.tangram.dev
 	`
-		.env(build())
+		.env(self())
 		.checksum("sha256:any")
 		.network(true)
 		.then(tg.Directory.expect);

@@ -9,7 +9,7 @@ import zstd from "zstd" with { source: "../zstd.tg.ts" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build", "runtime"],
+		exports: ["default", "self", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://gcc.gnu.org/",
@@ -38,7 +38,7 @@ export type Arg = std.autotools.Arg & {
 	target?: string;
 };
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg({ source: source() }, ...args);
 
 	const host = std.sdk.canonicalTriple(arg.host);
@@ -129,11 +129,11 @@ export async function build(...args: tg.Args<Arg>) {
 	return result;
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -295,5 +295,5 @@ export async function mergeLibDirs(dir: tg.Directory) {
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

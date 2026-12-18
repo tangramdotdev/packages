@@ -2,7 +2,7 @@ import { cargo } from "rust" with { source: "./rust" };
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://nexte.st",
 	license: "Apache-2.0, MIT",
 	name: "cargo-nextest",
@@ -32,7 +32,7 @@ export function source() {
 
 export type Arg = cargo.Arg;
 
-export function build(...args: tg.Args<Arg>) {
+export function self(...args: tg.Args<Arg>) {
 	// The repository is a workspace, so select the one member that produces the
 	// binary. Its default features include `self-update`, which pulls in rustls
 	// and ureq for a code path that can never run from a Tangram artifact.
@@ -46,11 +46,11 @@ export function build(...args: tg.Args<Arg>) {
 	);
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -65,5 +65,5 @@ export async function test() {
 			snapshot: metadata.version,
 		}),
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }
