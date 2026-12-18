@@ -1,3 +1,9 @@
+import {
+	buildScript,
+	defaultTarget,
+	type Options,
+	quote,
+} from "./build_script.tg.ts";
 import { compiler } from "./compiler.tg.ts";
 import * as std from "std" with { source: "../std" };
 import { $ } from "std" with { source: "../std" };
@@ -10,6 +16,8 @@ import {
 	self,
 	type ToolchainArg,
 } from "./tangram.ts";
+
+export type { Features } from "./build_script.tg.ts";
 
 /** Fields shared between sandboxed `build()` and unsandboxed `run()`. */
 type CommonArg = {
@@ -34,7 +42,7 @@ type CommonArg = {
 	/** Parent of the directory containing the Cargo.toml relative to the source dir if not at the expected location. */
 	manifestSubdir?: string;
 
-	/** Number of parallel jobs to use. */
+	/** Sandboxed builds through the proxy default to 256 jobs so Tangram can schedule the compilations. */
 	parallelJobs?: number;
 
 	/** Additional script to run prior to the build. */
@@ -74,7 +82,7 @@ type CommonArg = {
 	useCargoVendor?: boolean;
 };
 
-export type Arg = CommonArg & {
+export type LegacyArg = CommonArg & {
 	/** By default, cargo builds compile "out-of-tree", creating build artifacts in a mutable working directory but referring to an immutable source. Enabling `buildInTree` will instead first copy the source directory into the working build directory. Default: false. */
 	buildInTree?: boolean;
 
@@ -124,21 +132,16 @@ export type Arg = CommonArg & {
 	warmTargetDir?: tg.Directory;
 };
 
-/** The result of arg() - an Arg with build, host, and source guaranteed to be resolved. */
-export type ResolvedArg = Omit<Arg, "build" | "host" | "source"> & {
+/** The result of arg() - an LegacyArg with build, host, and source guaranteed to be resolved. */
+export type LegacyResolvedArg = Omit<LegacyArg, "build" | "host" | "source"> & {
 	build: string;
 	host: string;
 	source: tg.Directory;
 };
 
-/** Resolve cargo args to a mutable arg object. Returns an Arg with build, host, and source guaranteed to be resolved. */
-export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
-	return requireSource(await mergeArgs(...args));
-}
-
 /** The args for running Cargo on the host, with dependencies compiled through Tangram by default. */
 export type RunArg = CommonArg &
-	Pick<Arg, "packages" | "profile"> & {
+	Pick<LegacyArg, "packages" | "profile" | "subcommand"> & {
 		/** Cargo.lock file for vendoring (alternative to providing full source). An unwrapped build requires the full source instead. */
 		cargoLock?: tg.File;
 
@@ -163,8 +166,8 @@ export async function runArg(
 	return { ...rest, ...(targetDir ? { targetDir } : {}) };
 }
 
-/** The fields of both `Arg` and `RunArg`, which `build` merges before it selects a mode from `targetDir`. */
-type MergedArg = Arg &
+/** The fields of both `LegacyArg` and `RunArg`, which `build` merges before it selects a mode from `targetDir`. */
+type MergedArg = LegacyArg &
 	Omit<RunArg, "targetDir"> & { targetDir?: boolean | string };
 
 /** Merge cargo args and resolve the build and host machines. */
@@ -201,7 +204,7 @@ async function mergeArgs(...args: tg.Args<MergedArg>) {
 /** Resolve the source and the environment of a sandboxed or unwrapped build. */
 async function requireSource(
 	merged: Awaited<ReturnType<typeof mergeArgs>>,
-): Promise<ResolvedArg> {
+): Promise<LegacyResolvedArg> {
 	const { source, targetDir: _, ...rest } = merged;
 	tg.assert(source !== undefined, "source must be defined");
 	if (rest.env) rest.env = await std.env.arg(rest.env);
@@ -410,17 +413,344 @@ function touchTime(seconds: number) {
 	return new Date(seconds * 1000).toISOString();
 }
 
-/** Build with cargo. By default, this runs a sandboxed build and returns its output. Setting `targetDir` to `true` or a path returns a command to run Cargo on the host. Use `run` when the result must be typed as a command. */
-export function build(
-	...args: tg.Args<Arg & { targetDir?: false }>
-): Promise<tg.Directory>;
-export function build(
-	...args: tg.Args<MergedArg>
-): Promise<tg.Command | tg.Directory>;
-export async function build(
-	...args: tg.Args<MergedArg>
-): Promise<tg.Command | tg.Directory> {
-	return legacyBuild(await mergeArgs(...args));
+export type Arg = Omit<LegacyArg, "source" | "dependencies"> &
+	ToolchainArg &
+	Omit<Options, "vendorConfig"> &
+	std.args.Execution & {
+		/** A directory is an immutable snapshot. A path selects a live workspace. */
+		source?: tg.Directory | string;
+		/** Compile workspace members and run build scripts locally. */
+		passthrough?: boolean;
+		dependencies?: std.args.DependencyArgs;
+		phases?: std.phases.Arg | Array<std.phases.Arg>;
+		debug?: boolean;
+	};
+
+export type ResolvedArg = Arg & {
+	build: string;
+	host: string;
+	source: tg.Directory | string;
+};
+
+export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
+	// Keep mutations and hooks intact until the build script supplies the phase bodies.
+	type Merged = Omit<Arg, "phases"> & { phases: Array<std.phases.Arg> };
+	const merged = await tg.Args.apply<Arg, Merged, Merged>({
+		args,
+		map: (arg) =>
+			({
+				...arg,
+				phases: Array.isArray(arg.phases)
+					? arg.phases
+					: arg.phases
+						? [arg.phases]
+						: [],
+			}) as Merged,
+		reduce: {
+			dependencies: "merge",
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+			features: "append",
+			phases: "append",
+			sdk: (a, b) => std.sdk.mergeArg(a, b),
+			subtreeEnv: (a, b) => std.env.compose(a ?? null, b ?? null),
+			subtreeSdk: (a, b) => std.sdk.mergeArg(a, b),
+			trackedEnv: "append",
+		},
+	});
+	const { source, targetDir } = merged;
+	tg.assert(source, "provide a source directory or a live workspace path");
+	const host = merged.host ?? std.triple.host();
+	const persistent = targetDir === true || typeof targetDir === "string";
+	tg.assert(targetDir !== "", "the target directory path cannot be empty");
+	const needsHost = typeof source === "string" || persistent;
+	tg.assert(
+		!needsHost || !merged.sandbox,
+		"a live source or a persistent target directory requires sandbox: false",
+	);
+	tg.assert(
+		!persistent || !(merged.keepTargetDir || merged.warmTargetDir),
+		"target snapshots require a private target directory",
+	);
+	tg.assert(
+		(!needsHost && merged.sandbox !== false) ||
+			!(merged.unwrapped && merged.passthrough),
+		"an unwrapped host build does not support passthrough",
+	);
+	return {
+		...merged,
+		build: merged.build ?? host,
+		host,
+		source,
+		sandbox: merged.sandbox ?? !needsHost,
+	};
+}
+
+function absolute(path: string, base: string) {
+	return path.startsWith("/") ? path : tg.path.join(base, path);
+}
+
+async function projectChannel(source: string | tg.Directory) {
+	if (source instanceof tg.Directory) return readToolchainChannel(source);
+	const path = tg.path.join(source, "rust-toolchain.toml");
+	if (!(await tg.host.exists(path))) return undefined;
+	const text = tg.encoding.utf8.decode(await tg.host.readFile(path));
+	return channelFromToml(text);
+}
+
+/** Run the Cargo build script and check in only its installed output. */
+export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
+	const resolved = await arg(...args);
+	const {
+		bootstrap,
+		build,
+		captureStderr,
+		host,
+		keepTargetDir,
+		manifestSubdir,
+		network,
+		sandbox,
+		timings,
+		trackedEnv,
+		unwrapped,
+		warmTargetDir,
+	} = resolved;
+	const source =
+		typeof resolved.source === "string"
+			? absolute(resolved.source, tg.process.cwd)
+			: resolved.source;
+	const live = typeof source === "string";
+	const targetDir =
+		typeof resolved.targetDir === "string"
+			? absolute(resolved.targetDir, live ? source : tg.process.cwd)
+			: resolved.targetDir;
+	const rustHost = rustTriple(build);
+	const target = rustTriple(resolved.target ?? host);
+	const os = std.triple.os(rustHost);
+	const warm = keepTargetDir || warmTargetDir !== undefined;
+	const copy = warm || resolved.buildInTree;
+	tg.assert(
+		!copy || !targetDir,
+		"a persistent target requires the original source",
+	);
+	if (
+		os === "linux" &&
+		std.triple.os(target) === "darwin" &&
+		!unwrapped &&
+		!bootstrap
+	)
+		throw new Error("a macOS build on Linux requires unwrapped output");
+
+	const additions = await std.deps.env(resolved.deps, resolved, {
+		utils: false,
+	});
+	const envs: tg.Args<std.env.Arg> = [];
+	if (!bootstrap) {
+		const channel = resolved.channel ?? (await projectChannel(source));
+		const sdk = await std.sdk.mergeArg(resolved.subtreeSdk, resolved.sdk);
+		envs.push(
+			developmentEnv({
+				...resolved,
+				host: rustHost,
+				target,
+				...std.args.optional("channel", channel),
+				...std.args.optional("sdk", sdk),
+			}),
+		);
+		if (resolved.pkgConfig !== false)
+			envs.push(tg.build(pkgconf, { host: build }));
+		if (network) {
+			const cert = tg`${std.caCertificates()}/cacert.pem`;
+			envs.push({ SSL_CERT_FILE: cert, CARGO_HTTP_CAINFO: cert });
+		}
+	}
+	envs.push(additions);
+	const tools = await std.env.compose(...envs);
+	const settings: tg.Args<std.env.Arg> = [];
+	if (sandbox) {
+		settings.push({ TGRUSTC_ISOLATED: "1" });
+		if (!live && resolved.proxy !== false && (!bootstrap || resolved.env))
+			settings.push({
+				TGRUSTC_RUNNER_WORKSPACE: tg.build(filterRunnerWorkspace, source),
+			});
+	} else {
+		settings.push({ TGRUSTC_BUILD_ENV: Object.keys(tools).join(" ") });
+	}
+	if (resolved.passthrough !== undefined)
+		settings.push({ TGRUSTC_PASSTHROUGH: resolved.passthrough ? "1" : "0" });
+	if (trackedEnv?.length)
+		settings.push({ TGRUSTC_TRACKED_ENV: trackedEnvValue(trackedEnv) });
+	if (resolved.parallelJobs !== undefined)
+		settings.push({ CARGO_BUILD_JOBS: String(resolved.parallelJobs) });
+	if (resolved.verbose)
+		settings.push({
+			CARGO_TERM_VERBOSE: "true",
+			RUSTFLAGS: tg.Mutation.suffix("-v", " "),
+		});
+	const env = await std.env.compose(tools, ...settings);
+
+	// Keep Cargo's own registry and configuration when sharing compilation state.
+	let vendor: tg.Template | null = null;
+	if ((!live && !targetDir) || resolved.useCargoVendor) {
+		const config = await vendoredSources({
+			source:
+				resolved.useCargoVendor && !live
+					? await tg.build(extractCargoManifests, source)
+					: source,
+			...std.args.optional("manifestSubdir", manifestSubdir),
+			...std.args.optional("useCargoVendor", resolved.useCargoVendor),
+			...std.args.optional("bootstrap", bootstrap),
+			...std.args.optional("sandbox", sandbox),
+			env: tools,
+		});
+		vendor = await tg`export CARGO_HOME="$work/cargo"
+mkdir -p "$CARGO_HOME"
+cat > "$CARGO_HOME/config.toml" <<'CONFIG'
+${config}
+CONFIG`;
+	}
+
+	const { target: _, targetDir: __, ...options } = resolved;
+	const phases = buildScript({
+		...options,
+		// A project can override registry sources from CARGO_HOME. Give the vendored configuration command-line precedence.
+		vendorConfig: vendor !== null,
+		...std.args.optional("targetDir", targetDir),
+		...(target !== rustHost ? { target } : {}),
+	});
+	const snapshot =
+		live && warm
+			? await std
+					.run(
+						std.sh({
+							bootstrap: !!bootstrap,
+						})`cp -R ${quote(source)} "$TANGRAM_OUTPUT"`,
+					)
+					.env(tools)
+					.then(tg.Directory.expect)
+			: source;
+	const path = typeof snapshot === "string" ? quote(snapshot) : snapshot;
+	const prepareSource = copy
+		? tg`mkdir "$work/source"
+cp -R ${path}/. "$work/source"
+chmod -R u+w "$work/source"
+export TGRUSTC_SOURCE_DIR="$work/source"`
+		: tg`export TGRUSTC_SOURCE_DIR=${path}`;
+	const prepareSourceTimes = warm
+		? tg`find "$TGRUSTC_SOURCE_DIR" -exec touch -h -d ${touchTime(warmSourceTime)} {} +`
+		: null;
+	const pre = resolved.pre;
+	// Identify the environment and the script that runs before Cargo in a build that keeps or reuses a target directory, because Cargo does not track every input that they provide, such as the linker that it runs by name Leave out the workspace that the proxy gives to build scripts, which changes with the source.
+	const environment = warm
+		? (
+				await tg.command({
+					args: [await tg`${pre ?? ""}`],
+					env: await std.env.compose(env, {
+						TGRUSTC_RUNNER_WORKSPACE: tg.Mutation.unset(),
+					}),
+					executable: { path: "/bin/sh" },
+				})
+			).id
+		: undefined;
+
+	// Start from the earlier target directory when the earlier build had the same environment. Give its files a modification time after that of every unchanged file of the source and before that of every changed file.
+	let restoreTarget: tg.Template | null = null;
+	if (warmTargetDir !== undefined) {
+		const previousEnvironment = await warmTargetDir
+			.get(".tangram-environment")
+			.then(tg.File.expect)
+			.then((file) => file.text);
+		if (previousEnvironment === environment) {
+			const previousSource = await warmTargetDir
+				.get(".tangram-source")
+				.then(tg.Directory.expect);
+			const targetDirectory = await tg.directory(warmTargetDir, {
+				".tangram-environment": null,
+				".tangram-source": null,
+			});
+			tg.assert(snapshot instanceof tg.Directory);
+			const changed = await changedSourcePaths(previousSource, snapshot);
+			// Copy the extended attributes that record the dependencies of each file, which the BSD `cp` copies by default, and do not preserve hard links, because Cargo writes some files in place. Do not preserve ownership, which a sandbox on Linux cannot set.
+			const copyFlags =
+				os === "darwin" ? "-R" : "-a --no-preserve=links,ownership";
+			const touchChanged =
+				changed.length > 0
+					? tg`(cd "$TGRUSTC_SOURCE_DIR" && xargs -d '\\n' touch -h -d ${touchTime(warmChangedTime)} -- < ${tg.file(`${changed.join("\n")}\n`)})`
+					: null;
+			restoreTarget = await tg.Template.join(
+				"\n",
+				tg`cp ${copyFlags} ${targetDirectory}/. "$CARGO_TARGET_DIR"`,
+				tg`chmod -R u+w "$CARGO_TARGET_DIR"`,
+				tg`find "$CARGO_TARGET_DIR" -exec touch -h -d ${touchTime(warmTargetTime)} {} +`,
+				touchChanged,
+			);
+		} else {
+			console.log(
+				"the environment differs from that of the warm target directory, so the build starts from an empty target directory",
+			);
+		}
+	}
+
+	const prepare = tg.Template.join(
+		"\n",
+		phases.prepare,
+		vendor,
+		prepareSource,
+		prepareSourceTimes,
+		restoreTarget,
+		pre ?? null,
+		tg`cd "$TGRUSTC_SOURCE_DIR"/${quote(manifestSubdir ?? ".")}`,
+		defaultTarget(resolved, live),
+	);
+	const install = tg.Template.join(
+		"\n",
+		phases.install,
+		captureStderr && !targetDir
+			? tg`find "$CARGO_TARGET_DIR" -type f -name stderr ${restoreTarget !== null ? `-newermt @${warmTargetTime} ` : ""}-exec cat {} + >> "${tg.output}/cargo-stderr.log"`
+			: null,
+		timings
+			? 'if [ -d "$CARGO_TARGET_DIR/cargo-timings" ]; then cp -R "$CARGO_TARGET_DIR/cargo-timings" "$TANGRAM_OUTPUT/"; fi'
+			: null,
+		keepTargetDir
+			? 'find "$CARGO_TARGET_DIR" -type d -name incremental -prune -exec rm -rf {} +\nmv "$CARGO_TARGET_DIR" "$TANGRAM_OUTPUT/target"'
+			: null,
+	);
+	let output = await std.phases
+		.run({
+			...std.args.optional("bootstrap", bootstrap),
+			...std.args.optional("sandbox", sandbox),
+			...std.args.optional("debug", resolved.debug),
+			cd: false,
+			env,
+			network: network ?? false,
+			memory:
+				resolved.memory === undefined
+					? { max: 4 * 1024 ** 3 }
+					: resolved.memory,
+			checksum: resolved.checksum ?? null,
+			processName: resolved.processName ?? null,
+			phases: await std.phases.arg(
+				{ prepare, build: phases.build, install },
+				resolved.phases ?? null,
+			),
+		})
+		.then(tg.Directory.expect);
+	if (keepTargetDir) {
+		tg.assert(environment && snapshot instanceof tg.Directory);
+		const directory = await output.get("target").then(tg.Directory.expect);
+		output = await tg.directory(output, {
+			target: tg.directory(directory, {
+				".tangram-environment": tg.file(environment),
+				".tangram-source": snapshot,
+			}),
+		});
+	}
+	return unwrapped
+		? std.directory.unwrapped(
+				output,
+				target,
+				typeof unwrapped === "object" ? unwrapped : undefined,
+			)
+		: output;
 }
 
 async function legacyBuild(merged: Awaited<ReturnType<typeof mergeArgs>>) {
@@ -653,7 +983,7 @@ directory = "${vendoredDir}"`;
 
 	// Keep the intermediate outputs of a host build for each target in a build directory of their own. Cargo's fingerprint of a crate for the build machine includes the linker, which differs between the targets, so Cargo would otherwise build every crate again after the target changes. The final outputs stay in the target directory. Set the directory in the generated configuration rather than in the environment, which a nested Cargo would inherit. A Cargo that does not report a build directory does not support one.
 	const prepareBuildDir = runOnHost
-		? tg`cargo_build_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"build_directory":"\\([^"]*\\)".*/\\1/p')"
+		? tg`cargo_build_dir="$(cargo metadata --format-version 1 --no-deps ${network ? "" : "--frozen"} | sed -En 's/.*"build_directory":"(([^"\\\\]|\\\\.)*)".*/\\1/p')"
 if [ -n "$cargo_build_dir" ]; then
 	printf '\\n[build]\\nbuild-dir = "%s/unwrapped/%s"\\n' "$cargo_build_dir" "$RUST_TARGET" >> "$cargo_config_path"
 fi`
@@ -966,10 +1296,11 @@ fi`
 	return tg.directory(result);
 }
 
-export type VendoredSourcesArg = {
+export type VendoredSourcesArg = std.args.Execution & {
+	env?: std.env.Arg;
 	rustTarget?: string;
 	manifestSubdir?: string;
-	source: tg.Directory;
+	source: tg.Directory | string;
 	useCargoVendor?: boolean;
 };
 
@@ -978,14 +1309,7 @@ export async function vendoredSources(
 ): Promise<tg.Template> {
 	const { rustTarget, manifestSubdir, source, useCargoVendor = false } = arg;
 	if (useCargoVendor) {
-		const cargoVendorArg: CargoVendorArg = { source };
-		if (rustTarget !== undefined) {
-			cargoVendorArg.rustTarget = rustTarget;
-		}
-		if (manifestSubdir !== undefined) {
-			cargoVendorArg.manifestSubdir = manifestSubdir;
-		}
-		const vendorResult = await tg.build(cargoVendor, cargoVendorArg);
+		const vendorResult = await cargoVendor(arg);
 		const vendoredSources = await vendorResult
 			.get("tg_vendor_dir")
 			.then(tg.Directory.expect);
@@ -993,12 +1317,14 @@ export async function vendoredSources(
 
 		const text = await config.text;
 		const match = /tg_vendor_dir/g.exec(text);
+		if (!match && text.trim() === "") return tg.template();
 		tg.assert(match);
 		return tg`${text.substring(
 			0,
 			match.index,
 		)}${vendoredSources}${text.substring(match.index + match[0].length)}`;
 	} else {
+		tg.assert(source instanceof tg.Directory);
 		const sourcePath = manifestSubdir
 			? await source.get(manifestSubdir).then(tg.Directory.expect)
 			: source;
@@ -1013,10 +1339,11 @@ directory = "${vendoredSources}"`;
 	}
 }
 
-export type CargoVendorArg = {
+export type CargoVendorArg = std.args.Execution & {
+	env?: std.env.Arg;
 	rustTarget?: string;
 	manifestSubdir?: string;
-	source: tg.Directory;
+	source: tg.Directory | string;
 };
 
 /** Extract only Cargo manifest files (Cargo.toml and Cargo.lock) from a source directory. */
@@ -1150,36 +1477,24 @@ export async function cargoVendor(
 	unresolvedArg: tg.Unresolved<CargoVendorArg>,
 ): Promise<tg.Directory> {
 	const arg = await tg.resolve(unresolvedArg);
-	const { rustTarget: rustTarget_, manifestSubdir, source } = arg;
-	const rustTarget = rustTarget_ ?? std.triple.host();
-
-	const certFile = tg`${std.caCertificates()}/cacert.pem`;
-	const manifestPathArg = manifestSubdir
-		? `${manifestSubdir}/Cargo.toml`
-		: `"Cargo.toml"`;
-	const vendorScript = tg`
-		set -x
-		export HOME=$PWD
-		TGRUSTC_SOURCE_DIR="$(realpath ${source})"
-		export CARGO_HOME=$PWD
-		mkdir -p "${tg.output}/tg_vendor_dir"
-		cd "${tg.output}"
-		cargo vendor --versioned-dirs --locked --manifest-path $TGRUSTC_SOURCE_DIR/${manifestPathArg} tg_vendor_dir > "${tg.output}/config"
+	const { bootstrap, env, manifestSubdir, source, sandbox } = arg;
+	const path = typeof source === "string" ? quote(source) : source;
+	const script = tg`
+		${sandbox === false ? "" : 'export HOME="$PWD" CARGO_HOME="$PWD"'}
+		mkdir -p "$TANGRAM_OUTPUT/tg_vendor_dir"
+		cd "$TANGRAM_OUTPUT"
+		cargo vendor --versioned-dirs --locked --manifest-path ${path}/${quote(manifestSubdir ?? ".")}/Cargo.toml tg_vendor_dir > config
 	`;
-	const rustArtifact = compiler();
-	const sdk = std.sdk();
-	return std.build`${vendorScript}`
-		.checksum("sha256:any")
-		.network(true)
-		.env(sdk)
-		.env(rustArtifact)
-		.env({
-			CARGO_REGISTRIES_CRATES_IO_PROTOCOL: "sparse",
-			CARGO_HTTP_CAINFO: certFile,
-			RUST_TARGET: rustTarget,
-			SSL_CERT_FILE: certFile,
-		})
-		.then(tg.Directory.expect);
+	const execute = sandbox === false ? std.run : std.build;
+	let builder = execute(std.sh({ bootstrap: !!bootstrap })`${script}`).env(
+		env ?? (bootstrap ? {} : developmentEnv({ proxy: false })),
+	);
+	if (sandbox !== false) builder = builder.checksum("sha256:any").network(true);
+	if (!bootstrap)
+		builder = builder.env({
+			CARGO_HTTP_CAINFO: tg`${std.caCertificates()}/cacert.pem`,
+		});
+	return builder.then(tg.Directory.expect);
 }
 
 /** Implementation of `cargo vendor` in tg typescript. */
@@ -1296,7 +1611,7 @@ function callerEnvScript(
 	const args = names.map((name) => ` ${shellQuote(name)}`).join("");
 	const enter =
 		directory === undefined ? "" : `cd ${shellQuote(`./${directory}`)} && `;
-	return tg`if TGRUSTC_CALLER_ENV="$(${enter}"${proxyDir}/bin/tgrustc" caller-env${args} 2>/dev/null)" && [ -n "$TGRUSTC_CALLER_ENV" ]; then
+	return tg`if TGRUSTC_CALLER_ENV="$(${enter}"${proxyDir}/bin/tgrustc" caller-env${args} \${TGRUSTC_BUILD_ENV:-} 2>/dev/null)" && [ -n "$TGRUSTC_CALLER_ENV" ]; then
 	export TGRUSTC_CALLER_ENV
 else
 	unset TGRUSTC_CALLER_ENV
@@ -1378,6 +1693,8 @@ export RUSTC_WRAPPER="${rustcWrapper}"
 if [ "\${TGRUSTC_ISOLATED:-0}" != 1 ]; then
 	export TGRUSTC_COPY_OUTPUTS=1
 	export TGRUSTC_HOST_CARGO=1
+else
+	export CARGO_BUILD_JOBS="\${CARGO_BUILD_JOBS-256}"
 fi
 export TGRUSTC_SANDBOX_SDK="${sdk}"
 export TGRUSTC_SANDBOX_TOOLCHAIN="${rust}"
@@ -1394,7 +1711,10 @@ async function developmentTools(arg: ToolchainArg) {
 		host,
 		targets: [target, ...(arg.targets ?? [])],
 	});
-	const options = { ...std.sdk.argObject(arg.sdk ?? {}) };
+	const options = {
+		...std.sdk.argObject(arg.sdk ?? {}),
+		...(arg.unwrapped ? { embedWrapper: false, proxyLinker: true } : {}),
+	};
 	if (std.triple.os(host) === "linux" && options.toolchain === "llvm") {
 		// Rust expects libgcc_s on Linux.
 		options.toolchain = "gnu";
@@ -1433,7 +1753,68 @@ async function developmentTools(arg: ToolchainArg) {
 			defaults[name] = await tg.Mutation.setIfUnset(value);
 		}
 	}
-	const env = await std.env.arg(...sdks, rust, defaults);
+	let env = await std.env.arg(...sdks, rust, defaults);
+	const { targetLinkerName, lldFilter } = linker;
+	const crossCompiling = host !== target;
+	const linuxToDarwin =
+		std.triple.os(host) === "linux" && std.triple.os(target) === "darwin";
+	const unwrappedOptions = arg.unwrapped
+		? await std.sdk.unwrapped({
+				...(typeof arg.unwrapped === "object" ? arg.unwrapped : {}),
+				host,
+				target,
+			})
+		: undefined;
+	if (unwrappedOptions) {
+		// Find the target's GCC runtime libraries in a cross SDK, because the wrapped compiler cannot find them relative to its own path.
+		const runtimeLibraryPaths: Array<tg.Directory> = [];
+		if (crossCompiling && !linuxToDarwin) {
+			const entry = await sdk.tryGet(target);
+			const targetDirectory =
+				entry instanceof tg.Symlink ? await entry.resolve() : entry;
+			if (targetDirectory instanceof tg.Directory) {
+				for (const name of ["lib64", "lib"]) {
+					const directory = await targetDirectory.tryGet(name);
+					if (directory instanceof tg.Directory) {
+						runtimeLibraryPaths.push(directory);
+					}
+				}
+			}
+		}
+		// Keep Cargo's Rust flags and wrap build-time executables until export. A cross build links with the SDK's compiler for the target, and searches the deployment libc before the SDK's runtime libraries. A macOS target on a Linux build machine keeps the linker set above by name, because there are no flags to add and the cross driver shim finds its configuration relative to its own path.
+		const linker = linuxToDarwin
+			? undefined
+			: await std.wrap(
+					await sdk.get(`bin/${targetLinkerName}`).then(tg.File.expect),
+					{
+						args: [
+							...unwrappedOptions.args,
+							...unwrappedOptions.libraryPaths.map((path) => tg`-L${path}`),
+							...runtimeLibraryPaths.map((path) => tg`-L${path}`),
+						],
+					},
+				);
+		// Compile C and C++ against the deployment libc's headers, as the cc crate and build scripts that run a compiler read these flags. A cross build sets only the target's flags, so that C compiled for the build machine keeps its own headers.
+		const compileFlags = tg.Template.join(" ", ...unwrappedOptions.compileArgs);
+		const flagSuffix = crossCompiling ? `_${tripleToEnvVar(target)}` : "";
+		const linkerEnv =
+			linker === undefined
+				? {}
+				: lldFilter
+					? {
+							[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`]:
+								lldFilter,
+							TANGRAM_CARGO_TARGET_LINKER: linker,
+						}
+					: {
+							[`CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`]: linker,
+						};
+		env = await std.env.compose(env, {
+			...linkerEnv,
+			[`CFLAGS${flagSuffix}`]: tg.Mutation.suffix(compileFlags, " "),
+			[`CXXFLAGS${flagSuffix}`]: tg.Mutation.suffix(compileFlags, " "),
+		});
+	}
 
 	return { env, host, proxyDir, rust, rustcWrapper, sdk, sdks, target };
 }
@@ -1446,7 +1827,9 @@ export async function development(arg: ToolchainArg) {
 	const setup = proxyDir
 		? await tg`
 if [ -z "\${RUSTC_WRAPPER+set}" ]; then
-	${callerEnvScript(proxyDir, Object.keys(env))}
+	if [ "\${TGRUSTC_ISOLATED:-0}" != 1 ]; then
+		${callerEnvScript(proxyDir, Object.keys(env))}
+	fi
 	export SOURCE_DATE_EPOCH="\${SOURCE_DATE_EPOCH:-${String(sourceDateEpoch)}}"
 	${workspaceSetup(rust)}
 	${proxyScript(tools)}
@@ -1634,6 +2017,9 @@ import tests from "./tests" with { type: "directory" };
 export async function test() {
 	const tests = [];
 
+	tests.push(testProjectChannel());
+	tests.push(testTargetSelection());
+	tests.push(testDependencyOverrides());
 	tests.push(testConfig());
 	tests.push(testDevelopmentOverrides());
 	tests.push(testDevelopmentWorkspace());
@@ -1889,7 +2275,7 @@ export async function unwrappedHostCommand(
 	subcommand = "build",
 	target?: string,
 ) {
-	const command = await build({
+	const command = await run({
 		channel: "stable",
 		profile: "dev",
 		source: tests.get("unwrapped-host").then(tg.Directory.expect),
@@ -2133,7 +2519,7 @@ export async function testHostScriptQuoting() {
 		targetDir: true,
 	});
 	const unwrappedCommand = tg.Command.expect(
-		await build({
+		await run({
 			channel: "stable",
 			env,
 			source,
@@ -2931,4 +3317,66 @@ export async function testVendorDependencies() {
 	console.log("tgVendored", (await tgVendored).id);
 	console.log("cargoVendored", await cargoVendored);
 	return true;
+}
+
+/** Honor named channels and use the package's stable compiler for numeric project pins. */
+export async function testProjectChannel() {
+	for (const channel of [
+		"1.90",
+		"1.95.0",
+		"1.97.1",
+		"stable",
+		"beta",
+		"nightly",
+		"nightly-2026-10-12",
+	]) {
+		const source = await tg.directory({
+			"rust-toolchain.toml": tg.file(`[toolchain]\nchannel = "${channel}"\n`),
+		});
+		const expected = channel.startsWith("1.") ? "stable" : channel;
+		tg.assert((await projectChannel(source)) === expected);
+	}
+	tg.assert((await projectChannel(await tg.directory())) === undefined);
+	return true;
+}
+
+/** Merge the dependency overrides by name unless the caller replaces or clears the entire map. */
+export async function testDependencyOverrides() {
+	const source = await tg.directory();
+	const base = { source, dependencies: { pcre2: false, openssl: true } };
+	const merged = await arg(base, { dependencies: { openssl: "host" } });
+	tg.assert(merged.dependencies?.pcre2 === false);
+	tg.assert(merged.dependencies.openssl === "host");
+
+	const replaced = await arg(base, {
+		dependencies: tg.Mutation.set({ openssl: false }),
+	});
+	tg.assert(replaced.dependencies?.openssl === false);
+	tg.assert(replaced.dependencies.pcre2 === undefined);
+	const cleared = await arg(base, { dependencies: tg.Mutation.unset() });
+	tg.assert(cleared.dependencies === undefined);
+}
+
+/** Validate source and target ownership before installing a toolchain. */
+export async function testTargetSelection() {
+	const snapshot = await tg.directory();
+	for (const bootstrap of [true, false]) {
+		for (const source of [snapshot, "."]) {
+			for (const targetDir of [false, true, "target/custom"]) {
+				const options = { source, targetDir, bootstrap };
+				const isolated = source === snapshot && targetDir === false;
+				tg.assert((await arg(options)).sandbox === isolated);
+				tg.assert((await arg(options, { sandbox: false })).sandbox === false);
+				if (!isolated) {
+					let rejected = false;
+					try {
+						await arg(options, { sandbox: true });
+					} catch {
+						rejected = true;
+					}
+					tg.assert(rejected);
+				}
+			}
+		}
+	}
 }
