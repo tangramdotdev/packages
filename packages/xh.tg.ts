@@ -36,22 +36,15 @@ export type Arg = Omit<cargo.Arg, "deps"> & {
 };
 
 export async function build(...args: tg.Args<Arg>) {
-	// Extract custom options first.
-	type CustomOptions = { nativeTls?: boolean; host?: string };
-	const customOptions = await tg.Args.apply<
-		CustomOptions,
-		tg.ValueOrMaybeMutationMap<CustomOptions>,
-		CustomOptions
+	const { nativeTls = true } = await tg.Args.apply<
+		Arg,
+		tg.ValueOrMaybeMutationMap<Arg>,
+		Arg
 	>({
-		args: args as tg.Args<CustomOptions>,
-		map: async (arg) => arg,
+		args,
+		map: (arg) => std.args.optional("nativeTls", arg.nativeTls),
 		reduce: {},
 	});
-	const nativeTls = customOptions.nativeTls ?? true;
-
-	let disableDefaultFeatures = false;
-	const features: Array<string> = [];
-	// Only include openssl deps if nativeTls is enabled.
 	const deps = nativeTls
 		? std.deps({
 				openssl: {
@@ -62,17 +55,12 @@ export async function build(...args: tg.Args<Arg>) {
 			})
 		: undefined;
 
-	if (nativeTls) {
-		disableDefaultFeatures = true;
-		features.push("native-tls");
-	}
-
 	return cargo.build(
 		{
+			...std.args.optional("deps", deps),
+			disableDefaultFeatures: nativeTls,
+			features: nativeTls ? ["native-tls"] : [],
 			source: source(),
-			...(deps !== undefined && { deps }),
-			disableDefaultFeatures,
-			features,
 		},
 		...args,
 	);
@@ -89,5 +77,5 @@ export async function runtime(...args: tg.Args<Arg>) {
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return std.assert.pkg<Arg>(build, spec, [{ nativeTls: false }, spec]);
 }
