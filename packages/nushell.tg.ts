@@ -35,15 +35,19 @@ export type Arg = cargo.Arg;
 
 export async function build(...args: tg.Args<Arg>) {
 	const arg = await cargo.arg({ source: source() }, ...args);
-	// On macOS, the `libproc` dependency generates its bindings with `bindgen`, which locates libclang through `LIBCLANG_PATH`.
-	const env =
-		!arg.bootstrap && std.triple.os(arg.build) === "darwin"
-			? { LIBCLANG_PATH: tg`${await libclang({ host: arg.build })}/lib` }
-			: undefined;
-	return cargo.build(arg, std.args.optional("env", env));
+	return cargo.build(arg, std.args.optional("env", await bindgenEnv(arg)));
 }
 
 export default build;
+
+/** Supply libclang for the libproc bindings on macOS when the caller has not provided it. */
+async function bindgenEnv({ bootstrap, build, env }: cargo.ResolvedArg) {
+	if (bootstrap || std.triple.os(build) !== "darwin") return;
+	if (env && (await std.env.compose(env)).LIBCLANG_PATH !== undefined) return;
+	return {
+		LIBCLANG_PATH: tg.Mutation.setIfUnset(tg`${libclang({ host: build })}/lib`),
+	};
+}
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
@@ -53,6 +57,14 @@ export async function runtime(...args: tg.Args<Arg>) {
 }
 
 export async function test() {
+	const options = { build: "aarch64-darwin", source: tg.directory() };
+	const caller = await cargo.arg(options, {
+		env: { LIBCLANG_PATH: "/caller/lib" },
+	});
+	tg.assert((await bindgenEnv(caller)) === undefined);
+	const bootstrap = await cargo.arg(options, { bootstrap: true });
+	tg.assert((await bindgenEnv(bootstrap)) === undefined);
+
 	const spec = std.assert.defaultSpec(metadata);
 	return await std.assert.pkg(build, spec);
 }
