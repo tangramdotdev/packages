@@ -8,7 +8,7 @@ import {
 } from "./build_script.tg.ts";
 import { projectChannel } from "./compiler.tg.ts";
 import * as proxy from "./proxy.tg.ts";
-import { env as rustEnv, rustTriple, type ToolchainArg } from "./tangram.ts";
+import { rustTriple, toolchain, type ToolchainArg } from "./tangram.ts";
 import * as vendor from "./vendor.tg.ts";
 import * as warm from "./warm.tg.ts";
 
@@ -73,7 +73,7 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 			env,
 			memory,
 			network: options.network ?? false,
-			phases: std.phases.arg(phases, options.phases ?? null),
+			phases: [phases, options.phases ?? []].flat(),
 			processName: options.processName ?? null,
 			sandbox: options.sandbox,
 		})
@@ -143,8 +143,11 @@ export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
 }
 
 async function buildEnv(options: ResolvedArg, host: string, target: string) {
+	const managed = options.bootstrap
+		? []
+		: await managedTools(options, host, target);
 	const tools = await std.env.compose(
-		options.bootstrap ? null : managedTools(options, host, target),
+		...managed,
 		std.deps.env(options.deps, options, { utils: false }),
 	);
 	const settings = await proxy.buildEnv(options, tools);
@@ -154,7 +157,7 @@ async function buildEnv(options: ResolvedArg, host: string, target: string) {
 		settings.CARGO_TERM_VERBOSE = "true";
 		settings.RUSTFLAGS = await tg.Mutation.suffix("-v", " ");
 	}
-	return { tools, env: await std.env.compose(tools, settings) };
+	return { tools, env: await std.env.mergeArgObjects(tools, settings) };
 }
 
 async function managedTools(arg: ResolvedArg, host: string, target: string) {
@@ -167,18 +170,19 @@ async function managedTools(arg: ResolvedArg, host: string, target: string) {
 	}
 	const channel = arg.channel ?? (await projectChannel(arg.source));
 	const sdk = await std.sdk.mergeArg(arg.subtreeSdk, arg.sdk);
+	const rust = toolchain({
+		...arg,
+		host,
+		target,
+		...std.args.optional("channel", channel),
+		...std.args.optional("sdk", sdk),
+	});
 	const cert = arg.network ? tg`${std.caCertificates()}/cacert.pem` : null;
-	return std.env.compose(
-		rustEnv({
-			...arg,
-			host,
-			target,
-			...std.args.optional("channel", channel),
-			...std.args.optional("sdk", sdk),
-		}),
+	return [
+		std.env.arg(rust),
 		arg.pkgConfig === false ? null : tg.build(pkgconf, { host: arg.build }),
 		cert ? { SSL_CERT_FILE: cert, CARGO_HTTP_CAINFO: cert } : null,
-	);
+	] satisfies tg.Args<std.env.Arg>;
 }
 
 async function buildPhases(
@@ -187,7 +191,7 @@ async function buildPhases(
 	tools: std.env.EnvObject,
 	snapshot?: Awaited<ReturnType<typeof warm.prepare>>,
 ) {
-	const config = await vendor.prepare({ ...options, env: tools });
+	const config = await vendor.prepare(options, tools);
 	const { target: _, ...scriptOptions } = options;
 	const script = buildScript({
 		...scriptOptions,
@@ -228,15 +232,6 @@ chmod -R u+w "$work/source"
 export TGRUSTC_SOURCE_DIR="$work/source"`;
 }
 
-export {
-	cargoVendor,
-	extractCargoManifests,
-	vendorDependencies,
-	vendoredSources,
-	vendorPackage,
-} from "./vendor.tg.ts";
-export type { CargoVendorArg, VendoredSourcesArg } from "./vendor.tg.ts";
-export { filterRunnerWorkspace } from "./proxy.tg.ts";
 export {
 	test,
 	testConfig,

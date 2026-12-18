@@ -124,7 +124,7 @@ async function configure(options_: tg.Unresolved<ToolchainArg> = {}) {
 		targets: [target, ...(arg.targets ?? [])],
 	});
 	const options = {
-		...std.sdk.argObject(arg.sdk ?? {}),
+		...std.sdk.argObject(arg.sdk),
 		...(arg.unwrapped ? { embedWrapper: false, proxyLinker: true } : {}),
 	};
 	// Rust expects libgcc_s on Linux.
@@ -135,14 +135,7 @@ async function configure(options_: tg.Unresolved<ToolchainArg> = {}) {
 				std.sdk,
 				options,
 				{ host, target },
-				linuxToDarwin
-					? {
-							toolchain: "llvm",
-							proxyCompiler: false,
-							proxyLinker: false,
-							proxyStrip: false,
-						}
-					: {},
+				linuxToDarwin ? { toolchain: "llvm" } : {},
 			)
 		: native;
 	const sdks = cross ? [native, sdk] : [native];

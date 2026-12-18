@@ -1,5 +1,4 @@
 # The toolchain binds these paths once. Cargo supplies the remaining arguments.
-set -eu
 cargo=$1 proxy=$2 direct=$3 cross=$4
 shift 4
 

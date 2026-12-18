@@ -5,7 +5,6 @@ import { $ } from "std" with { source: "../std" };
 import { arg, build } from "./cargo.tg.ts";
 import { projectChannel } from "./compiler.tg.ts";
 import { env as developmentEnv, rustTriple } from "./tangram.ts";
-import { vendoredSources, vendorDependencies } from "./vendor.tg.ts";
 import tests from "./tests" with { type: "directory" };
 
 export async function test() {
@@ -337,11 +336,18 @@ export async function testHostEnv() {
 	const literal = "a 'quote' \"$HOME\" $(exit 1)";
 	const result = await build({
 		source: tests.get("hello-world").then(tg.Directory.expect),
-		env: { LITERAL: literal },
-		phases: {
-			prepare: { post: 'export SAVED="$LITERAL"' },
-			install: { post: 'printf %s "$SAVED" > "$TANGRAM_OUTPUT/variable"' },
-		},
+		env: { CARGO_BUILD_JOBS: "1", LITERAL: literal, RUSTFLAGS: "--cfg=caller" },
+		parallelJobs: 2,
+		verbose: true,
+		phases: [
+			{ prepare: { post: 'export SAVED="$LITERAL"' } },
+			{
+				build: {
+					pre: 'test "$CARGO_BUILD_JOBS" = 2\ntest "$RUSTFLAGS" = "--cfg=caller -v"',
+				},
+			},
+			{ install: { post: 'printf %s "$SAVED" > "$TANGRAM_OUTPUT/variable"' } },
+		],
 	});
 	tg.assert(
 		(await result
@@ -1025,21 +1031,17 @@ export async function testUnproxiedWorkspaceCross() {
 	return helloWorkspace;
 }
 
-// Compare the results of cargo vendor and vendorDependencies.
+/** Build the same offline package with both vendoring strategies and a conflicting project source. */
 export async function testVendorDependencies() {
-	const sourceDirectory = await tests
-		.get("hello-openssl")
-		.then(tg.Directory.expect);
-	const cargoLock = await sourceDirectory
-		.get("Cargo.lock")
-		.then(tg.File.expect);
-	const tgVendored = vendorDependencies(cargoLock);
-	const cargoVendored = vendoredSources({
-		source: sourceDirectory,
-		useCargoVendor: true,
-	});
-	console.log("tgVendored", (await tgVendored).id);
-	console.log("cargoVendored", await cargoVendored);
+	const source = await tests.get("cargo-config").then(tg.Directory.expect);
+	for (const useCargoVendor of [false, true]) {
+		const output = await build({ profile: "configured", source, useCargoVendor });
+		const stdout = await $`${output}/bin/cargo-config > ${tg.output}`.then(
+			tg.File.expect,
+		);
+		tg.assert((await stdout.text).trim() === "configured config 128");
+	}
+
 	return true;
 }
 

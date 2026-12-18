@@ -1,7 +1,7 @@
 import * as std from "std" with { source: "../std" };
 import { $ } from "std" with { source: "../std" };
 import tests from "./tests" with { type: "directory" };
-import { rustTriple, env as rustEnv, type ToolchainArg } from "./tangram.ts";
+import { rustTriple, toolchain, type ToolchainArg } from "./tangram.ts";
 
 export type Arg = { build?: string } & ToolchainArg &
 	std.args.Execution & {
@@ -27,9 +27,6 @@ export type Arg = { build?: string } & ToolchainArg &
 		/** Arbitrary cfg ooptions to set */
 		cfgOptions?: Array<string>;
 
-		/** Host to run `rustc` on */
-		host?: string;
-
 		/** Optimization level */
 		optimizationLevel?: RustOptimizationLevel;
 
@@ -47,9 +44,6 @@ export type Arg = { build?: string } & ToolchainArg &
 
 		/** If a directory, locate either main.rs or lib.rs, and infer the crate type. If a file, must specify the crate type. */
 		source: tg.Directory;
-
-		/** Target to compile for */
-		target?: string;
 
 		/** Should we use verbose settings? Default: false */
 		verbose?: boolean;
@@ -71,7 +65,6 @@ export type RustDependency = {
 };
 
 export async function build(...args: tg.Args<Arg>) {
-	const resolved = await std.packages.applyArgs<Arg>(...args);
 	const {
 		crateName: crateName_,
 		crateType: crateType_,
@@ -85,13 +78,15 @@ export async function build(...args: tg.Args<Arg>) {
 		source,
 		verbose = false,
 		...options
-	} = resolved;
-	const { env: env_, host, target: target_ } = options;
-
-	const os = std.triple.os(resolved.build);
-	const target = target_ ?? host;
-	const targetPrefix = resolved.build === target ? "" : `${target}-`;
+	} = await std.packages.applyArgs<Arg>(...args);
+	const { bootstrap, env, sandbox } = options;
+	const target = options.target ?? options.host;
 	const rustTarget = rustTriple(target);
+
+	// The SDK names its cross tools after canonical triples. Bootstrap keeps the caller's tool names.
+	const host = bootstrap ? options.build : rustTriple(options.build);
+	const linkerTarget = bootstrap ? target : rustTarget;
+	const linker = host === linkerTarget ? "cc" : `${linkerTarget}-cc`;
 
 	// Determine crate name.
 	const crateName = crateName_ ?? "main";
@@ -126,7 +121,7 @@ export async function build(...args: tg.Args<Arg>) {
 	let flags: tg.Unresolved<Array<tg.Template.Arg>> = [
 		tg`--out-dir=${tg.output}/${outputLocation}`,
 		`--edition=${edition}`,
-		`-C linker=${targetPrefix}cc`,
+		`-C linker=${linker}`,
 		...(disablesSelfContainedLld ? [`-C linker-features=-lld`] : []),
 		`--crate-name=${crateName}`,
 		`--crate-type=${crateType}`,
@@ -160,21 +155,20 @@ export async function build(...args: tg.Args<Arg>) {
 	const rustcCommand = tg`rustc ${tg.Template.join(" ", ...flags)}`;
 	let pre = "";
 	if (setRuntimeLibraryPath) {
+		const os = std.triple.os(options.build);
 		const runtimeLibEnvVar =
 			os === "darwin" ? "DYLD_FALLBACK_LIBRARY_PATH" : "LD_LIBRARY_PATH";
 		pre = `${pre}\nexport ${runtimeLibEnvVar}=$LIBRARY_PATH`;
 	}
 
+	const rust = bootstrap
+		? null
+		: std.env.arg(toolchain({ ...options, host, target: rustTarget }));
 	const result = await std.phases
 		.run({
-			...std.args.optional("bootstrap", resolved.bootstrap),
-			...std.args.optional("sandbox", resolved.sandbox),
-			env: std.env.compose(
-				resolved.bootstrap
-					? null
-					: rustEnv({ ...options, host: resolved.build, target }),
-				env_ ?? null,
-			),
+			...std.args.optional("bootstrap", bootstrap),
+			...std.args.optional("sandbox", sandbox),
+			env: std.env.compose(rust, env ?? null),
 			phases: { build: tg`${pre}\n${rustcCommand}` },
 		})
 		.then(tg.Directory.expect);
@@ -233,6 +227,7 @@ export async function test() {
 	const tests = [];
 
 	tests.push(testBasicExe());
+	tests.push(testCrossLinker());
 	tests.push(testBasicLib());
 	tests.push(testBasicExeModules());
 	tests.push(testBasicExeWithLib());
@@ -257,6 +252,38 @@ export async function testBasicExe() {
 		.then(tg.File.expect);
 	const basicExeText = await basicExeOutput.text;
 	tg.assert(basicExeText.trim() === "Hello, native world!");
+
+	return true;
+}
+
+/** Build for a shorthand target with the SDK and with a caller-supplied cross linker. */
+export async function testCrossLinker() {
+	const host = std.triple.host();
+	const arch = std.triple.arch(host) === "x86_64" ? "aarch64" : "x86_64";
+	const target = `${arch}-${std.triple.os(host)}`;
+	const source = await tests.get("native_basic_exe").then(tg.Directory.expect);
+	const output = await build({ proxy: false, source, target });
+	const executable = await output.get("bin/main").then(tg.File.expect);
+	tg.assert((await std.file.executableTriples(executable))?.includes(target));
+
+	const linker = tg.file(
+		`#!/bin/sh
+set -e
+${rustTriple(target)}-cc "$@"
+echo linked > "$TANGRAM_OUTPUT/linked"
+`,
+		{ executable: true },
+	);
+	const supplied = await build({
+		bootstrap: true,
+		env: std.env.arg(
+			toolchain({ proxy: false, target }),
+			tg.directory({ [`bin/${target}-cc`]: linker }),
+		),
+		source,
+		target,
+	});
+	await supplied.get("linked").then(tg.File.expect);
 
 	return true;
 }

@@ -84,20 +84,15 @@ export async function filterRunnerWorkspace(
 	const placeholder = await tg.file("");
 
 	async function filter(dir: tg.Directory): Promise<tg.Directory> {
-		const entries = await dir.entries;
-		const filtered = await Promise.all(
-			Object.entries(entries).map(async ([name, artifact]) => {
-				// node_modules never contains Rust sources that a build script reads and can be huge.
-				if (artifact instanceof tg.Directory && name !== "node_modules") {
-					return [name, await filter(artifact)] as const;
-				}
-				if (artifact instanceof tg.File && name.endsWith(".rs")) {
-					return [name, placeholder] as const;
-				}
-				return [name, artifact] as const;
-			}),
-		);
-		return tg.directory(Object.fromEntries(filtered));
+		const entries: Record<string, tg.Unresolved<tg.Artifact>> = {};
+		for await (const [name, artifact] of dir) {
+			if (artifact instanceof tg.Directory && name !== "node_modules")
+				entries[name] = filter(artifact);
+			else if (artifact instanceof tg.File && name.endsWith(".rs"))
+				entries[name] = placeholder;
+			else entries[name] = artifact;
+		}
+		return tg.directory(entries);
 	}
 
 	return filter(source);
