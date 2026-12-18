@@ -1,7 +1,7 @@
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://sourceware.org/libffi/",
 	license: "https://github.com/libffi/libffi/blob/master/LICENSE",
 	name: "libffi",
@@ -40,7 +40,7 @@ function source() {
 
 export type Arg = std.autotools.Arg;
 
-export function build(...args: tg.Args<Arg>) {
+export function self(...args: tg.Args<Arg>) {
 	return std.autotools.build(
 		{
 			source: source(),
@@ -58,9 +58,9 @@ export function build(...args: tg.Args<Arg>) {
 	);
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

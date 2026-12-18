@@ -3,7 +3,7 @@ import * as std from "std" with { source: "./std" };
 import { $ } from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://github.com/julian-klode/triehash",
 	license: "MIT",
 	name: "triehash",
@@ -33,21 +33,20 @@ export type Arg = {
 	host?: string;
 };
 
-export async function build(arg?: Arg) {
+export async function self(...args: tg.Args<Arg>) {
 	// The program is a single Perl script, so run it with the perl interpreter of the host.
-	const host = arg?.host ?? std.triple.host();
-	const build_ = arg?.build ?? host;
+	const { build, host } = await std.packages.applyArgs<Arg>(...args);
 	const script = await source()
 		.then((directory) => directory.get("triehash.pl"))
 		.then(tg.File.expect);
-	const perlArtifact = await perl.build({ build: build_, host });
+	const perlArtifact = await perl.self({ build, host });
 	const interpreter = tg.symlink({ artifact: perlArtifact, path: "bin/perl" });
 	return tg.directory({
 		["bin/triehash"]: std.wrap(script, { host, interpreter }),
 	});
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	// Generate a perfect hash function for two words and check that the header declares the lookup function.
@@ -58,7 +57,7 @@ export async function test() {
 		triehash --ignore-case --function-name=lookup --header=${tg.output}/hash.h --code=code.cc words
 		grep -q 'lookup' code.cc
 	`
-		.env(build())
+		.env(self())
 		.then(tg.Directory.expect);
 	const header = await output
 		.get("hash.h")

@@ -4,7 +4,7 @@ import * as gnused from "gnused" with { source: "./gnused.tg.ts" };
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://www.gnu.org/software/findutils/",
 	name: "findutils",
 	license: "GPL-3.0-or-later",
@@ -26,14 +26,14 @@ function source() {
 
 export type Arg = std.autotools.Arg;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg({ source: source() }, ...args);
 	let output = await std.autotools.build(arg);
 
 	// updatedb is a shell script that uses sed, sort, cat, and other
 	// coreutils at runtime. Wrap it with bash and provide those tools.
 	const updatedb = tg.File.expect(await output.get("bin/updatedb"));
-	const sedArtifact = await gnused.build({ host: arg.host });
+	const sedArtifact = await gnused.self({ host: arg.host });
 	const coreutilsArtifact = await coreutils({ host: arg.host });
 	const updatedbEnv = std.env.arg(sedArtifact, coreutilsArtifact, {
 		SED: tg.Mutation.setIfUnset(tg`${sedArtifact}/bin/sed`),
@@ -45,11 +45,11 @@ export async function build(...args: tg.Args<Arg>) {
 	return output;
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -63,5 +63,5 @@ export async function test() {
 			locate: { exitOnErr: false },
 		}),
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

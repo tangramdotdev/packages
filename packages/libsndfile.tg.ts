@@ -6,7 +6,7 @@ import * as vorbis from "vorbis" with { source: "./vorbis.tg.ts" };
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	license: "LGPL-2.1",
 	name: "libsndfile",
 	repository: "https://github.com/libsndfile/libsndfile",
@@ -38,16 +38,16 @@ export function source() {
 
 export function deps() {
 	return std.deps({
-		flac: flac.build,
-		ogg: ogg.build,
-		opus: opus.build,
-		vorbis: vorbis.build,
+		flac: flac.self,
+		ogg: ogg.self,
+		opus: opus.self,
+		vorbis: vorbis.self,
 	});
 }
 
 export type Arg = cmake.BuildArg & std.deps.Arg<typeof deps>;
 
-export function build(...args: tg.Args<Arg>) {
+export function self(...args: tg.Args<Arg>) {
 	return cmake.build(
 		{
 			source: source(),
@@ -62,15 +62,15 @@ export function build(...args: tg.Args<Arg>) {
 	);
 }
 
-export function env() {
+export function pkgConfig(...args: tg.Args<Arg>) {
 	return std.env.arg({
-		PKG_CONFIG_PATH: tg.Mutation.suffix(tg`${build()}/lib/pkgconfig`, ":"),
+		PKG_CONFIG_PATH: tg.Mutation.suffix(tg`${self(...args)}/lib/pkgconfig`, ":"),
 	});
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

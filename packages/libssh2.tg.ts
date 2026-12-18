@@ -3,7 +3,7 @@ import * as std from "std" with { source: "./std" };
 import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://libssh2.org",
 	license: "BSD-3-Clause",
 	name: "libssh2",
@@ -35,26 +35,26 @@ export async function source() {
 
 export function deps() {
 	return std.deps({
-		openssl: openssl.build,
-		zlib: zlib.build,
+		openssl: openssl.self,
+		zlib: zlib.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export function build(...args: tg.Args<Arg>) {
+export function self(...args: tg.Args<Arg>) {
 	return std.autotools.build({ source: source(), deps }, ...args);
 }
 
-export default build;
+export default self;
 
 export async function test() {
-	return await std.assert.pkg(build, {
+	return await std.assert.pkg(self, {
 		...std.assert.defaultSpec(metadata),
 		libraries: [
 			{
 				name: "ssh2",
-				runtimeDeps: [openssl.build(), zlib.build()],
+				runtimeDeps: [openssl.self(), zlib.self()],
 			},
 		],
 	});

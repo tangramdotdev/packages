@@ -3,7 +3,7 @@ import { cargo } from "rust" with { source: "./rust" };
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://www.nushell.sh/",
 	license: "MIT",
 	name: "nushell",
@@ -33,12 +33,12 @@ export function source() {
 
 export type Arg = cargo.Arg;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await cargo.arg({ source: source() }, ...args);
 	return cargo.build(arg, std.args.optional("env", await bindgenEnv(arg)));
 }
 
-export default build;
+export default self;
 
 /** Supply libclang for the libproc bindings on macOS when the caller has not provided it. */
 async function bindgenEnv({ bootstrap, build, env }: cargo.ResolvedArg) {
@@ -51,7 +51,7 @@ async function bindgenEnv({ bootstrap, build, env }: cargo.ResolvedArg) {
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -66,5 +66,5 @@ export async function test() {
 	tg.assert((await bindgenEnv(bootstrap)) === undefined);
 
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

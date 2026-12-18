@@ -17,7 +17,7 @@ import pcre2
 import std
 
 metadata: std.assert_.Metadata = {
-    "builds": {"exports": ["default", "build"]},
+    "builds": {"exports": ["default", "self"]},
     "homepage": "https://www.greenwoodsoftware.com/less/",
     "license": "GPL-3.0-or-later OR BSD-2-Clause",
     "name": "less",
@@ -46,12 +46,12 @@ async def source() -> tg.Directory:
 
 
 deps = {
-    "ncurses": {"build": ncurses.build, "kind": "runtime"},
-    "pcre2": {"build": pcre2.build, "kind": "runtime"},
+    "ncurses": {"build": ncurses.self, "kind": "runtime"},
+    "pcre2": {"build": pcre2.self, "kind": "runtime"},
 }
 
 
-async def build(*args: tg.Value.Type) -> tg.Directory:
+async def self(*args: tg.Value.Type) -> tg.Directory:
     arg = {
         "source": await source(),
         "deps": deps,
@@ -62,9 +62,9 @@ async def build(*args: tg.Value.Type) -> tg.Directory:
     return await std.autotools.build.build(arg, *args)
 
 
-default = build
+default = self
 
 
 async def test() -> bool:
     spec = await std.assert_.defaultSpec.build(metadata)
-    return await std.assert_.pkg.build(await tg.command(build), spec)
+    return await std.assert_.pkg.build(await tg.command(self), spec)

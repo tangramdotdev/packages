@@ -10,14 +10,14 @@ export { deps } from "./packages.tg.ts";
 export { image } from "./image.tg.ts";
 export * as directory from "./directory.tg.ts";
 export { download } from "./download.tg.ts";
-export { env } from "./env.tg.ts";
+export { env, env as shell } from "./env.tg.ts";
 export * as file from "./file.tg.ts";
 export { patch } from "./patch.tg.ts";
 export * as packages from "./packages.tg.ts";
 export * as phases from "./phases.tg.ts";
 export * as pkgconfig from "./pkgconfig.tg.ts";
 export { $, run, spawn } from "./process.tg.ts";
-export { sdk } from "./sdk.tg.ts";
+export { sdk, sdk as default, sdk as self } from "./sdk.tg.ts";
 export * as sdkModule from "./sdk.tg.ts";
 export * as triple from "./triple.tg.ts";
 export * as utils from "./utils.tg.ts";
@@ -37,13 +37,12 @@ import * as sdk from "./sdk.tg.ts";
 import * as triple from "./triple.tg.ts";
 import * as utils from "./utils.tg.ts";
 import * as workspace from "./wrap/workspace.tg.ts";
-import { env as stdEnv } from "./env.tg.ts";
 
 export const metadata = {
 	builds: {
 		exports: [
 			"default",
-			"default_",
+			"self",
 			"sdk",
 			{ export: "buildGnuEnv", path: "utils/gnuEnv" },
 			{ export: "buildDefaultEnv", path: "utils/env" },
@@ -116,16 +115,6 @@ export async function prefetchSources(host: string) {
 	await Promise.all(sources);
 	return true;
 }
-
-/** The default SDK for the detected host. */
-export async function default_() {
-	return await stdEnv(
-		sdk.sdk(), // FIXME - defaultEnv?
-		await tg.build(buildAutotoolsBuildTools).named("autotools build tools"),
-	);
-}
-
-export default default_;
 
 // Export the Rust workspace source directory for use by other packages that depend on tangram_std.
 import rustCargoToml from "./Cargo.toml" with { type: "file" };

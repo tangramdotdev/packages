@@ -12,7 +12,7 @@ import * as zstd from "zstd" with { source: "../zstd.tg.ts" };
 import patches from "./patches" with { type: "directory" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://www.postgresql.org",
 	license: "https://www.postgresql.org/about/licence/",
 	name: "postgresql",
@@ -77,20 +77,20 @@ export async function source() {
 
 export function deps() {
 	return std.deps({
-		flex: { build: flex.build, kind: "buildtime" },
-		icu: icu.build,
-		lz4: lz4.build,
-		ncurses: ncurses.build,
-		openssl: openssl.build,
-		readline: readline.build,
-		zlib: zlib.build,
-		zstd: zstd.build,
+		flex: { build: flex.self, kind: "buildtime" },
+		icu: icu.self,
+		lz4: lz4.self,
+		ncurses: ncurses.self,
+		openssl: openssl.self,
+		readline: readline.self,
+		zlib: zlib.self,
+		zstd: zstd.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg(
 		{
 			source: source(),
@@ -165,7 +165,7 @@ export async function build(...args: tg.Args<Arg>) {
 			"--without-icu",
 		);
 		// For cross builds, we must provide `zic` for the build machine.
-		const tzdbArtifact = tzdb.build({
+		const tzdbArtifact = tzdb.self({
 			build: arg.build,
 			host: arg.build,
 		});
@@ -183,16 +183,16 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

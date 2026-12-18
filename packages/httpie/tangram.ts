@@ -5,7 +5,7 @@ import requirements from "./requirements.txt" with { type: "file" };
 import pyprojectToml from "./pyproject.toml" with { type: "file" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://httpie.io",
 	license: "BSD-3-Clause",
 	name: "httpie",
@@ -41,7 +41,7 @@ type Arg = std.args.Execution & {
 	source?: tg.Directory;
 };
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const {
 		python: overrides = {},
 		source: source_,
@@ -58,9 +58,9 @@ export async function build(...args: tg.Args<Arg>) {
 	);
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

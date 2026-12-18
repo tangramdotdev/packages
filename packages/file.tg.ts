@@ -5,7 +5,7 @@ import * as xz from "xz" with { source: "./xz.tg.ts" };
 import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://www.darwinsys.com/file/",
 	license: "https://github.com/file/file/blob/FILE5_48/COPYING",
 	name: "file",
@@ -34,17 +34,17 @@ export async function source() {
 export function deps() {
 	return std.deps({
 		libseccomp: {
-			build: libseccomp.build,
+			build: libseccomp.self,
 			kind: "runtime",
 			when: { hostOs: "linux" },
 		},
-		zlib: zlib.build,
+		zlib: zlib.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const output = await std.autotools.build(
 		{
 			source: source(),
@@ -74,17 +74,17 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
 
 export async function test() {
-	return await std.assert.pkg(build, {
+	return await std.assert.pkg(self, {
 		...std.assert.defaultSpec(metadata),
 		libraries: [
 			{
@@ -92,10 +92,10 @@ export async function test() {
 				staticlib: false,
 				dylib: true,
 				runtimeDeps: [
-					zlib.build(),
-					libseccomp.build(),
-					xz.build(),
-					bzip2.build(),
+					zlib.self(),
+					libseccomp.self(),
+					xz.self(),
+					bzip2.self(),
 				],
 			},
 		],

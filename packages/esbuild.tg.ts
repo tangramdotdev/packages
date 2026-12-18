@@ -5,7 +5,7 @@ import * as std from "std" with { source: "./std" };
 import { $ } from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	home: "https://esbuild.github.io",
 	license: "MIT",
 	name: "esbuild",
@@ -37,7 +37,7 @@ export type Arg = std.args.BasePackageArg & {
 	};
 };
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const {
 		dependencies: { go: goArg = {}, nodejs: nodejsArg = {} } = {},
 		env: env_,
@@ -52,7 +52,7 @@ export async function build(...args: tg.Args<Arg>) {
 		std.sdk({ host }),
 		go.self(goArg),
 		nodejs.self(nodejsArg),
-		make.build({ host }),
+		make.self({ host }),
 		{
 			SSL_CERT_FILE: certFile,
 		},
@@ -78,9 +78,9 @@ export async function build(...args: tg.Args<Arg>) {
 		.then(tg.Directory.expect);
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

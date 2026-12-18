@@ -5,7 +5,7 @@ import * as zlib from "zlib-ng" with { source: "../zlib-ng.tg.ts" };
 import patches from "./patches" with { type: "directory" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://www.perl.org/",
 	name: "perl",
 	license: "GPL-1.0-or-later",
@@ -34,14 +34,14 @@ export async function source() {
 
 export function deps() {
 	return std.deps({
-		libffi: libffi.build,
-		zlib: zlib.build,
+		libffi: libffi.self,
+		zlib: zlib.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const host =
 		(
 			await tg.Args.apply<Arg, tg.ValueOrMaybeMutationMap<Arg>, Arg>({
@@ -147,11 +147,11 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -165,16 +165,16 @@ export async function wrapScript(script: tg.File) {
 	) {
 		throw new Error("Expected a shebang sh or bash script");
 	}
-	const interpreter = tg.File.expect(await (await build()).get("bin/bash"));
+	const interpreter = tg.File.expect(await (await self()).get("bin/bash"));
 	return std.wrap(script, { interpreter });
 }
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	await std.assert.pkg(build, spec);
+	await std.assert.pkg(self, spec);
 
 	const output = await $`perl -e 'print "hello\n"' > ${tg.output}`
-		.env(build())
+		.env(self())
 		.then(tg.File.expect)
 		.then((f) => f.text);
 	tg.assert(output === "hello\n");

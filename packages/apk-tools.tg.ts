@@ -8,7 +8,7 @@ import * as zstd from "zstd" with { source: "./zstd.tg.ts" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build", "runtime"],
+		exports: ["default", "self", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://gitlab.alpinelinux.org/alpine/apk-tools",
@@ -40,15 +40,15 @@ export function source() {
 
 export function deps() {
 	return std.deps({
-		openssl: openssl.build,
-		zlib: zlib.build,
-		zstd: zstd.build,
+		openssl: openssl.self,
+		zlib: zlib.self,
+		zstd: zstd.self,
 	});
 }
 
 export type Arg = meson.BuildArg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// Leave out the manual pages and the built-in help, which need scdoc and Lua, and the Lua and Python bindings.
 	const resolved = await meson.arg(
 		{
@@ -73,17 +73,17 @@ export async function build(...args: tg.Args<Arg>) {
 	return await meson.build(resolved);
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
 
 export async function test() {
-	const runtimeDeps = [openssl.build(), zlib.build(), zstd.build()];
+	const runtimeDeps = [openssl.self(), zlib.self(), zstd.self()];
 	const spec: std.assert.PackageSpec = {
 		...std.assert.defaultSpec(metadata),
 		binaries: std.assert.binaries(metadata.provides.binaries, {
@@ -94,7 +94,7 @@ export async function test() {
 			runtimeDeps,
 		})),
 	};
-	await std.assert.pkg(build, spec);
+	await std.assert.pkg(self, spec);
 
 	// Check a version as the Tangram release does, index a directory that contains an unsigned package, and read the package back from the index and from the package.
 	const packages = await abuild.testPackage();
@@ -117,7 +117,7 @@ export async function test() {
 		mkdir ${tg.output}/extracted
 		apk_repo extract --destination ${tg.output}/extracted hello-1.0.0-r0.apk
 	`
-		.env(build())
+		.env(self())
 		.then(tg.Directory.expect);
 	const index = await output
 		.get("APKINDEX")

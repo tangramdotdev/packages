@@ -15,22 +15,24 @@ type Arg = {
 	sdk?: std.sdk.Arg;
 };
 
-export function image(arg?: Arg) {
-	return std.image(env(arg), { cmd: ["bash"] });
+export function image(...args: tg.Args<Arg>) {
+	return std.image(shell(...args), { cmd: ["bash"] });
 }
 
-export function env(arg?: Arg) {
-	return std.env(...packages(arg));
+export async function shell(...args: tg.Args<Arg>) {
+	const arg = await std.packages.applyArgs<Arg>(...args);
+	return std.shell(nodejs.self(arg), postgresql.self(arg), ripgrep.self(arg));
 }
 
-export function executable(arg?: Arg) {
-	return std.wrap(script, { env: env(arg) });
+export function executable(...args: tg.Args<Arg>) {
+	return std.wrap(script, { env: shell(...args) });
 }
 
-function packages(arg?: Arg) {
-	const arg_ = arg ?? {};
-	return [nodejs.self(arg_), postgresql.build(arg_), ripgrep.build(arg_)];
+export function self(...args: tg.Args<Arg>) {
+	return tg.directory({ "bin/demo": executable(...args) });
 }
+
+export default self;
 
 export const script = tg`
 	echo "Node.js version: $(node --version)" | tee -a ${tg.output}

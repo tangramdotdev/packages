@@ -2,7 +2,7 @@ import * as std from "std" with { source: "./std" };
 import * as cmake from "cmake" with { source: "./cmake" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://github.com/google/brotli",
 	license: "MIT",
 	name: "brotli",
@@ -33,7 +33,7 @@ export function source() {
 
 export type Arg = cmake.BuildArg;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	let output = await cmake.build(
 		{
 			source: source(),
@@ -55,11 +55,11 @@ export async function build(...args: tg.Args<Arg>) {
 	return output;
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -67,7 +67,7 @@ export async function runtime(...args: tg.Args<Arg>) {
 export async function test() {
 	let env = {};
 	if (std.triple.os(std.triple.host()) === "linux") {
-		env = { LD_LIBRARY_PATH: await tg`${build()}/lib` };
+		env = { LD_LIBRARY_PATH: await tg`${self()}/lib` };
 	}
 	const spec: std.assert.PackageSpec = {
 		...std.assert.defaultSpec(metadata),
@@ -80,5 +80,5 @@ export async function test() {
 			},
 		),
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

@@ -76,16 +76,16 @@ export async function source(
 
 export function deps() {
 	return std.deps({
-		bzip2: bzip2.build,
-		libffi: libffi.build,
-		libxcrypt: libxcrypt.build,
-		mpdecimal: mpdecimal.build,
-		ncurses: ncurses.build,
-		openssl: openssl.build,
-		readline: readline.build,
-		sqlite: sqlite.build,
-		zlib: zlib.build,
-		zstd: zstd.build,
+		bzip2: bzip2.self,
+		libffi: libffi.self,
+		libxcrypt: libxcrypt.self,
+		mpdecimal: mpdecimal.self,
+		ncurses: ncurses.self,
+		openssl: openssl.self,
+		readline: readline.self,
+		sqlite: sqlite.self,
+		zlib: zlib.self,
+		zstd: zstd.self,
 	});
 }
 

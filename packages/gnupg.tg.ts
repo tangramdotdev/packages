@@ -11,7 +11,7 @@ import { $ } from "std" with { source: "./std" };
 import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://www.gnupg.org",
 	license: "GPL-3.0-or-later",
 	name: "gnupg",
@@ -37,20 +37,20 @@ export async function source() {
 
 export function deps() {
 	return std.deps({
-		bzip2: bzip2.build,
-		libassuan: { build: libassuan.build, kind: "full" },
-		libgcrypt: { build: libgcrypt.build, kind: "full" },
-		libgpgError: { build: libgpgError.build, kind: "full" },
-		libksba: { build: libksba.build, kind: "full" },
-		npth: { build: npth.build, kind: "full" },
-		zlib: zlib.build,
+		bzip2: bzip2.self,
+		libassuan: { build: libassuan.self, kind: "full" },
+		libgcrypt: { build: libgcrypt.self, kind: "full" },
+		libgpgError: { build: libgpgError.self, kind: "full" },
+		libksba: { build: libksba.self, kind: "full" },
+		npth: { build: npth.self, kind: "full" },
+		zlib: zlib.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
 /** Build GnuPG for signing and verifying with local keys: `gpg`, `gpg-agent`, `gpgv`, and `gpgconf`, without the documentation, `gpgsm`, `gpgtar`, the network and smartcard daemons, the keybox daemon, or the optional integrations. The programs look for each other at the paths where the build installed them, so give `gpg` the agent on the `PATH` with `agent-program` in `gpg.conf`, and stop the agent with `gpg-connect-agent --no-autostart killagent /bye` instead of `gpgconf --kill`. */
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg(
 		{
 			source: source(),
@@ -106,11 +106,11 @@ export async function build(...args: tg.Args<Arg>) {
 	return std.autotools.build({ ...arg, env });
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -122,7 +122,7 @@ export async function test() {
 			snapshot: metadata.version,
 		}),
 	};
-	await std.assert.pkg(build, spec);
+	await std.assert.pkg(self, spec);
 	await testSign();
 	return true;
 }
@@ -143,6 +143,6 @@ export async function testSign() {
 		gpg-connect-agent --no-autostart killagent /bye
 		touch ${tg.output}
 	`
-		.env(build())
+		.env(self())
 		.then(tg.File.expect);
 }

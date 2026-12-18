@@ -7,7 +7,7 @@ import * as std from "std" with { source: "./std" };
 import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://docs.gtk.org/glib/",
 	license: "LGPL-2.1-or-later",
 	name: "glib",
@@ -42,21 +42,21 @@ export function source() {
 
 export function deps() {
 	return std.deps({
-		libffi: libffi.build,
+		libffi: libffi.self,
 		libiconv: {
-			build: libiconv.build,
+			build: libiconv.self,
 			kind: "runtime",
 			when: { hostOs: "darwin" },
 		},
-		pcre2: pcre2.build,
+		pcre2: pcre2.self,
 		python: { build: python.self, kind: "buildtime" },
-		zlib: zlib.build,
+		zlib: zlib.self,
 	});
 }
 
 export type Arg = meson.BuildArg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// The build runs Python scripts that it finds as `python3` on the `PATH`. Leave out the documentation, the tests, the translations, introspection, and the integrations with libmount, SELinux, sysprof, libelf, DTrace, and SystemTap.
 	const resolved = await meson.arg(
 		{
@@ -101,7 +101,7 @@ export async function build(...args: tg.Args<Arg>) {
 	return await meson.build({ ...resolved, env });
 }
 
-export default build;
+export default self;
 
 /** Normalize the pkg-config files, and point `libdir` at the prefix in the files that do not define `exec_prefix`, which the normalization refers to. */
 async function fixup() {
@@ -119,12 +119,12 @@ async function fixup() {
 export async function test() {
 	const os = std.triple.os(std.triple.host());
 	const runtimeDeps: Array<tg.Unresolved<tg.Directory>> = [
-		libffi.build(),
-		pcre2.build(),
-		zlib.build(),
+		libffi.self(),
+		pcre2.self(),
+		zlib.self(),
 	];
 	if (os === "darwin") {
-		runtimeDeps.push(libiconv.build());
+		runtimeDeps.push(libiconv.self());
 	}
 	const spec: std.assert.PackageSpec = {
 		...std.assert.defaultSpec(metadata),
@@ -133,5 +133,5 @@ export async function test() {
 			runtimeDeps,
 		})),
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

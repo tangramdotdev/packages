@@ -5,7 +5,7 @@ import texinfo from "texinfo" with { source: "./texinfo.tg.ts" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build"],
+		exports: ["default", "self"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://sourceware.org/glibc/",
@@ -36,7 +36,7 @@ export type Arg = std.autotools.Arg & {
 	linuxHeaders?: tg.Directory;
 };
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg({ source: source() }, ...args);
 	const { host, build } = arg;
 	std.assert.supportedHost(host, metadata);
@@ -114,7 +114,7 @@ export async function build(...args: tg.Args<Arg>) {
 	return result;
 }
 
-export default build;
+export default self;
 
 type SysrootFixArg = {
 	directory: tg.Directory;
@@ -131,15 +131,14 @@ export type LibCArg = {
 };
 
 /** Construct a sysroot containing the libc and the linux headers. */
-export async function sysroot(unresolvedArg?: tg.Unresolved<LibCArg>) {
-	const arg =
-		unresolvedArg !== undefined ? await tg.resolve(unresolvedArg) : {};
+export async function sysroot(...args: tg.Args<LibCArg>) {
+	const arg = await std.packages.applyArgs<LibCArg>(...args);
 	const host = arg.host ?? std.triple.host();
 	const strippedHost = std.triple.stripVersions(host);
 	const linuxHeaders =
 		arg.linuxHeaders ??
 		(await linux.kernelHeaders({ ...arg, host: strippedHost }));
-	const cLibrary = await build({ ...arg, linuxHeaders });
+	const cLibrary = await self({ ...arg, linuxHeaders });
 	const cLibInclude = await cLibrary
 		.get(`${strippedHost}/include`)
 		.then(tg.Directory.expect);
@@ -149,11 +148,13 @@ export async function sysroot(unresolvedArg?: tg.Unresolved<LibCArg>) {
 }
 
 /** Some linker scripts need a small patch to work properly with `ld`'s sysroot replacement, prepending a `=` character to paths that need to resolve relative to the sysroot rather than absolute. This target modifies the script with the given name in the given directory. */
-export async function applySysrootFix(arg: SysrootFixArg) {
-	let { directory, filePath } = arg;
-	const linkerScript = await arg.directory
-		.get(arg.filePath)
-		.then(tg.File.expect);
+export async function applySysrootFix(...args: tg.Args<SysrootFixArg>) {
+	let { directory, filePath } = await tg.Args.apply<
+		SysrootFixArg,
+		tg.ValueOrMaybeMutationMap<SysrootFixArg>,
+		SysrootFixArg
+	>({ args, map: (arg) => arg, reduce: { directory: "set", filePath: "set" } });
+	const linkerScript = await directory.get(filePath).then(tg.File.expect);
 	const isElfObject =
 		(await std.file.detectExecutableKind(linkerScript)) === "elf";
 	// If the given path points to an ELF object, don't do anything. Apply the fix if it's a text file.
@@ -186,7 +187,7 @@ export function interpreterName(triple: string) {
 export async function test() {
 	// Use the same host triple that autotools.arg() resolves, so paths match the DESTDIR output.
 	const host = std.triple.host();
-	const directory = await build();
+	const directory = await self();
 	await std.assert.nonEmpty(directory);
 	// The glibc build installs under ${host}/ via DESTDIR. Verify the key files exist.
 	await std.assert.fileExists({

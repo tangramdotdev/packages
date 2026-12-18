@@ -11,7 +11,7 @@ import * as xz from "xz" with { source: "../xz.tg.ts" };
 import progrelocFix from "./gettext-progreloc-fix.patch" with { type: "file" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://www.gnu.org/software/gettext",
 	license: "GPL-3.0-or-later",
 	name: "gettext",
@@ -72,28 +72,28 @@ export function source() {
 export function deps() {
 	return std.deps({
 		acl: {
-			build: acl.build,
+			build: acl.self,
 			kind: "runtime",
 			when: { hostOs: "linux" },
 		},
 		attr: {
-			build: attr.build,
+			build: attr.self,
 			kind: "runtime",
 			when: { hostOs: "linux" },
 		},
 		libiconv: {
-			build: libiconv.build,
+			build: libiconv.self,
 			kind: "runtime",
 			when: { hostOs: "darwin" },
 		},
-		ncurses: ncurses.build,
-		xz: { build: xz.build, kind: "buildtime" },
+		ncurses: ncurses.self,
+		xz: { build: xz.self, kind: "buildtime" },
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg(
 		{
 			source: source(),
@@ -135,8 +135,8 @@ export async function build(...args: tg.Args<Arg>) {
 	// Wrap shell scripts with a Tangram-managed bash interpreter.
 	// These scripts call sed, grep, and coreutils (cat, basename, etc.)
 	// at runtime, so include those tools in the wrapper env.
-	const sedArtifact = await gnused.build({ host: arg.host });
-	const grepArtifact = await gnugrep.build({ host: arg.host });
+	const sedArtifact = await gnused.self({ host: arg.host });
+	const grepArtifact = await gnugrep.self({ host: arg.host });
 	const coreutilsArtifact = await coreutils({ host: arg.host });
 	const scriptEnv = std.env.arg(sedArtifact, grepArtifact, coreutilsArtifact);
 
@@ -170,7 +170,7 @@ export async function build(...args: tg.Args<Arg>) {
 				libraryPaths: [
 					tg`${aclArtifact ?? null}/lib`,
 					tg`${attrArtifact ?? null}/lib`,
-					tg`${await libiconv.build({ host: arg.host })}/lib`,
+					tg`${await libiconv.self({ host: arg.host })}/lib`,
 				],
 			}),
 		});
@@ -179,11 +179,11 @@ export async function build(...args: tg.Args<Arg>) {
 	return output;
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -203,5 +203,5 @@ export async function test() {
 			spec.headers = spec.headers.filter((h) => h !== "libintl.h");
 		}
 	}
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

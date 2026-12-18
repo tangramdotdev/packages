@@ -3,7 +3,7 @@ import * as python from "python" with { source: "./python" };
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://mesonbuild.com",
 	license: "Apache-2.0",
 	name: "meson",
@@ -76,7 +76,7 @@ export function toolchain(arg: std.cc.EnvArg) {
 	return std.env.compose(
 		std.cc.env(arg),
 		tg.build(self, { host }),
-		tg.build(ninja.build, { host }),
+		tg.build(ninja.self, { host }),
 	);
 }
 

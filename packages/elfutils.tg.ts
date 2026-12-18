@@ -7,7 +7,7 @@ import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build", "runtime"],
+		exports: ["default", "self", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://sourceware.org/elfutils/",
@@ -54,17 +54,17 @@ export async function source() {
 
 export function deps() {
 	return std.deps({
-		bzip2: bzip2.build,
-		libarchive: libarchive.build,
-		openssl: openssl.build,
-		xz: xz.build,
-		zlib: zlib.build,
+		bzip2: bzip2.self,
+		libarchive: libarchive.self,
+		openssl: openssl.self,
+		xz: xz.self,
+		zlib: zlib.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg(
 		{
 			source: source(),
@@ -107,18 +107,18 @@ export async function build(...args: tg.Args<Arg>) {
 	return std.autotools.build({ ...arg, env });
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
 
 export async function test() {
-	const runtimeDeps = [zlib.build(), xz.build(), bzip2.build()];
-	return await std.assert.pkg(build, {
+	const runtimeDeps = [zlib.self(), xz.self(), bzip2.self()];
+	return await std.assert.pkg(self, {
 		...std.assert.defaultSpec(metadata),
 		libraries: [
 			{ name: "elf", runtimeDeps },

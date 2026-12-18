@@ -4,7 +4,7 @@ import * as libgpgError from "libgpg-error" with {
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://www.gnupg.org/software/libgcrypt/",
 	license: "LGPL-2.1-or-later",
 	name: "libgcrypt",
@@ -31,13 +31,13 @@ export async function source() {
 
 export function deps() {
 	return std.deps({
-		libgpgError: { build: libgpgError.build, kind: "full" },
+		libgpgError: { build: libgpgError.self, kind: "full" },
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg(
 		{
 			source: source(),
@@ -68,7 +68,7 @@ export async function build(...args: tg.Args<Arg>) {
 	return std.autotools.build({ ...arg, env });
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec: std.assert.PackageSpec = {
@@ -76,9 +76,9 @@ export async function test() {
 		// The header includes gpg-error.h, which the header check cannot find because it compiles with this package alone.
 		headers: [],
 		libraries: std.assert.allLibraries(["gcrypt"], {
-			runtimeDeps: [libgpgError.build()],
+			runtimeDeps: [libgpgError.self()],
 			staticlib: false,
 		}),
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

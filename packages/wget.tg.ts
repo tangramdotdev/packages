@@ -10,7 +10,7 @@ import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 import * as zstd from "zstd" with { source: "./zstd.tg.ts" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://www.gnu.org/software/wget/",
 	license: "GPL-3.0-or-later",
 	name: "wget",
@@ -31,24 +31,24 @@ export function source() {
 
 export function deps() {
 	return std.deps({
-		gmp: gmp.build,
-		gnutls: gnutls.build,
+		gmp: gmp.self,
+		gnutls: gnutls.self,
 		libiconv: {
-			build: libiconv.build,
+			build: libiconv.self,
 			kind: "runtime",
 			when: { hostOs: "darwin" },
 		},
-		libpsl: libpsl.build,
-		nettle: nettle.build,
-		pcre2: pcre2.build,
-		zlib: zlib.build,
-		zstd: zstd.build,
+		libpsl: libpsl.self,
+		nettle: nettle.self,
+		pcre2: pcre2.self,
+		zlib: zlib.self,
+		zstd: zstd.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg(
 		{
 			source: source(),
@@ -78,18 +78,18 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	await std.assert.pkg(build, spec);
+	await std.assert.pkg(self, spec);
 
 	const result = await $`
 		echo "Checking that we can download a file."
@@ -98,7 +98,7 @@ export async function test() {
 		echo "Checking that we can download via HTTPS."
 		wget -O ${tg.output}/tangram https://www.tangram.dev
 	`
-		.env(build())
+		.env(self())
 		.checksum("sha256:any")
 		.network(true)
 		.then(tg.Directory.expect);

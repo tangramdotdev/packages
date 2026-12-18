@@ -1,7 +1,10 @@
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { hosts: ["aarch64-linux", "x86_64-linux"] },
+	builds: {
+		exports: ["default", "self"],
+		hosts: ["aarch64-linux", "x86_64-linux"],
+	},
 	homepage: "https://www.kernel.org",
 	hostPlatforms: ["aarch64-linux", "x86_64-linux"],
 	license: "GPLv2",
@@ -28,7 +31,7 @@ export type Arg = std.args.BasePackageArg & {
 	phases?: std.phases.Arg;
 };
 
-export async function kernelHeaders(arg?: tg.Unresolved<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const {
 		build: build_,
 		env: env_,
@@ -36,7 +39,7 @@ export async function kernelHeaders(arg?: tg.Unresolved<Arg>) {
 		phases: phasesArg = {},
 		sdk: sdkArg = {},
 		source: source_,
-	} = arg ? await tg.resolve(arg) : {};
+	} = await std.packages.applyArgs<Arg>(...args);
 	const host = host_ ?? std.triple.host();
 	const buildTriple = build_ ?? host;
 
@@ -94,7 +97,8 @@ export async function kernelHeaders(arg?: tg.Unresolved<Arg>) {
 	return result;
 }
 
-export default kernelHeaders;
+export { self as kernelHeaders };
+export default self;
 
 export async function test() {
 	const host = std.triple.host();
@@ -108,7 +112,7 @@ export async function test() {
 
 export async function testKernelHeaders(host: string, target?: string) {
 	const target_ = target ?? host;
-	const headers = await kernelHeaders({
+	const headers = await self({
 		build: host,
 		host: target_,
 	});

@@ -4,7 +4,7 @@ import muslPermissionPatch from "./musl_permission.patch" with { type: "file" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build"],
+		exports: ["default", "self"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://musl.libc.org/",
@@ -42,7 +42,7 @@ export type Arg = std.autotools.Arg & {
 	libcc?: tg.File;
 };
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// Extract libcc from raw args since std.autotools.arg doesn't know about it.
 	const libccArg = (await Promise.all(args.map(tg.resolve))).find(
 		(a): a is { libcc?: tg.File } =>
@@ -95,9 +95,9 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

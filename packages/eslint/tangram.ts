@@ -4,7 +4,7 @@ import * as std from "std" with { source: "../std" };
 import packageLock from "./package-lock.json" with { type: "file" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://eslint.org",
 	license: "MIT",
 	name: "eslint",
@@ -39,7 +39,7 @@ export type Arg = std.args.Execution & {
 	source?: tg.Directory;
 };
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	const {
 		nodejs = {},
 		source: source_,
@@ -51,16 +51,16 @@ export async function build(...args: tg.Args<Arg>) {
 	);
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

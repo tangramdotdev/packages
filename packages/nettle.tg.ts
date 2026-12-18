@@ -2,7 +2,7 @@ import * as gmp from "gmp" with { source: "./gmp" };
 import * as std from "std" with { source: "./std" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://www.lysator.liu.se/~nisse/nettle/",
 	license: "LGPL-3.0-or-later",
 	name: "nettle",
@@ -23,13 +23,13 @@ export function source() {
 
 export function deps() {
 	return std.deps({
-		gmp: gmp.build,
+		gmp: gmp.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export function build(...args: tg.Args<Arg>) {
+export function self(...args: tg.Args<Arg>) {
 	return std.autotools.build(
 		{
 			source: source(),
@@ -48,14 +48,14 @@ export function build(...args: tg.Args<Arg>) {
 	);
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec: std.assert.PackageSpec = {
 		...std.assert.defaultSpec(metadata),
 		libraries: std.assert.allLibraries(["hogweed", "nettle"], {
-			runtimeDeps: [gmp.build()],
+			runtimeDeps: [gmp.self()],
 		}),
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

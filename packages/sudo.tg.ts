@@ -3,7 +3,7 @@ import * as coreutils from "coreutils" with { source: "./coreutils.tg.ts" };
 import * as tzdb from "tzdb" with { source: "./tzdb.tg.ts" };
 
 export const metadata = {
-	builds: { exports: ["default", "build", "runtime"] },
+	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://www.sudo.ws/",
 	license: "https://github.com/sudo-project/sudo/blob/main/LICENSE.md",
 	name: "sudo",
@@ -34,8 +34,8 @@ export async function source(): Promise<tg.Directory> {
 
 export function deps() {
 	return std.deps({
-		coreutils: { build: coreutils.build, kind: "buildtime" },
-		tzdb: { build: tzdb.build, kind: "full" },
+		coreutils: { build: coreutils.self, kind: "buildtime" },
+		tzdb: { build: tzdb.self, kind: "full" },
 	});
 }
 
@@ -44,7 +44,7 @@ export type Arg = std.autotools.Arg &
 		keepPath?: boolean;
 	};
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// Extract custom options first.
 	const customOptions = await tg.Args.apply<
 		Arg,
@@ -125,11 +125,11 @@ export async function build(...args: tg.Args<Arg>) {
 	return output;
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -142,11 +142,11 @@ export async function test() {
 			sudo: { skipRun: true },
 		}),
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }
 
 export async function image() {
-	const sudoArtifact = await build();
+	const sudoArtifact = await self();
 	const sudoEtc = await sudoArtifact.get("etc").then(tg.Directory.expect);
 	const env = std.env(sudoArtifact);
 	const script = "whoami && sudo -u tangram whoami";

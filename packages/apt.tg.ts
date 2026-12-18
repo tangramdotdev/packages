@@ -16,7 +16,7 @@ import * as zstd from "zstd" with { source: "./zstd.tg.ts" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build", "runtime"],
+		exports: ["default", "self", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://wiki.debian.org/Apt",
@@ -48,21 +48,21 @@ export function source() {
 
 export function deps() {
 	return std.deps({
-		berkeleyDb: berkeleyDb.build,
-		bzip2: bzip2.build,
-		lz4: lz4.build,
-		openssl: openssl.build,
-		triehash: { build: triehash.build, kind: "buildtime" },
-		xxhash: xxhash.build,
-		xz: xz.build,
-		zlib: zlib.build,
-		zstd: zstd.build,
+		berkeleyDb: berkeleyDb.self,
+		bzip2: bzip2.self,
+		lz4: lz4.self,
+		openssl: openssl.self,
+		triehash: { build: triehash.self, kind: "buildtime" },
+		xxhash: xxhash.self,
+		xz: xz.self,
+		zlib: zlib.self,
+		zstd: zstd.self,
 	});
 }
 
 export type Arg = cmake.BuildArg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// Build only `apt-ftparchive` and the libraries it links, which generate the indexes of a repository. The package manager, its download methods, the documentation, the tests, and the translations are left out.
 	const arg = await cmake.arg(
 		{
@@ -100,7 +100,7 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 	const berkeleyDbArtifact = artifacts.berkeleyDb;
 	tg.assert(berkeleyDbArtifact !== undefined);
-	const dpkgArtifact = await dpkg.build({ build: arg.build, host: arg.host });
+	const dpkgArtifact = await dpkg.self({ build: arg.build, host: arg.host });
 	const architecture =
 		std.triple.arch(arg.host) === "aarch64" ? "arm64" : "amd64";
 	const configureArgs = [
@@ -126,11 +126,11 @@ export async function build(...args: tg.Args<Arg>) {
 	);
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
@@ -145,7 +145,7 @@ export async function test() {
 			},
 		}),
 	};
-	await std.assert.pkg(build, spec);
+	await std.assert.pkg(self, spec);
 
 	// Index a directory that contains a package and write its release file with by-hash, as the Tangram release does.
 	const packages = await dpkg.testPackage();
@@ -162,7 +162,7 @@ export async function test() {
 		mkdir -p ${tg.output}
 		cp Packages ../Release ${tg.output}/
 	`
-		.env(build())
+		.env(self())
 		.then(tg.Directory.expect);
 	const packagesIndex = await output
 		.get("Packages")

@@ -11,7 +11,7 @@ import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export const metadata = {
 	builds: {
-		exports: ["default", "build", "runtime"],
+		exports: ["default", "self", "runtime"],
 		hosts: ["aarch64-linux", "x86_64-linux"],
 	},
 	homepage: "https://pacman.archlinux.page",
@@ -43,15 +43,15 @@ export function source() {
 
 export function deps() {
 	return std.deps({
-		libarchive: libarchive.build,
-		openssl: openssl.build,
+		libarchive: libarchive.self,
+		openssl: openssl.self,
 		python: { build: python.self, kind: "buildtime" },
 	});
 }
 
 export type Arg = meson.BuildArg & std.deps.Arg<typeof deps>;
 
-export async function build(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// The configuration needs Python. Install the configuration in the package rather than in `/etc`, and leave out the documentation, the translations, the downloads with curl, the signature checks with GPGME, and the seccomp filter of the file command.
 	const resolved = await meson.arg(
 		{
@@ -79,11 +79,11 @@ export async function build(...args: tg.Args<Arg>) {
 	// The linker needs rpath-link to find the libraries that libarchive links when it links the programs.
 	const host = { build: resolved.build, host: resolved.host };
 	const libDirs = [
-		libarchive.build(host),
-		openssl.build(host),
-		bzip2.build(host),
-		xz.build(host),
-		zlib.build(host),
+		libarchive.self(host),
+		openssl.self(host),
+		bzip2.self(host),
+		xz.self(host),
+		zlib.self(host),
 	].map((artifact) => tg`${artifact}/lib`);
 	const env = std.env.arg(resolved.env ?? null, {
 		LDFLAGS: tg.Mutation.suffix(
@@ -94,7 +94,7 @@ export async function build(...args: tg.Args<Arg>) {
 	const output = await meson.build({ ...resolved, env });
 
 	// Run makepkg with bash, and point it at its library and configuration wherever the package is.
-	const bashArtifact = await bash.build({
+	const bashArtifact = await bash.self({
 		build: resolved.build,
 		host: resolved.host,
 	});
@@ -114,22 +114,22 @@ export async function build(...args: tg.Args<Arg>) {
 	});
 }
 
-export default build;
+export default self;
 
 /** Build a `bin` directory with the executables, which depend only on the files that they load at run time, so that a bundle or an image of them does not hold the toolchain that built them. */
 export async function runtime(...args: tg.Args<Arg>) {
-	const directory = await std.wrap.runtimeBin(await build(...args));
+	const directory = await std.wrap.runtimeBin(await self(...args));
 
 	return directory;
 }
 
 export async function test() {
 	const runtimeDeps = [
-		bzip2.build(),
-		libarchive.build(),
-		openssl.build(),
-		xz.build(),
-		zlib.build(),
+		bzip2.self(),
+		libarchive.self(),
+		openssl.self(),
+		xz.self(),
+		zlib.self(),
 	];
 	const spec: std.assert.PackageSpec = {
 		...std.assert.defaultSpec(metadata),
@@ -142,7 +142,7 @@ export async function test() {
 			pacman: { snapshot: `Pacman v${metadata.version}` },
 		}),
 	};
-	await std.assert.pkg(build, spec);
+	await std.assert.pkg(self, spec);
 
 	// Print the source information of a PKGBUILD, as the Tangram release does for the AUR.
 	const pkgbuild = tg.file(`pkgname=hello-bin
@@ -171,7 +171,7 @@ package() {
 		cd package
 		BUILDDIR=$PWD PKGDEST=$PWD SRCDEST=$PWD makepkg --printsrcinfo > ${tg.output}
 	`
-		.env(build())
+		.env(self())
 		.then(tg.File.expect)
 		.then((file) => file.text);
 	for (const line of [

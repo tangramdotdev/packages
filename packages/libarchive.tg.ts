@@ -6,7 +6,7 @@ import * as xz from "xz" with { source: "./xz.tg.ts" };
 import * as zlib from "zlib-ng" with { source: "./zlib-ng.tg.ts" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://libarchive.org",
 	license:
 		"https://raw.githubusercontent.com/libarchive/libarchive/master/COPYING",
@@ -33,21 +33,21 @@ export async function source() {
 
 export function deps() {
 	return std.deps({
-		bzip2: bzip2.build,
+		bzip2: bzip2.self,
 		libiconv: {
-			build: libiconv.build,
+			build: libiconv.self,
 			kind: "runtime",
 			when: { hostOs: "darwin" },
 		},
-		openssl: openssl.build,
-		xz: xz.build,
-		zlib: zlib.build,
+		openssl: openssl.self,
+		xz: xz.self,
+		zlib: zlib.self,
 	});
 }
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export function build(...args: tg.Args<Arg>) {
+export function self(...args: tg.Args<Arg>) {
 	return std.autotools.build(
 		{
 			source: source(),
@@ -66,22 +66,22 @@ export function build(...args: tg.Args<Arg>) {
 	);
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const os = std.triple.os(std.triple.host());
 	const runtimeDeps: Array<tg.Unresolved<tg.Directory>> = [
-		openssl.build(),
-		zlib.build(),
-		bzip2.build(),
-		xz.build(),
+		openssl.self(),
+		zlib.self(),
+		bzip2.self(),
+		xz.self(),
 	];
 	if (os === "darwin") {
-		runtimeDeps.push(libiconv.build());
+		runtimeDeps.push(libiconv.self());
 	}
 	const spec: std.assert.PackageSpec = {
 		...std.assert.defaultSpec(metadata),
 		libraries: std.assert.allLibraries(["archive"], { runtimeDeps }),
 	};
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

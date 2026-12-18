@@ -2,7 +2,7 @@ import * as std from "std" with { source: "./std" };
 import * as cmake from "cmake" with { source: "./cmake" };
 
 export const metadata = {
-	builds: { exports: ["default", "build"] },
+	builds: { exports: ["default", "self"] },
 	homepage: "https://xiph.org/ogg",
 	name: "ogg",
 	version: "1.3.6",
@@ -29,7 +29,7 @@ export function source() {
 
 export type Arg = cmake.BuildArg;
 
-export function build(...args: tg.Args<Arg>) {
+export function self(...args: tg.Args<Arg>) {
 	return cmake.build(
 		{
 			source: source(),
@@ -38,15 +38,15 @@ export function build(...args: tg.Args<Arg>) {
 	);
 }
 
-export function env() {
+export function pkgConfig(...args: tg.Args<Arg>) {
 	return std.env.arg({
-		PKG_CONFIG_PATH: tg.Mutation.suffix(tg`${build()}/lib/pkgconfig`, ":"),
+		PKG_CONFIG_PATH: tg.Mutation.suffix(tg`${self(...args)}/lib/pkgconfig`, ":"),
 	});
 }
 
-export default build;
+export default self;
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(build, spec);
+	return await std.assert.pkg(self, spec);
 }

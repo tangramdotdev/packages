@@ -21,7 +21,7 @@ export async function install(
 		: std.env.compose(
 				rust.env({ proxy: false }),
 				pythonArtifact,
-				libffi.build(),
+				libffi.self(),
 				{
 					SSL_CERT_FILE: certFile,
 					CARGO_HTTP_CAINFO: certFile,
