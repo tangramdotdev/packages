@@ -103,6 +103,9 @@ export type Arg = std.autotools.Arg &
 		 */
 		requirements?: requirements.Arg;
 
+		/** Additional tools used only to install the requirements. */
+		requirementsEnv?: std.env.Arg;
+
 		/** The Python version to build. Defaults to the latest version. */
 		pythonVersion?: keyof typeof versions;
 
@@ -122,6 +125,7 @@ export async function self(...args: tg.Args<Arg>) {
 		map: (arg) => arg,
 		reduce: {
 			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+			requirementsEnv: (a, b) => std.env.compose(a ?? null, b ?? null),
 		},
 	});
 	const {
@@ -188,11 +192,18 @@ export async function self(...args: tg.Args<Arg>) {
 	);
 
 	const output = await std.autotools.build(arg);
+	const installOptions = {
+		...arg,
+		env: std.env.compose(
+			customOptions.requirementsEnv ?? null,
+			arg.env ?? null,
+		),
+	};
 	if (arg.bootstrap) {
 		if (!requirementsArg) return output;
 		return tg.directory(
 			output,
-			requirements.install(output, requirementsArg, arg),
+			requirements.install(output, requirementsArg, installOptions),
 		);
 	}
 
@@ -254,7 +265,7 @@ export async function self(...args: tg.Args<Arg>) {
 	});
 
 	if (requirementsArg) {
-		const deps = requirements.install(python, requirementsArg, arg);
+		const deps = requirements.install(python, requirementsArg, installOptions);
 		return tg.directory(python, deps);
 	}
 
@@ -507,7 +518,10 @@ async function buildProject(arg: BuildArg) {
 	if (bootstrap && pythonArg?.requirements) {
 		baseEnv = await tg.directory(
 			baseEnv,
-			requirements.install(runtime, pythonArg.requirements, options),
+			requirements.install(runtime, pythonArg.requirements, {
+				...options,
+				env: std.env.compose(pythonArg.requirementsEnv ?? null, options.env),
+			}),
 		);
 	}
 
