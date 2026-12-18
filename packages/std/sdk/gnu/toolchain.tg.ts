@@ -9,6 +9,17 @@ import kernelHeaders from "../kernel_headers.tg.ts";
 import { constructSysroot } from "../libc.tg.ts";
 import * as proxy from "../proxy.tg.ts";
 
+// Bootstrap builds supply their own tools and compiler flags. Keep these flags out of the sysroot and host library builds.
+function compilerEnv(
+	host: string,
+	env: tg.Unresolved<std.env.Arg>,
+	fortifySource = false,
+) {
+	const flags: tg.Args<std.env.Arg> = [];
+	std.cc.flags({ host, opt: "3", fortifySource }, flags);
+	return std.env.compose(...flags, env);
+}
+
 export type ToolchainArg = {
 	build?: string;
 	env?: std.env.Arg;
@@ -154,8 +165,8 @@ export async function canadianCross(arg?: CanadianCrossArg) {
 	// Create a native toolchain (host to host).
 	const nativeBinutils = await binutils({
 		fortifySource: false,
-		sdk: "none",
-		env: stage1HostSdk,
+		bootstrap: true,
+		env: compilerEnv(host, stage1HostSdk),
 		build: host,
 		host,
 		target,
@@ -164,11 +175,11 @@ export async function canadianCross(arg?: CanadianCrossArg) {
 	// Build a fully native GCC toolchain.
 	const nativeGcc = await tg
 		.build(gcc.build, {
-			sdk: "none",
+			bootstrap: true,
 			build: host,
 			bundledSources: true, // Build gmp/isl/mpfr/mpc inline
 			crossNative: true, // Include workaround for configuring target libraries with an unproxied compiler.
-			env: std.env.arg(stage1HostSdk),
+			env: compilerEnv(host, stage1HostSdk),
 			host,
 			sysroot,
 			target,
@@ -305,12 +316,15 @@ export async function crossToolchain(arg: CrossToolchainArg) {
 	);
 
 	const targetBinutils = binutils({
-		sdk: "none",
+		bootstrap: true,
 		build: buildTriple,
-		env: std.env.compose(
-			initialEnv_ ?? null,
-			buildToolchain ?? null,
-			hostLibraries,
+		env: compilerEnv(
+			host,
+			std.env.compose(
+				initialEnv_ ?? null,
+				buildToolchain ?? null,
+				hostLibraries,
+			),
 		),
 		host,
 		target,
@@ -339,9 +353,13 @@ export async function crossToolchain(arg: CrossToolchainArg) {
 	// Produce a toolchain containing the sysroot and a cross-compiler.
 	const crossGcc = await tg
 		.build(gcc.build, {
-			sdk: "none",
+			bootstrap: true,
 			build: buildTriple,
-			env: buildEnv,
+			env: compilerEnv(
+				host,
+				buildEnv,
+				variant !== "stage2_full" && host === target,
+			),
 			host,
 			...std.args.optional("sdk", sdk),
 			sysroot,
@@ -387,9 +405,9 @@ export async function buildSysroot(arg: BuildSysrootArg) {
 	const targetBinutils =
 		targetBinutils_ ??
 		(await binutils({
-			sdk: "none",
+			bootstrap: true,
 			build: buildTriple,
-			env: buildEnv,
+			env: compilerEnv(host, buildEnv),
 			host,
 			...std.args.optional("sdk", sdk),
 			target,
@@ -414,9 +432,9 @@ export async function buildSysroot(arg: BuildSysrootArg) {
 	// Produce the initial gcc required to build the standard C library.
 	const initialGccDir = await tg
 		.build(gcc.build, {
-			sdk: "none",
+			bootstrap: true,
 			build: buildTriple,
-			env: buildEnv,
+			env: compilerEnv(buildTriple, buildEnv, buildTriple === target),
 			host: buildTriple,
 			...std.args.optional("sdk", sdk),
 			sysroot,
@@ -460,6 +478,33 @@ export async function extractSysrootMusl() {
 		std.triple.create(detectedHost, { environment: "musl" }),
 	);
 	return await extractSysroot(triple);
+}
+
+/** Check the flags given to bootstrap GCC and binutils without building either toolchain. */
+export async function testCompilerEnv() {
+	for (const host of [
+		"x86_64-unknown-linux-gnu",
+		"aarch64-unknown-linux-gnu",
+	]) {
+		const env = await compilerEnv(host, null);
+		const expected = await std.env.compose(
+			std.cc.env({
+				host,
+				sdk: "none",
+				opt: "3",
+				fortifySource: false,
+			}),
+		);
+		for (const key of ["CFLAGS", "CXXFLAGS", "LDFLAGS"]) {
+			const actual = await std.env.getKey({ env, key });
+			const standard = await std.env.getKey({ env: expected, key });
+			tg.assert(
+				actual.components.join("") === standard.components.join(""),
+				`the bootstrap ${key} for ${host} must match the standard compiler flags`,
+			);
+		}
+	}
+	return true;
 }
 
 export async function testCanadianCross() {

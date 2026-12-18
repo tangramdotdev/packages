@@ -295,7 +295,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 	// The build runs on the `build` machine.
 	return await std.phases
 		.run({
-			bootstrap: true,
+			utils: "bootstrap",
 			checksum: checksum ?? null,
 			debug,
 			env,

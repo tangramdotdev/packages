@@ -61,7 +61,10 @@ fn artifact_reference_pattern(executable: &Path) -> tg::Result<regex::Regex> {
 		.skip(1)
 		.map(|path| path.join(".tangram"))
 		.chain(installations)
-		.chain([PathBuf::from("/opt/tangram")]);
+		.chain([
+			PathBuf::from("/opt/tangram"),
+			PathBuf::from("/var/lib/tangram"),
+		]);
 	let prefixes = roots
 		.map(|path| regex::escape(&path.to_string_lossy()))
 		.collect::<Vec<_>>()

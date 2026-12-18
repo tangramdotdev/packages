@@ -142,7 +142,7 @@ export async function build(unresolved: tg.Unresolved<BuildArg>) {
 
 	let bin = std.phases
 		.run({
-			bootstrap: true,
+			utils: "bootstrap",
 			env: std.env.compose(...env),
 			phases: { build: buildPhase },
 			host: system,

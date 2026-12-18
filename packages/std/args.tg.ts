@@ -1,7 +1,15 @@
 import * as std from "./tangram.ts";
 
+/** Execution and tool selection are independent. A host run requires a caller with host access. */
+export type Execution = {
+	/** Use only the tools and dependencies supplied by the caller. */
+	bootstrap?: boolean | null;
+	/** Run in an isolated sandbox by default. */
+	sandbox?: boolean | null;
+};
+
 /** Base argument type for packages to extend. Add build-system-specific options (autotools, cmake, cargo, etc.) and package-specific dependencies by intersection. An absent field contributes nothing when arguments merge, and a null field clears whatever an earlier argument set. To forward a field that may be absent, use `std.args.optional`. */
-export type BasePackageArg = {
+export type BasePackageArg = Execution & {
 	build?: string | null;
 	dependencies?: DependencyArgs | null;
 	env?: std.env.Arg | null;
@@ -23,115 +31,16 @@ export type DependencyArg<T extends BasePackageArg> =
 	| Omit<T, "build" | "host">
 	| true;
 
-/** A dependency override. `false` disables the dependency, `true` builds it with the defaults, a directory replaces its build with an artifact the caller supplies, and an object supplies arguments for its build. */
+/** A dependency override. `"host"` enables discovery in the caller's environment. `false` disables the dependency, `true` builds it with the defaults, a directory replaces its build with an artifact the caller supplies, and an object supplies arguments for its build. */
 export type OptionalDependencyArg<T extends BasePackageArg> =
 	| Omit<T, "build" | "host">
 	| boolean
+	| "host"
 	| tg.Directory;
 
 export type DependencyArgs = {
 	[key: string]: OptionalDependencyArg<PackageArg>;
 };
-
-type Input<T extends tg.Value, O extends { [key: string]: tg.Value }> = {
-	args: tg.Args<T>;
-	map: (
-		arg: tg.ValueOrMaybeMutationMap<T>,
-	) => tg.MaybePromise<tg.MaybeMutationMap<O>>;
-	reduce: {
-		[K in keyof O]?:
-			| tg.Mutation.Kind
-			| ((a: O[K] | undefined, b: O[K]) => tg.MaybePromise<O[K]>);
-	};
-};
-
-/** Reduce a list of arguments into a single object. Matches `tg.Args.apply`, except that every key of `reduce` is optional. Delete this in favor of `tg.Args.apply` once the `host` branch lands. */
-export async function apply<
-	T extends tg.Value,
-	O extends { [key: string]: tg.Value },
->(input: Input<T, O>): Promise<O> {
-	let { args, map, reduce } = input;
-	let resolved = (await Promise.all(args.map(tg.resolve))) as Array<
-		tg.ValueOrMaybeMutationMap<T>
-	>;
-	let output: { [key: string]: tg.Value } = {};
-	for (let arg of resolved) {
-		let object = await map(arg);
-		for (let [key, value] of Object.entries(object)) {
-			if (value === undefined) {
-				continue;
-			} else if (value === null) {
-				output[key] = null;
-			} else if (value instanceof tg.Mutation) {
-				applyMutation(output, key, await value.apply(output[key]));
-			} else if (reduce[key] !== undefined) {
-				if (typeof reduce[key] === "string") {
-					let mutation: tg.Mutation;
-					switch (reduce[key]) {
-						case "set":
-							mutation = await tg.Mutation.set(value);
-							break;
-						case "unset":
-							mutation = tg.Mutation.unset();
-							break;
-						case "set_if_unset":
-							mutation = await tg.Mutation.setIfUnset(value);
-							break;
-						case "prepend":
-							mutation = await tg.Mutation.prepend(value);
-							break;
-						case "append":
-							mutation = await tg.Mutation.append(value);
-							break;
-						case "prefix":
-							tg.assert(
-								value instanceof tg.Template ||
-									tg.Artifact.is(value) ||
-									typeof value === "string",
-							);
-							mutation = await tg.Mutation.prefix(value);
-							break;
-						case "suffix":
-							tg.assert(
-								value instanceof tg.Template ||
-									tg.Artifact.is(value) ||
-									typeof value === "string",
-							);
-							mutation = await tg.Mutation.suffix(value);
-							break;
-						case "merge":
-							mutation = await tg.Mutation.merge(value);
-							break;
-						default:
-							return tg.unreachable(`unknown mutation kind "${reduce[key]}"`);
-					}
-					applyMutation(output, key, await mutation.apply(output[key]));
-				} else {
-					output[key] = await reduce[key](
-						output[key] as O[typeof key] | undefined,
-						value,
-					);
-				}
-			} else {
-				output[key] = value;
-			}
-		}
-	}
-	return output as O;
-}
-
-/** Store the result of a mutation, treating an undefined result as removing the key. */
-function applyMutation(
-	output: { [key: string]: tg.Value },
-	key: string,
-	value: tg.Value | undefined,
-) {
-	if (value === undefined) {
-		delete output[key];
-	} else {
-		output[key] = value;
-	}
-}
 
 /** Produce an object carrying `key` when `value` is present, and an empty one otherwise. Spread it into an argument literal to forward a field the caller may not have. A null is dropped alongside `undefined`, as a fresh argument carries nothing for a null to clear. */
 export function optional<K extends string, V>(

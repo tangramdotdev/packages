@@ -622,7 +622,7 @@ export async function build(unresolved: tg.Unresolved<BuildArg>) {
 	// Build, optionally test, and install all the crates.
 	const crates = await std.phases
 		.run({
-			bootstrap: true,
+			utils: "bootstrap",
 			cpu: { min: 4 },
 			env: std.env.compose(...env),
 			phases,
@@ -664,7 +664,7 @@ async function mimalloc(arg: MimallocArg): Promise<tg.File> {
 	const source = await mimallocSource();
 	return await std.phases
 		.run({
-			bootstrap: true,
+			utils: "bootstrap",
 			env: arg.env,
 			phases: {
 				build: tg`cc -O2 -DNDEBUG -DMI_MALLOC_OVERRIDE -fPIC -ftls-model=initial-exec -shared -I${source}/include ${source}/src/static.c -o ${tg.output}`,

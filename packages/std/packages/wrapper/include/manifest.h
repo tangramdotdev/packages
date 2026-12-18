@@ -89,7 +89,6 @@ TG_VISIBILITY String render_object (Cx* cx, JsonValue* value);
 #ifdef TG_IMPLEMENTATION
 #define STORE_DIR "/.tangram/store"
 #define STORE_DIR_LEN 15
-#define OPT_STORE_DIR "/opt/tangram/store"
 
 #define ARTIFACT_ID_LEN 58
 #define ARTIFACT_ID_PREFIX_LEN 6
@@ -121,7 +120,7 @@ TG_VISIBILITY bool starts_with_artifact_id (String path) {
 TG_VISIBILITY String find_store_dir_of_executable (
 	Arena*			arena,
 	String			executable,
-	const char* const*	defaults,
+	const char*		defaults,
 	size_t			num_defaults
 ) {
 	struct stat statbuf;
@@ -144,10 +143,12 @@ TG_VISIBILITY String find_store_dir_of_executable (
 
 	// Use the first default store directory that exists.
 	for (size_t n = 0; n < num_defaults; n++) {
-		if (stat(defaults[n], &statbuf) == 0) {
-			String path = { .ptr = (uint8_t*)defaults[n], .len = tg_strlen(defaults[n]) };
+		size_t len = tg_strlen(defaults);
+		if (stat(defaults, &statbuf) == 0) {
+			String path = { .ptr = (uint8_t*)defaults, .len = len };
 			return path;
 		}
+		defaults += len + 1;
 	}
 
 	// Walk the ancestors of the executable to find a bundled store.
@@ -168,8 +169,9 @@ TG_VISIBILITY String find_store_dir_of_executable (
 
 TG_VISIBILITY void find_store_dir (Arena* arena, String* path) {
 	String executable = executable_path(arena);
-	const char* defaults[2] = { STORE_DIR, OPT_STORE_DIR };
-	*path = find_store_dir_of_executable(arena, executable, defaults, 2);
+	// Store the paths inline because the static Linux wrapper cannot relocate a table of pointers.
+	const char* defaults = STORE_DIR "\0/opt/tangram/store\0/var/lib/tangram/store";
+	*path = find_store_dir_of_executable(arena, executable, defaults, 3);
 	ABORT_IF(!path->ptr, "failed to find the store directory");
 }
 
@@ -718,12 +720,10 @@ TG_VISIBILITY void render_template (Cx* cx, JsonValue* template, String* rendere
 	ABORT_IF(!components, "expected components");
 	ABORT_IF(components->kind != JSON_ARRAY, "expected an array");
 
-	// Render components.
-	size_t capacity = 2048;
-	rendered->ptr = (uint8_t*)alloc(cx->arena, capacity, 1);
-	rendered->len = 0;
-
+	// An artifact contributes the store directory, a slash and its identifier.
 	JsonArray* array = &components->value._array;
+	String* parts = ALLOC_N(cx->arena, 3 * json_array_len(array), String);
+	size_t count = 0;
 	while (array) {
 		if (array->value) {
 			ABORT_IF(array->value->kind != JSON_OBJECT, "expected an object");
@@ -734,18 +734,17 @@ TG_VISIBILITY void render_template (Cx* cx, JsonValue* template, String* rendere
 			ABORT_IF(!value, "missing value");
 			ABORT_IF(kind->kind != JSON_STRING, "expected a string");
 			ABORT_IF(value->kind != JSON_STRING, "expected a string");
-			if (cstreq(kind->value._string, "string")) {
-				append_to_string(rendered, &value->value._string, capacity);
-			} else if (cstreq(kind->value._string, "artifact")) {
-				append_to_string(rendered, &cx->store_dir, capacity);
-				append_ch_to_string(rendered, '/', capacity);
-				append_to_string(rendered, &value->value._string, capacity);
-			} else {
+			if (cstreq(kind->value._string, "artifact")) {
+				parts[count++] = cx->store_dir;
+				parts[count++] = STRING_LITERAL("/");
+			} else if (!cstreq(kind->value._string, "string")) {
 				ABORT("unknown template component kind");
 			}
+			parts[count++] = value->value._string;
 		}
 		array = array->next;
 	}
+	*rendered = join(cx->arena, (String){0}, parts, count);
 }
 
 TG_VISIBILITY void render_content_executable (Cx* cx, JsonValue* template) {
@@ -863,6 +862,5 @@ TG_VISIBILITY String render_value (Cx* cx, JsonValue* value) {
 }
 #undef STORE_DIR
 #undef STORE_DIR_LEN
-#undef OPT_STORE_DIR
 #undef PATH_MAX
 #endif

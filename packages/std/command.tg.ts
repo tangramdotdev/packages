@@ -64,7 +64,7 @@ export type ShUtils = "std" | "bootstrap" | "shell" | "none";
 
 /** Options for std's shell. Each was previously a method on the process builder. */
 export type ShArg = {
-	/** Use raw `/bin/sh` rather than the std bash. Implies `pipefail: false`, and defaults `utils` to `"bootstrap"`. */
+	/** Use raw `/bin/sh` rather than the std bash. Implies `pipefail: false`, and defaults `utils` to `"none"`. */
 	bootstrap?: boolean;
 	/** Start in `$TMPDIR/work`, or in a fresh temporary directory if another process created it, so `$(pwd)` is not "/". Defaults to `true`. */
 	cd?: boolean;
@@ -74,7 +74,7 @@ export type ShArg = {
 	exitOnErr?: boolean;
 	/** The `-o pipefail` shell flag. Defaults to `true`, or to `false` under `bootstrap`, since dash lacks it. */
 	pipefail?: boolean;
-	/** Which utils to place on `PATH`. Defaults to `"bootstrap"` under `bootstrap`, otherwise `"std"`. */
+	/** Which utils to place on `PATH`. Defaults to `"none"` under `bootstrap`, otherwise `"std"`. */
 	utils?: ShUtils;
 };
 
@@ -114,7 +114,7 @@ const shArg = async (
 		disallowUnset = true,
 		exitOnErr = true,
 		pipefail = !bootstrap,
-		utils = bootstrap ? "bootstrap" : "std",
+		utils = bootstrap ? "none" : "std",
 	} = arg;
 	const host = std.triple.host();
 	const flags: Array<string> = [];
@@ -155,7 +155,7 @@ const shArg = async (
 };
 
 /** std's bootstrap shell: raw `/bin/sh` with the bootstrap utils and no pipefail. */
-export const shBootstrap = sh({ bootstrap: true });
+export const shBootstrap = sh({ bootstrap: true, utils: "bootstrap" });
 
 /** Run the tagged-template form under std's shell, which carries the std env, `SOURCE_DATE_EPOCH`, and on Darwin `ZERO_AR_DATE`. Every other form passes through to tg untouched, so a bootstrap build never evaluates `stdEnv`. */
 export const stdArgs = (args: Array<any>): Array<any> =>

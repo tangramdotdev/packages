@@ -307,7 +307,9 @@ export async function runnableBin(arg: RunnableBinArg) {
 		...testArgs,
 	)} > ${tg.output} 2>&1${exitSuffix}`;
 
-	const stdout = await $(std.sh({ bootstrap: true, exitOnErr })`${executable}`)
+	const stdout = await $(
+		std.sh({ bootstrap: true, utils: "bootstrap", exitOnErr })`${executable}`,
+	)
 		.env(arg.env ?? {})
 		.host(arg.host)
 		.then(tg.File.expect)

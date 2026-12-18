@@ -139,31 +139,32 @@ export function flags(arg: FlagsArg, envs: tg.Args<std.env.Arg>): void {
 }
 
 /** Arguments for complete C/C++ environment setup. */
-export type EnvArg = FlagsArg & {
-	/** The machine performing the compilation. */
-	build?: string;
+export type EnvArg = Pick<std.args.Execution, "bootstrap"> &
+	FlagsArg & {
+		/** The machine performing the compilation. */
+		build?: string;
 
-	/** Should the development environment include `texinfo`, `help2man`, `autoconf` and `automake`? Default: false. */
-	developmentTools?: boolean;
+		/** Should the development environment include `texinfo`, `help2man`, `autoconf` and `automake`? Default: false. */
+		developmentTools?: boolean;
 
-	/** Should the build environment include `m4`, `bison`, `perl`, and `gettext`? Default: true. */
-	extended?: boolean;
+		/** Should the build environment include `m4`, `bison`, `perl`, and `gettext`? Default: true. */
+		extended?: boolean;
 
-	/** Should the build environment include pkg-config? Default: true. */
-	pkgConfig?: boolean;
+		/** Should the build environment include pkg-config? Default: true. */
+		pkgConfig?: boolean;
 
-	/** Granular control over the individual build tools. A `preset` given here replaces the preset implied by `pkgConfig`, `extended`, and `developmentTools`, and the individual tool flags then override that preset. */
-	buildTools?: BuildToolsOverrides;
+		/** Granular control over the individual build tools. A `preset` given here replaces the preset implied by `pkgConfig`, `extended`, and `developmentTools`, and the individual tool flags then override that preset. */
+		buildTools?: BuildToolsOverrides;
 
-	/** Arguments for the SDK, or `"none"` to add no toolchain, build tools, or standard utilities, in which case the caller must provide everything the build needs. Default: the default SDK for the build machine. */
-	sdk?: std.sdk.Arg;
+		/** Arguments for the SDK, or `"none"` to add no toolchain, build tools, or standard utilities, in which case the caller must provide everything the build needs. Default: the default SDK for the build machine. */
+		sdk?: std.sdk.Arg;
 
-	/** Link native executables for export with system runtime libraries. Wrappers are retained until the build helper exports the installed executables. */
-	unwrapped?: boolean | std.sdk.UnwrappedArg;
+		/** Link native executables for export with system runtime libraries. Wrappers are retained until the build helper exports the installed executables. */
+		unwrapped?: boolean | std.sdk.UnwrappedArg;
 
-	/** Any environment to merge with lower precedence than the C/C++ flags. */
-	env?: std.env.Arg;
-};
+		/** Any environment to merge with lower precedence than the C/C++ flags. */
+		env?: std.env.Arg;
+	};
 
 /** The arguments that determine which build tools an environment receives. */
 export type BuildToolsSelectionArg = {
@@ -249,6 +250,7 @@ export function selectBuildTools(
  * - User-provided environment (highest precedence)
  */
 export async function env(arg: EnvArg): Promise<std.env.Arg> {
+	if (arg.bootstrap) return std.env.compose(arg.env ?? null);
 	const {
 		build: build_,
 		buildTools: buildToolsArg,
