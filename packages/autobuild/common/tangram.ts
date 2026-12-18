@@ -7,12 +7,10 @@ export const metadata = {
 };
 
 export type Arg = std.args.Execution & {
-	/** Link bin/run to this executable in the bin directory. */
-	run?: string;
-
 	build?: string;
 	env?: std.env.Arg;
 	host?: string;
+	run?: string;
 	source: tg.Directory;
 };
 

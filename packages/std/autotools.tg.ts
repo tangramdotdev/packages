@@ -1,9 +1,6 @@
 import * as std from "./tangram.ts";
 
 export type Arg = std.args.Execution & {
-	/** Link bin/run to this executable in the bin directory. */
-	run?: string;
-
 	/** The machine performing the compilation. */
 	build?: string | null;
 
@@ -102,6 +99,7 @@ export type Arg = std.args.Execution & {
 
 	/** Should we remove all Libtool archives from the output directory? The presence of these files can cause downstream builds to depend on absolute paths which may no longer be valid, and can interfere with cross-compilation. Tangram uses other methods for library resolution, rendering these files unnecessary, and in some cases detrimental. Default: true. */
 	removeLibtoolArchives?: boolean;
+	run?: string;
 
 	/** Arguments for the SDK. Pass `"none"` to add no toolchain, build tools, or standard utilities, in which case `env` must provide everything the build needs. A null clears any arguments merged from earlier args and falls back to the default SDK. */
 	sdk?: std.sdk.Arg | null;

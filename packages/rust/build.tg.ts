@@ -5,9 +5,6 @@ import { rustTriple, toolchain, type ToolchainArg } from "./tangram.ts";
 
 export type Arg = { build?: string } & ToolchainArg &
 	std.args.Execution & {
-		/** Link bin/run to this executable in the bin directory. */
-		run?: string;
-
 		/** The name of the crate. If not provided ,the ID of the source directory will be used. */
 		crateName?: string;
 
@@ -35,6 +32,7 @@ export type Arg = { build?: string } & ToolchainArg &
 
 		/** Whether to enable Link Time Optimization */
 		lto?: boolean | "thin" | "fat";
+		run?: string;
 
 		/** Additional flags to pass to rustc */
 		rustcFlags?: Array<string>;

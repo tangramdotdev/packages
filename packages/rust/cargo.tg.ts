@@ -19,9 +19,6 @@ export type Arg = ToolchainArg &
 	std.args.Execution &
 	Pick<std.phases.RunArg, "checksum" | "debug" | "memory" | "processName"> &
 	warm.Arg & {
-		/** Link bin/run to this executable in the bin directory. */
-		run?: string;
-
 		/** A directory supplies a snapshot. A path selects a live workspace. */
 		source?: tg.Directory | string;
 		build?: string;
@@ -38,6 +35,7 @@ export type Arg = ToolchainArg &
 		trackedEnv?: string[];
 		deps?: std.deps.ConfigArg;
 		dependencies?: std.args.DependencyArgs;
+		run?: string;
 		subtreeEnv?: std.env.Arg;
 		subtreeSdk?: std.sdk.Arg;
 		pkgConfig?: boolean;

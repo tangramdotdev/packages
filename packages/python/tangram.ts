@@ -394,9 +394,6 @@ export async function wrapVenv(
 }
 
 export type BuildArg = std.args.Execution & {
-	/** Link bin/run to this executable in the bin directory. */
-	run?: string;
-
 	/** The machine this package will build on. */
 	build?: string;
 
@@ -408,6 +405,7 @@ export type BuildArg = std.args.Execution & {
 
 	/** An optional pyproject.toml. */
 	pyprojectToml?: tg.File;
+	run?: string;
 
 	/** The source directory. */
 	source: tg.Directory;

@@ -174,9 +174,6 @@ export type BuildArg = Omit<std.args.BasePackageArg, "source" | "phases"> &
 		std.phases.RunArg,
 		"checksum" | "debug" | "network" | "order" | "processName"
 	> & {
-		/** Link bin/run to this executable in the bin directory. */
-		run?: string;
-
 		/** Use a separate build directory, named `build` by default. */
 		buildDir?: string;
 		deps?: std.deps.ConfigArg | null;
@@ -186,6 +183,7 @@ export type BuildArg = Omit<std.args.BasePackageArg, "source" | "phases"> &
 		pkgConfig?: boolean;
 		/** Install into the output directory unless a prefix is provided. */
 		prefixPath?: tg.Template.Arg;
+		run?: string;
 		source?: tg.Directory | tg.Template | null;
 	};
 

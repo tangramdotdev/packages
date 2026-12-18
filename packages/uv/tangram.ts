@@ -76,10 +76,8 @@ const releases: { [key: string]: { checksum: tg.Checksum; triple: string } } = {
 };
 
 export type Arg = std.args.Execution & {
-	/** Link bin/run to this executable in the bin directory. */
-	run?: string;
-
 	dependencies?: std.args.DependencyArgs;
+	run?: string;
 	/** The dependency groups that provide the build backends of the project and of any source distributions. They are made available to builds but are not installed. Default: `["build"]` if the project defines that group. */
 	buildGroups?: Array<string>;
 

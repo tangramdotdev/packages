@@ -1,6 +1,5 @@
 import * as std from "./tangram.ts";
 
-/** Add a relative link to the selected executable after packaging the output. */
 export async function withRun(
 	directory: tg.Unresolved<tg.Directory>,
 	run?: string,

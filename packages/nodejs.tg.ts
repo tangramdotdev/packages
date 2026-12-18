@@ -136,10 +136,8 @@ type PackageJson = {
 export default self;
 
 export type Arg = std.args.Execution & {
-	/** Link bin/run to this executable in the bin directory. */
-	run?: string;
-
 	dependencies?: std.args.DependencyArgs;
+	run?: string;
 	/** The machine performing the compilation. */
 	build?: string;
 

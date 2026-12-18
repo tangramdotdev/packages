@@ -66,10 +66,8 @@ export function env(arg?: Arg) {
 }
 
 export type BuildArgs = std.args.Execution & {
-	/** Link bin/run to this executable in the bin directory. */
-	run?: string;
-
 	env?: std.env.Arg;
+	run?: string;
 	/** The source directory to build. */
 	source: tg.Directory;
 

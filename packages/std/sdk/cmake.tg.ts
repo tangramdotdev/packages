@@ -101,9 +101,6 @@ export async function cmake(...args: tg.Args<Arg>) {
 export default cmake;
 
 export type BuildArg = std.args.Execution & {
-	/** Link bin/run to this executable in the bin directory. */
-	run?: string;
-
 	/** Path to use for the build directory. Default: "build". */
 	buildDir?: string;
 
@@ -172,6 +169,7 @@ export type BuildArg = std.args.Execution & {
 
 	/** The filepath to use as the installation prefix. Usually the default is what you want here. */
 	prefixPath?: tg.Template.Arg;
+	run?: string;
 
 	/** Arguments to use for the SDK. */
 	sdk?: std.sdk.Arg;
