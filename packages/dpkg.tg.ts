@@ -150,6 +150,7 @@ export async function testPackage() {
 	return await $`
 		set -eu
 		mkdir -p package/DEBIAN package/usr/bin
+		chmod 755 package/DEBIAN
 		printf '#!/bin/sh\necho hello\n' > package/usr/bin/hello
 		chmod 755 package/usr/bin/hello
 		printf 'Package: hello\nVersion: 1.0.0\nArchitecture: amd64\nMaintainer: Tangram <support@tangram.dev>\nDescription: A test package.\n' > package/DEBIAN/control
