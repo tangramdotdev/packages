@@ -149,36 +149,35 @@ async function configure(options_: tg.Unresolved<ToolchainArg> = {}) {
 	const linker = await linkerEnvironment(host, target, sdk, arg.unwrapped);
 	const env = await std.env.arg(...sdks, rust, linker);
 
-	// Bind static tool paths once. Only a proxied or unwrapped cross build needs to inspect Cargo's invocation.
+	// Bind Cargo's tools and defaults once. Only the proxy and unwrapped cross builds need the shell.
 	const proxy = arg.proxy === false ? undefined : await proxy_.proxy();
-	const direct = await linkerFeaturesWrapper(host, target, false);
+	const direct = await directLinkerWrapper(host, target);
 	const crossTarget = arg.unwrapped && cross ? target : "";
-	let cargo: tg.File;
-	if (!proxy && !crossTarget) {
-		if (direct) env.RUSTC_WRAPPER = await tg.Mutation.setIfUnset(direct);
-		cargo = await std.wrap(rust.get("bin/cargo").then(tg.File.expect), { env });
-	} else {
-		const proxyExe = proxy ? await tg`${proxy}/bin/tgrustc` : "";
-		const wrapper = proxy && (await linkerFeaturesWrapper(host, target, true));
-		if (proxy) {
-			env.TGRUSTC_SANDBOX_SDK = sdk;
-			env.TGRUSTC_SANDBOX_TOOLCHAIN = rust;
-			env.SOURCE_DATE_EPOCH = await tg.Mutation.setIfUnset("946684800");
-			if (wrapper) env.TANGRAM_CARGO_RUSTC_PROXY = proxyExe;
-		}
-		cargo = await std.wrap(std.wrap.defaultShell({ includeUtils: false }), {
-			args: [
-				cargoScript,
-				tg`${rust}/bin/cargo`,
-				proxyExe,
-				wrapper ?? proxyExe,
-				direct ?? "",
-				Object.keys(env).join(" "),
-				crossTarget,
-			],
-			env,
-		});
+	if (proxy) {
+		env.SOURCE_DATE_EPOCH = await tg.Mutation.setIfUnset("946684800");
+		env.TGRUSTC_SANDBOX_SDK = sdk;
+		env.TGRUSTC_SANDBOX_TOOLCHAIN = rust;
+		env.TGRUSTC_HOST_CARGO = await tg.Mutation.setIfUnset("1");
+		env.TGRUSTC_BUILD_ENV = await tg.Mutation.prefix(
+			Object.keys(env).join(" "),
+			" ",
+		);
+	} else if (direct) {
+		env.RUSTC_WRAPPER = await tg.Mutation.setIfUnset(direct);
 	}
+	const cargo =
+		proxy || crossTarget
+			? std.wrap(std.wrap.defaultShell({ includeUtils: false }), {
+					args: [
+						cargoScript,
+						tg`${rust}/bin/cargo`,
+						proxy ? tg`${proxy}/bin/tgrustc` : "",
+						direct ?? "",
+						crossTarget,
+					],
+					env,
+				})
+			: std.wrap(rust.get("bin/cargo").then(tg.File.expect), { env });
 
 	// Give plain rustc the SDK linker without changing the compiler Cargo passes to its wrappers.
 	const rustc = linux ? await wrapRustc(rust, sdks, host, target) : undefined;
@@ -189,6 +188,19 @@ async function configure(options_: tg.Unresolved<ToolchainArg> = {}) {
 		}),
 		sdks,
 	};
+}
+
+/** Read the target for direct invocations of rustc, including Cargo with the proxy disabled. */
+function rustcTarget(host: string) {
+	return `target=${host}
+previous=
+for arg in "$@"; do
+	case "$arg" in
+		--target=*) target="\${arg#*=}" ;;
+		*) if [ "$previous" = --target ]; then target="$arg"; fi ;;
+	esac
+	previous="$arg"
+done`;
 }
 
 /** Prepend the SDK linker for configured Linux targets so that a later linker argument takes precedence. */
@@ -208,15 +220,7 @@ async function wrapRustc(
 		args: [
 			"-c",
 			tg`
-target=${host}
-previous=
-for arg in "$@"; do
-	case "$arg" in
-		--target=*) target="\${arg#--target=}" ;;
-		*) if [ "$previous" = --target ]; then target="$arg"; fi ;;
-	esac
-	previous="$arg"
-done
+${rustcTarget(host)}
 case "$target" in
 	${host}) export TANGRAM_RUSTC_LINKER=gcc ;;
 	${cross}
@@ -317,32 +321,24 @@ async function linkerEnvironment(
 	return defaults;
 }
 
-function linkerFeaturesWrapper(
-	rustHost: string,
-	target: string,
-	proxy: boolean,
-) {
-	// Only x86_64 GNU/Linux accepts the flag that disables the self-contained lld.
-	if (std.triple.os(rustHost) !== "linux") return undefined;
-	const usesLld = (triple: string) =>
-		std.triple.arch(triple) === "x86_64" &&
-		std.triple.os(triple) === "linux" &&
-		std.triple.environment(triple) !== "musl";
-	const hostLld = usesLld(rustHost);
-	const targetLld = usesLld(target);
-	if (!hostLld && !targetLld) return undefined;
-	const linkerFeatures = "-C linker-features=-lld";
-	// Preserve project rustflags and use Bash to pass through variables with hyphens in their names.
-	const shebang = "#!/usr/bin/env bash";
-	const namesTarget = `case " $* " in *" --target ${target} "*)`;
-	const exec = proxy ? 'exec "$TANGRAM_CARGO_RUSTC_PROXY" "$@"' : 'exec "$@"';
-	let script = `${shebang}\n${exec} ${linkerFeatures}\n`;
-	if (!targetLld) {
-		script = `${shebang}\n${namesTarget} ${exec} ;; esac\n${exec} ${linkerFeatures}\n`;
-	} else if (!hostLld) {
-		script = `${shebang}\n${namesTarget} ${exec} ${linkerFeatures} ;; esac\n${exec}\n`;
-	}
-	return tg.file(script, { executable: true });
+/** Keep the SDK linker when the caller disables tgrustc on x86_64 GNU/Linux. */
+function directLinkerWrapper(host: string, target: string) {
+	const gnu = "x86_64-unknown-linux-gnu";
+	if (host !== gnu && target !== gnu) return undefined;
+	// Bash preserves Cargo's environment variables with hyphens in their names.
+	return tg.file(
+		`#!/usr/bin/env bash
+${rustcTarget(host)}
+if [ "$target" = ${gnu} ]; then
+	case "$*" in
+		*linker-features=*|*linker_features=*) ;;
+		*) set -- "$@" -C linker-features=-lld ;;
+	esac
+fi
+exec "$@"
+`,
+		{ executable: true },
+	);
 }
 
 /** Create a linker script that drops the `-fuse-ld=lld` argument and runs the linker named by the environment variable. */

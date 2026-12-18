@@ -27,12 +27,6 @@ pub struct Source {
 	pub relative_out_dir: Option<(String, String)>,
 }
 
-// A directory tree under construction, whose leaves are artifacts.
-enum Node {
-	Artifact(tg::Artifact),
-	Directory(BTreeMap<String, Node>),
-}
-
 // The dependency information that rustc writes for a compilation: the files that it reads, and each environment variable that the code reads at compile time, with its value if the variable is set.
 #[derive(Debug, PartialEq)]
 pub(crate) struct DepInfo {
@@ -40,11 +34,25 @@ pub(crate) struct DepInfo {
 	files: Vec<PathBuf>,
 }
 
-// Check in the source of the crate in `crate_directory`.
-pub async fn checkin(crate_directory: &Path) -> tg::Result<Source> {
+// Scope each compilation to the files it reads. A compiler probe needs no workspace.
+pub async fn checkin(args: &Args, cwd: &Path) -> tg::Result<Source> {
+	let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+	if manifest.is_none() && args.source().is_none() {
+		let artifact: tg::Artifact = tg::Directory::builder().build().into();
+		artifact.store().await?;
+		return Ok(Source::new(artifact, cwd));
+	}
+	let directory = manifest.as_deref().unwrap_or(cwd);
+	if args.is_build_script() {
+		checkin_build_script(directory, args, cwd).await
+	} else {
+		checkin_crate(directory).await
+	}
+}
+
+async fn checkin_crate(crate_directory: &Path) -> tg::Result<Source> {
 	// Check in the crate's directory.
-	let crate_artifact =
-		tg::Artifact::with_referent(outer::checkin(crate_directory).await?.artifact);
+	let crate_artifact = outer::checkin(crate_directory).await?;
 
 	// Find the files that the crate includes from elsewhere in the Cargo source, and whether a variable holds a path into `OUT_DIR` relative to the crate's directory.
 	let source_directory = std::env::var_os("TGRUSTC_SOURCE_DIR").map(PathBuf::from);
@@ -54,40 +62,33 @@ pub async fn checkin(crate_directory: &Path) -> tg::Result<Source> {
 	};
 	let out_dir = relative_out_dir(crate_directory);
 	if files.is_empty() && out_dir.is_none() {
-		let source = Source {
-			artifact: crate_artifact,
-			directory: crate_directory.to_owned(),
-			path: None,
-			relative_out_dir: None,
-		};
-		return Ok(source);
+		return Ok(Source::new(crate_artifact, crate_directory));
 	}
 
 	// Place the crate's directory in a new root.
 	let (directory, crate_path) = placement(crate_directory, source_directory.as_deref())?;
-	let mut root = BTreeMap::new();
-	insert(&mut root, &crate_path, crate_artifact)?;
+	let mut root = tg::Directory::builder().add(&crate_path, crate_artifact).await?;
 
 	// Place each included file at its path in the Cargo source.
 	for file in files {
-		let artifact = tg::Artifact::with_referent(outer::checkin(&file).await?.artifact);
+		let artifact = outer::checkin(&file).await?;
 		let path = file
 			.strip_prefix(&directory)
 			.map_err(|_| tg::error!("expected an included file to be in the Cargo source"))?;
-		insert(&mut root, path, artifact)?;
+		root = root.add(path, artifact).await?;
 	}
 
 	// Place `OUT_DIR` beside the crate's directory, so that the path to it relative to the crate's directory is the same in every sandbox.
 	let relative_out_dir = match out_dir {
 		Some((out_dir, host)) => {
-			let artifact = tg::Artifact::with_referent(outer::checkin(&out_dir).await?.artifact);
-			insert(&mut root, Path::new(OUT_DIR_NAME), artifact)?;
+			let artifact = outer::checkin(&out_dir).await?;
+			root = root.entry(OUT_DIR_NAME, artifact);
 			let sandbox = relative_path(&crate_path, Path::new(OUT_DIR_NAME));
 			Some((host, sandbox.display().to_string()))
 		},
 		None => None,
 	};
-	let artifact = build(root);
+	let artifact: tg::Artifact = root.build().into();
 	artifact.store().await?;
 
 	let source = Source {
@@ -100,22 +101,8 @@ pub async fn checkin(crate_directory: &Path) -> tg::Result<Source> {
 	Ok(source)
 }
 
-// Create an empty source for a compilation that reads no source file and runs in `directory`, so that the directory is not checked in.
-pub async fn empty(directory: &Path) -> tg::Result<Source> {
-	let artifact = build(BTreeMap::new());
-	artifact.store().await?;
-	let source = Source {
-		artifact,
-		directory: directory.to_owned(),
-		path: None,
-		relative_out_dir: None,
-	};
-
-	Ok(source)
-}
-
-// Check in the source of a build script in `crate_directory`. When rustc's dependency information names every file that the compilation reads, the source holds only those files at their paths in the crate's directory, so that an edit to another file in the crate's directory does not change the compilation's key. Otherwise, it is the source that `checkin` returns.
-pub async fn checkin_build_script(
+// Limit a build script's inputs to the files rustc reports, falling back to the whole crate.
+async fn checkin_build_script(
 	crate_directory: &Path,
 	args: &Args,
 	cwd: &Path,
@@ -129,30 +116,23 @@ pub async fn checkin_build_script(
 		None
 	};
 	let Some(files) = files else {
-		return checkin(crate_directory).await;
+		return checkin_crate(crate_directory).await;
 	};
 
 	// Place each file at its path in the crate's directory.
 	let artifacts = future::try_join_all(files.into_iter().map(|(path, file)| async move {
-		let artifact = tg::Artifact::with_referent(outer::checkin(&file).await?.artifact);
+		let artifact = outer::checkin(&file).await?;
 		Ok::<_, tg::Error>((path, artifact))
 	}))
 	.await?;
-	let mut root = BTreeMap::new();
+	let mut root = tg::Directory::builder();
 	for (path, artifact) in artifacts {
-		insert(&mut root, &path, artifact)?;
+		root = root.add(&path, artifact).await?;
 	}
-	let artifact = build(root);
+	let artifact: tg::Artifact = root.build().into();
 	artifact.store().await?;
 
-	let source = Source {
-		artifact,
-		directory: crate_directory.to_owned(),
-		path: None,
-		relative_out_dir: None,
-	};
-
-	Ok(source)
+	Ok(Source::new(artifact, crate_directory))
 }
 
 // Check in a file of the Cargo source as the only file of a directory that stands for the Cargo source, so that the file keeps its name and files with the same contents have different paths. Return the directory and the file's path in it, or nothing if the path is not that of a file of the Cargo source.
@@ -168,8 +148,8 @@ pub async fn checkin_file(
 	let file = std::fs::canonicalize(path).map_err(
 		|source| tg::error!(!source, path = %path.display(), "failed to canonicalize the path"),
 	)?;
-	let artifact = tg::Artifact::with_referent(outer::checkin(&file).await?.artifact);
-	let directory = place(&subpath, artifact)?;
+	let artifact = outer::checkin(&file).await?;
+	let directory = place(&subpath, artifact).await?;
 	directory.store().await?;
 
 	Ok(Some((directory, subpath)))
@@ -193,6 +173,15 @@ pub fn relative_path(from: &Path, to: &Path) -> PathBuf {
 }
 
 impl Source {
+	pub fn new(artifact: tg::Artifact, directory: &Path) -> Self {
+		Self {
+			artifact,
+			directory: directory.to_owned(),
+			path: None,
+			relative_out_dir: None,
+		}
+	}
+
 	// Get the template for a path in the crate's directory in the sandbox, which has no string component for the crate's directory itself when the source is the crate's directory.
 	#[must_use]
 	pub fn crate_template(&self, suffix: &str) -> tg::Template {
@@ -522,50 +511,6 @@ fn file_path(path: &Path, source_directory: &Path) -> Option<PathBuf> {
 }
 
 // Place an artifact at a relative path in a new directory.
-fn place(path: &Path, artifact: tg::Artifact) -> tg::Result<tg::Artifact> {
-	let mut root = BTreeMap::new();
-	insert(&mut root, path, artifact)?;
-	Ok(build(root))
-}
-
-// Insert an artifact into a directory tree at a relative path.
-fn insert(
-	root: &mut BTreeMap<String, Node>,
-	path: &Path,
-	artifact: tg::Artifact,
-) -> tg::Result<()> {
-	let names = path
-		.components()
-		.map(|component| component.as_os_str().to_string_lossy().into_owned())
-		.collect::<Vec<_>>();
-	let Some((last, parents)) = names.split_last() else {
-		return Err(tg::error!("expected a non-empty path"));
-	};
-	let mut entries = root;
-	for name in parents {
-		let node = entries
-			.entry(name.clone())
-			.or_insert_with(|| Node::Directory(BTreeMap::new()));
-		let Node::Directory(children) = node else {
-			return Err(tg::error!(%name, "expected a directory in the source"));
-		};
-		entries = children;
-	}
-	entries.insert(last.clone(), Node::Artifact(artifact));
-	Ok(())
-}
-
-// Build a directory artifact from a directory tree.
-fn build(entries: BTreeMap<String, Node>) -> tg::Artifact {
-	let entries = entries
-		.into_iter()
-		.map(|(name, node)| {
-			let artifact = match node {
-				Node::Artifact(artifact) => artifact,
-				Node::Directory(children) => build(children),
-			};
-			(name, artifact)
-		})
-		.collect::<BTreeMap<_, _>>();
-	tg::Directory::with_entries(entries).into()
+async fn place(path: &Path, artifact: tg::Artifact) -> tg::Result<tg::Artifact> {
+	Ok(tg::Directory::builder().add(path, artifact).await?.build().into())
 }

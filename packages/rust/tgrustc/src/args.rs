@@ -1,16 +1,15 @@
-use std::path::Path;
-use tangram_client::prelude::*;
+use {std::path::Path, tangram_client::prelude::*};
 
 #[cfg(test)]
 mod tests;
 
 #[derive(Debug)]
 pub struct Args {
-	pub rustc: String,
-	pub out_dir: Option<String>,
 	pub crate_name: Option<String>,
 	pub extra_filename: Option<String>,
+	pub out_dir: Option<String>,
 	pub passthrough: Vec<String>,
+	pub rustc: String,
 }
 
 // Remove the codegen option that names the incremental compilation directory from rustc's arguments, in each form that rustc accepts, keeping the other arguments in order.
@@ -37,58 +36,71 @@ pub fn without_incremental(args: &[String]) -> Vec<String> {
 }
 
 impl Args {
-	pub fn parse() -> tg::Result<Self> {
-		let mut all = std::env::args().skip(1);
-		let rustc = all
+	pub fn parse(mut args: impl Iterator<Item = String>) -> tg::Result<Self> {
+		let rustc = args
 			.next()
-			.ok_or_else(|| tg::error!("expected rustc binary as first argument"))?;
-
-		let mut out_dir = None;
+			.ok_or_else(|| tg::error!("expected the path to rustc as the first argument"))?;
 		let mut crate_name = None;
 		let mut extra_filename = None;
+		let mut out_dir = None;
 		let mut passthrough = Vec::new();
-		while let Some(arg) = all.next() {
-			if arg == "--out-dir" {
-				out_dir = all.next();
-				continue;
-			}
-			if let Some(rest) = arg.strip_prefix("--out-dir=") {
-				out_dir = Some(rest.to_owned());
-				continue;
-			}
-			if arg == "--crate-name" {
-				let value = all
+		let mut linker_features = false;
+		let mut self_contained_lld = cfg!(all(
+			target_arch = "x86_64",
+			target_os = "linux",
+			target_env = "gnu"
+		));
+
+		// Keep Cargo's arguments in order. Only the output directory changes in the sandbox.
+		while let Some(arg) = args.next() {
+			let separate = matches!(
+				arg.as_str(),
+				"--crate-name" | "--out-dir" | "--target" | "-C" | "--codegen"
+			);
+			let next = if separate {
+				let value = args
 					.next()
-					.ok_or_else(|| tg::error!("--crate-name was the last argument"))?;
-				crate_name = Some(value.clone());
-				passthrough.push(arg);
-				passthrough.push(value);
-				continue;
-			}
-			if let Some(rest) = arg.strip_prefix("--crate-name=") {
-				crate_name = Some(rest.to_owned());
-				passthrough.push(arg);
-				continue;
-			}
-			if arg == "-C"
-				&& let Some(next) = all.next()
-			{
-				if let Some(rest) = next.strip_prefix("extra-filename=") {
-					extra_filename = Some(rest.to_owned());
-				}
-				passthrough.push(arg);
-				passthrough.push(next);
-				continue;
+					.ok_or_else(|| tg::error!("expected a value for {arg}"))?;
+				Some(value)
+			} else {
+				None
+			};
+			let (name, value) = if let Some(value) = &next {
+				(arg.as_str(), value.as_str())
+			} else if let Some(value) = arg.strip_prefix("-C") {
+				("-C", value)
+			} else {
+				arg.split_once('=').unwrap_or((&arg, ""))
+			};
+			match name {
+				"--crate-name" => crate_name = Some(value.to_owned()),
+				"--out-dir" => {
+					out_dir = Some(value.to_owned());
+					continue;
+				},
+				"--target" => self_contained_lld = value == "x86_64-unknown-linux-gnu",
+				"-C" | "--codegen" => match value.split_once('=') {
+					Some(("extra-filename", value)) => extra_filename = Some(value.to_owned()),
+					Some(("linker-features" | "linker_features", _)) => linker_features = true,
+					_ => {},
+				},
+				_ => {},
 			}
 			passthrough.push(arg);
+			passthrough.extend(next);
+		}
+
+		// Only x86_64 GNU/Linux needs this option to use the SDK linker. Honor project flags.
+		if self_contained_lld && !linker_features {
+			passthrough.extend(["-C".to_owned(), "linker-features=-lld".to_owned()]);
 		}
 
 		Ok(Self {
-			rustc,
-			out_dir,
 			crate_name,
 			extra_filename,
+			out_dir,
 			passthrough,
+			rustc,
 		})
 	}
 
@@ -105,20 +117,16 @@ impl Args {
 			.crate_name
 			.as_deref()
 			.is_some_and(|name| name.starts_with("build_script_"));
-		let executable = self
-			.passthrough
-			.windows(2)
-			.any(|args| args[0] == "--crate-type" && args[1] == "bin");
-		name && executable && std::env::var_os("CARGO_BIN_NAME").is_none()
+		name && self.values("--crate-type").contains(&"bin")
+			&& std::env::var_os("CARGO_BIN_NAME").is_none()
 	}
 
-	// Whether the compilation reads a source file, which rustc takes as an argument with the `.rs` extension. A probe of the compiler, such as `rustc -vV`, and a compilation of the standard input read none.
-	pub fn reads_source(&self) -> bool {
-		self.passthrough.iter().any(|arg| {
-			Path::new(arg)
-				.extension()
-				.is_some_and(|extension| extension == "rs")
-		})
+	// Compiler probes and compilations from stdin have no source path.
+	pub fn source(&self) -> Option<&Path> {
+		self.passthrough
+			.iter()
+			.map(Path::new)
+			.find(|path| path.extension().is_some_and(|ext| ext == "rs"))
 	}
 
 	// Whether rustc writes the dependency information of the compilation to its output directory, where it names the variables that the compilation reads. Rustc writes a `dep-info` output that has a path of its own to that path instead.

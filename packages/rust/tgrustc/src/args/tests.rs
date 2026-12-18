@@ -1,5 +1,10 @@
 use super::Args;
 
+fn parse(args: &[&str]) -> Args {
+	let argv = std::iter::once("rustc").chain(args.iter().copied());
+	Args::parse(argv.map(str::to_owned)).unwrap()
+}
+
 #[test]
 fn is_build_script_requires_an_executable() {
 	for (crate_name, crate_type, expected) in [
@@ -9,13 +14,7 @@ fn is_build_script_requires_an_executable() {
 		("build_script_utils", "proc-macro", false),
 		("main", "bin", false),
 	] {
-		let args = Args {
-			crate_name: Some(crate_name.to_owned()),
-			extra_filename: None,
-			out_dir: None,
-			passthrough: vec!["--crate-type".to_owned(), crate_type.to_owned()],
-			rustc: "rustc".to_owned(),
-		};
+		let args = parse(&["--crate-name", crate_name, "--crate-type", crate_type]);
 		assert_eq!(
 			args.is_build_script(),
 			expected,
@@ -34,19 +33,13 @@ fn emits_dep_info_requires_the_output_directory() {
 		(&["-", "--print=file-names"], false),
 		(&["--emit"], false),
 	] {
-		let args = Args {
-			crate_name: None,
-			extra_filename: None,
-			out_dir: None,
-			passthrough: passthrough.iter().map(|arg| (*arg).to_owned()).collect(),
-			rustc: "rustc".to_owned(),
-		};
+		let args = parse(passthrough);
 		assert_eq!(args.emits_dep_info(), expected, "{passthrough:?}");
 	}
 }
 
 #[test]
-fn reads_source_requires_a_source_file() {
+fn source_skips_probes_and_stdin() {
 	for (passthrough, expected) in [
 		(&["-vV"][..], false),
 		(
@@ -56,14 +49,8 @@ fn reads_source_requires_a_source_file() {
 		(&["--crate-name", "main", "src/main.rs"][..], true),
 		(&["/workspace/build.rs", "--crate-type", "bin"][..], true),
 	] {
-		let args = Args {
-			crate_name: None,
-			extra_filename: None,
-			out_dir: None,
-			passthrough: passthrough.iter().map(|arg| (*arg).to_owned()).collect(),
-			rustc: "rustc".to_owned(),
-		};
-		assert_eq!(args.reads_source(), expected, "{passthrough:?}");
+		let args = parse(passthrough);
+		assert_eq!(args.source().is_some(), expected, "{passthrough:?}");
 	}
 }
 
@@ -75,13 +62,7 @@ fn emits_metadata_requires_the_output_directory() {
 		(&["--emit=metadata=/tmp/libcrate.rmeta,link"], false),
 		(&["--emit=dep-info,link"], false),
 	] {
-		let args = Args {
-			crate_name: None,
-			extra_filename: None,
-			out_dir: None,
-			passthrough: passthrough.iter().map(|arg| (*arg).to_owned()).collect(),
-			rustc: "rustc".to_owned(),
-		};
+		let args = parse(passthrough);
 		assert_eq!(args.emits_metadata(), expected, "{passthrough:?}");
 	}
 }
@@ -99,13 +80,7 @@ fn links_unless_every_crate_type_is_a_library() {
 		(&["--test"], true),
 		(&[], true),
 	] {
-		let args = Args {
-			crate_name: None,
-			extra_filename: None,
-			out_dir: None,
-			passthrough: passthrough.iter().map(|arg| (*arg).to_owned()).collect(),
-			rustc: "rustc".to_owned(),
-		};
+		let args = parse(passthrough);
 		assert_eq!(args.links(), expected, "{passthrough:?}");
 	}
 }
@@ -119,13 +94,64 @@ fn has_workspace_wrapper_requires_rustc_as_the_first_argument() {
 		(&["-vV"], false),
 		(&[], false),
 	] {
-		let args = Args {
-			crate_name: None,
-			extra_filename: None,
-			out_dir: None,
-			passthrough: passthrough.iter().map(|arg| (*arg).to_owned()).collect(),
-			rustc: "clippy-driver".to_owned(),
-		};
+		let args = parse(passthrough);
 		assert_eq!(args.has_workspace_wrapper(), expected, "{passthrough:?}");
+	}
+}
+
+#[test]
+fn preserve_the_build_script_name_and_redirect_only_its_output() {
+	let args = parse(&[
+		"--target=aarch64-apple-darwin",
+		"--crate-name=build_script_build",
+		"-C",
+		"extra-filename=-0123",
+		"--out-dir",
+		"target/debug",
+	]);
+	assert_eq!(args.crate_name.as_deref(), Some("build_script_build"));
+	assert_eq!(args.extra_filename.as_deref(), Some("-0123"));
+	assert_eq!(args.out_dir.as_deref(), Some("target/debug"));
+	assert_eq!(
+		args.passthrough,
+		[
+			"--target=aarch64-apple-darwin",
+			"--crate-name=build_script_build",
+			"-C",
+			"extra-filename=-0123",
+		]
+	);
+}
+
+#[test]
+fn turn_off_the_self_contained_lld_only_for_x86_64_gnu_linux() {
+	let native = cfg!(all(
+		target_arch = "x86_64",
+		target_os = "linux",
+		target_env = "gnu"
+	));
+	for (args, disable) in [
+		(&["--crate-name", "probe"][..], native),
+		(&["--target", "x86_64-unknown-linux-gnu"], true),
+		(&["--target=x86_64-unknown-linux-gnu"], true),
+		(&["--target", "aarch64-unknown-linux-gnu"], false),
+		(&["--target=x86_64-unknown-linux-musl"], false),
+		(&["--target", "aarch64-apple-darwin"], false),
+	] {
+		let mut expected = args.to_vec();
+		if disable {
+			expected.extend(["-C", "linker-features=-lld"]);
+		}
+		assert_eq!(parse(args).passthrough, expected);
+	}
+	for chosen in [
+		&["-C", "linker-features=+lld"][..],
+		&["-Clinker-features=-lld"],
+		&["--codegen", "linker_features=-lld"],
+		&["--codegen=linker-features=+lld"],
+	] {
+		let mut args = chosen.to_vec();
+		args.extend(["--target", "x86_64-unknown-linux-gnu"]);
+		assert_eq!(parse(&args).passthrough, args);
 	}
 }

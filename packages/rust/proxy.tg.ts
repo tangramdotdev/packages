@@ -48,10 +48,11 @@ export async function buildEnv(
 ) {
 	const settings: std.env.EnvObject = {};
 	if (arg.sandbox) {
-		settings.TGRUSTC_ISOLATED = "1";
+		settings.TGRUSTC_HOST_CARGO = "0";
 		if (
 			arg.source instanceof tg.Directory &&
 			arg.proxy !== false &&
+			arg.passthrough !== true &&
 			(!arg.bootstrap || arg.env)
 		) {
 			settings.TGRUSTC_RUNNER_WORKSPACE = await tg.build(
@@ -169,60 +170,38 @@ export async function testCodegenEnv() {
 	return result;
 }
 
-/** Phase-5: hello-workspace with proxy + passthrough. Workspace members compile via passthrough on host rustc; vendored deps go through tangram sandbox processes. */
-export async function testWorkspaceMode2() {
-	const source = await tests.get("hello-workspace").then(tg.Directory.expect);
-
-	const result = await cargo.build({
-		source,
-		captureStderr: true,
-		verbose: true,
-		passthrough: true,
-	});
-	console.log("testWorkspaceMode2 result", result.id);
-
-	const stderrLog = await result
-		.tryGet("cargo-stderr.log")
-		.then((a) => (a instanceof tg.File ? a : undefined));
-	if (stderrLog) {
-		const text = await stderrLog.text;
-		console.log("cargo stderr (first 4000 chars):\n", text.slice(0, 4000));
-	}
-
-	const out = await $`cli | tee ${tg.output}`.env(result).then(tg.File.expect);
-	const text = await out.text;
-	tg.assert(
-		text.trim() === "Hello from a workspace!",
-		`unexpected output: ${text}`,
-	);
-	return result;
+/** By default the proxy handles both workspace members and dependencies. */
+export function testWorkspace() {
+	return workspace({}, false);
 }
 
-/** Phase-2: workspace with cli + greeting lib. Exercises --extern and -L. */
-export async function testWorkspace() {
-	const source = await tests.get("hello-workspace").then(tg.Directory.expect);
+/** A packaged build can select local workspace compilation. */
+export function testWorkspaceMode2() {
+	return workspace({ passthrough: true }, true);
+}
 
+/** A development environment can select the same mode for all Cargo commands. */
+export function testPassthrough() {
+	return workspace({ env: { TGRUSTC_PASSTHROUGH: "1" } }, true);
+}
+
+async function workspace(options: cargo.Arg, local: boolean) {
 	const result = await cargo.build({
-		source,
+		source: tests.get("hello-workspace").then(tg.Directory.expect),
 		captureStderr: true,
-		verbose: true,
+		...options,
 	});
-	console.log("testWorkspace result", result.id);
-
-	const stderrLog = await result
-		.tryGet("cargo-stderr.log")
-		.then((a) => (a instanceof tg.File ? a : undefined));
-	if (stderrLog) {
-		const text = await stderrLog.text;
-		console.log("cargo stderr (first 4000 chars):\n", text.slice(0, 4000));
+	const stats = crateStats((await parseStats(result)) ?? []);
+	const crates = new Set(stats.map((s) => s.crate_name));
+	tg.assert(crates.has("bytes"), "the proxy should compile the dependency");
+	for (const member of ["cli", "greeting"]) {
+		tg.assert(
+			crates.has(member) === !local,
+			`unexpected proxy mode for ${member}`,
+		);
 	}
-
 	const out = await $`cli | tee ${tg.output}`.env(result).then(tg.File.expect);
-	const text = await out.text;
-	tg.assert(
-		text.trim() === "Hello from a workspace!",
-		`unexpected output: ${text}`,
-	);
+	tg.assert((await out.text).trim() === "Hello from a workspace!");
 	return result;
 }
 
@@ -1011,27 +990,6 @@ export default foo;
 	});
 
 	const out = await $`cli | tee ${tg.output}`.env(result).then(tg.File.expect);
-	tg.assert(
-		(await out.text).trim() === "Hello from a workspace!",
-		`unexpected output: ${await out.text}`,
-	);
-	return result;
-}
-
-/** Legacy fixture: passthrough mode + proxy. Old wrapper emitted "passthrough mode" /
- *  "spawned process" trace lines; new wrapper does not, so the trace-text
- *  assertions are dropped and only the binary output is checked. */
-export async function testPassthrough() {
-	const source = await tests.get("hello-workspace").then(tg.Directory.expect);
-	const result = await cargo.build({
-		source,
-		proxy: true,
-		env: { TGRUSTC_PASSTHROUGH_PROJECT_DIR: tg`${source}` },
-	});
-
-	const out = await $`${result}/bin/cli | tee ${tg.output}`.then(
-		tg.File.expect,
-	);
 	tg.assert(
 		(await out.text).trim() === "Hello from a workspace!",
 		`unexpected output: ${await out.text}`,

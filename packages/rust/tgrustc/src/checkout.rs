@@ -17,7 +17,7 @@ pub async fn entries(
 	replace: bool,
 ) -> tg::Result<PathBuf> {
 	// Copy the outputs only when Cargo runs on the host, where another user can run the server.
-	if std::env::var_os("TGRUSTC_COPY_OUTPUTS").is_some() {
+	if crate::host_cargo() {
 		let store = copy_entries(directory, target, replace).await?;
 		return Ok(store);
 	}
