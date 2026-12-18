@@ -14,6 +14,7 @@ export const metadata = {
 	license: "GPL-2.0-only",
 	name: "git",
 	repository: "https://github.com/git/git",
+	run: "git",
 	version: "2.56.1",
 	tag: "git/2.56.1",
 	provides: {

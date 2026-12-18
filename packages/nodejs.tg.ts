@@ -8,6 +8,7 @@ export const metadata = {
 		"https://github.com/nodejs/node/blob/12fb157f79da8c094a54bc99370994941c28c235/LICENSE",
 	name: "nodejs",
 	repository: "https://github.com/nodejs/node",
+	run: "node",
 	version: "26.11.1",
 	tag: "nodejs/26.11.1",
 };
@@ -70,13 +71,13 @@ async function source(): Promise<tg.Directory> {
 	return node;
 }
 
-export async function self(args?: tg.Unresolved<ToolchainArg>) {
-	const resolved = await tg.resolve(args ?? null);
+export async function self(...args: tg.Args<ToolchainArg>) {
+	const resolved = await std.packages.applyArgs<ToolchainArg>(...args);
 	// Download Node
 	const artifact = source();
 
 	// Bundle Node with OpenSSL and ca_certificates.
-	const opensslCnf = resolved?.opensslCnf ?? tg.file``;
+	const opensslCnf = resolved.opensslCnf ?? tg.file``;
 
 	const unwrapped = artifact
 		.then((d) => d.get("bin/node"))
@@ -204,16 +205,12 @@ export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
 	return { ...options, build, env, host, source };
 }
 
-export function toolchain(arg: Arg = {}) {
+function buildTools(arg: Arg = {}) {
 	const host = arg.build ?? arg.host ?? std.triple.host();
 	return std.env.compose(
 		arg.sdk === "none" ? null : std.sdk(arg.sdk ?? {}, { host }),
 		self({ host }),
 	);
-}
-
-export function env(arg?: Arg) {
-	return std.env(toolchain(arg));
 }
 
 export async function build(...args: tg.Args<Arg>) {
@@ -226,7 +223,7 @@ export async function build(...args: tg.Args<Arg>) {
 		source,
 	} = resolved;
 
-	const tools = resolved.bootstrap ? null : await toolchain(resolved);
+	const tools = resolved.bootstrap ? null : await buildTools(resolved);
 	const node = await std.env.whichArtifact({
 		env: await std.env.compose(tools, env_ ?? null),
 		name: "node",

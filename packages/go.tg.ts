@@ -7,6 +7,7 @@ export const metadata = {
 	license: "BSD-3-Clause",
 	name: "go",
 	repository: "https://github.com/golang/go",
+	run: "go",
 	version: "1.26.5",
 	tag: "go/1.26.5",
 };
@@ -40,10 +41,9 @@ export type ToolchainArg = {
 };
 
 export async function self(
-	arg?: tg.Unresolved<ToolchainArg>,
+	...args: tg.Args<ToolchainArg>
 ): Promise<tg.Directory> {
-	const resolved = await tg.resolve(arg ?? null);
-	const host = resolved?.host ?? std.triple.host();
+	const { host } = await std.packages.applyArgs<ToolchainArg>(...args);
 	const system = std.triple.archAndOs(host);
 	tg.assert(
 		system in RELEASES,
@@ -184,7 +184,7 @@ export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
 	return { ...options, build, env, host, source };
 }
 
-export async function toolchain(arg: Arg = {}) {
+async function buildTools(arg: Arg = {}) {
 	const host = arg.build ?? arg.host ?? std.triple.host();
 	const target = arg.target ?? arg.host ?? host;
 	const sdk = await std.sdk.mergeArg(arg.subtreeSdk, arg.sdk);
@@ -194,10 +194,6 @@ export async function toolchain(arg: Arg = {}) {
 		sdk === "none" ? null : std.cc.crossEnv(host, target),
 		{ SSL_CERT_FILE: tg`${std.caCertificates()}/cacert.pem` },
 	);
-}
-
-export function env(arg?: Arg) {
-	return std.env(toolchain(arg));
 }
 
 export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
@@ -221,7 +217,7 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	const system = std.triple.archAndOs(build_);
 	const target = target_ ?? host;
 	const tools = await std.env.compose(
-		bootstrap ? null : toolchain(resolved),
+		bootstrap ? null : buildTools(resolved),
 		env_ ?? null,
 	);
 	// Determine if we should vendor and which method to use.
@@ -394,31 +390,45 @@ export type VendorArgs = std.args.Execution & {
 	env?: std.env.Arg;
 	source: tg.Directory;
 	/** Command to run to vendor the deps, by default `go mod vendor`. */
-	command?: tg.Unresolved<tg.Template.Arg>;
+	command?: tg.Template.Arg;
 };
 
-export async function vendor({
-	command: optionalCommand,
-	bootstrap,
-	sandbox,
-	env,
-	source,
-}: VendorArgs): Promise<tg.Directory> {
-	const pruned = source;
+export async function vendor(
+	...args: tg.Args<VendorArgs>
+): Promise<tg.Directory> {
+	const {
+		command: optionalCommand,
+		bootstrap,
+		sandbox,
+		env,
+		source,
+	} = await tg.Args.apply<
+		VendorArgs,
+		tg.ValueOrMaybeMutationMap<VendorArgs>,
+		VendorArgs
+	>({
+		args,
+		map: (arg) => arg,
+		reduce: {
+			source: "set",
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+		},
+	});
+	tg.assert(source, "provide a source directory");
 
 	const command = optionalCommand ?? "go mod vendor -v";
 	return std.phases
 		.run({
 			...std.args.optional("bootstrap", bootstrap),
 			...std.args.optional("sandbox", sandbox),
-			env: env ?? (bootstrap ? {} : toolchain()),
+			env: env ?? (bootstrap ? {} : buildTools()),
 			checksum: "sha256:any",
 			network: true,
 			phases: {
 				build: tg`
 			export GOMODCACHE="$(mktemp -d)"
 			mkdir source
-			cp -R "${pruned}/." source
+			cp -R "${source}/." source
 			chmod -R u+w source
 			cd source
 			${command}

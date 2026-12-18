@@ -19,13 +19,21 @@ export function image(...args: tg.Args<Arg>) {
 	return std.image(shell(...args), { cmd: ["bash"] });
 }
 
-export async function shell(...args: tg.Args<Arg>) {
+async function runtime(...args: tg.Args<Arg>) {
 	const arg = await std.packages.applyArgs<Arg>(...args);
-	return std.shell(nodejs.self(arg), postgresql.self(arg), ripgrep.self(arg));
+	return std.env.compose(
+		nodejs.self(arg),
+		postgresql.self(arg),
+		ripgrep.self(arg),
+	);
+}
+
+export function shell(...args: tg.Args<Arg>) {
+	return std.shell(runtime(...args));
 }
 
 export function executable(...args: tg.Args<Arg>) {
-	return std.wrap(script, { env: shell(...args) });
+	return std.wrap(script, { env: runtime(...args) });
 }
 
 export function self(...args: tg.Args<Arg>) {

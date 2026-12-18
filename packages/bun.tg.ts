@@ -6,6 +6,7 @@ export const metadata = {
 	license: "MIT",
 	name: "bun",
 	repository: "https://github.com/oven-sh/bun",
+	run: "bun",
 	version: "1.4.4",
 	tag: "bun/1.4.4",
 	provides: {

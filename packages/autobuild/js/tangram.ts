@@ -1,5 +1,6 @@
+import * as std from "std" with { source: "../../std" };
 import * as nodejs from "nodejs" with { source: "../../nodejs.tg.ts" };
-import { type Arg, wrapScripts } from "../common";
+import { type Arg, type ShellArg, wrapScripts } from "../common";
 
 export const metadata = {
 	name: "autobuild-js",
@@ -8,10 +9,13 @@ export const metadata = {
 };
 
 export const node = nodejs.build;
-export const env = nodejs.env;
+export async function shell(...args: tg.Args<ShellArg>) {
+	const { build } = await std.packages.applyArgs<ShellArg>(...args);
+	return std.shell(std.sdk({ host: build }), nodejs.self({ host: build }));
+}
 export default node;
 
-export function plain(arg: tg.Unresolved<Arg>) {
-	return wrapScripts(arg, ".js", "node", env);
+export function plain(...args: tg.Args<Arg>) {
+	return wrapScripts(".js", "node", nodejs.self, ...args);
 }
 export type { Arg } from "../common";

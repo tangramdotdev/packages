@@ -1,6 +1,7 @@
+import * as std from "std" with { source: "../../std" };
 import * as python from "python" with { source: "../../python" };
 import * as uv from "uv" with { source: "../../uv" };
-import { type Arg, wrapScripts } from "../common";
+import { arg, type Arg, type ShellArg, wrapScripts } from "../common";
 
 export const metadata = {
 	name: "autobuild-python",
@@ -8,8 +9,8 @@ export const metadata = {
 	tag: "autobuild-python/0.0.0",
 };
 
-export async function build(arg: tg.Unresolved<Arg>) {
-	const resolved = await tg.resolve(arg);
+export async function build(...args: tg.Args<Arg>) {
+	const resolved = await arg(...args);
 	const requirements = await resolved.source.tryGet("requirements.txt");
 	return python.build(
 		resolved,
@@ -19,11 +20,21 @@ export async function build(arg: tg.Unresolved<Arg>) {
 
 export default build;
 export const pyproject = build;
-export const env = python.env;
+export async function shell(...args: tg.Args<ShellArg>) {
+	const { build } = await std.packages.applyArgs<ShellArg>(...args);
+	return std.shell(python.self({ host: build }));
+}
 export const uvProject = uv.build;
-export const uvEnv = uv.env;
+export async function uvShell(...args: tg.Args<ShellArg>) {
+	const { build } = await std.packages.applyArgs<ShellArg>(...args);
+	return std.shell(
+		std.sdk({ host: build }),
+		uv.self({ host: build }),
+		python.self({ host: build }),
+	);
+}
 
-export function plain(arg: tg.Unresolved<Arg>) {
-	return wrapScripts(arg, ".py", "python3", env);
+export function plain(...args: tg.Args<Arg>) {
+	return wrapScripts(".py", "python3", python.self, ...args);
 }
 export type { Arg } from "../common";

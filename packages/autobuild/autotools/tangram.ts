@@ -1,6 +1,6 @@
 import * as std from "std" with { source: "../../std" };
-import type { Arg, EnvArg } from "../common";
-export type { Arg, EnvArg } from "../common";
+import { arg, type Arg, type ShellArg } from "../common";
+export type { Arg, ShellArg } from "../common";
 
 export const metadata = {
 	name: "autobuild-autotools",
@@ -8,8 +8,8 @@ export const metadata = {
 	tag: "autobuild-autotools/0.0.0",
 };
 
-export async function build(arg: tg.Unresolved<Arg>) {
-	const resolved = await tg.resolve(arg);
+export async function build(...args: tg.Args<Arg>) {
+	const resolved = await arg(...args);
 	const source = (await needsReconf(resolved.source))
 		? await reconfigure(resolved.source, resolved)
 		: resolved.source;
@@ -31,12 +31,13 @@ export async function needsReconf(
 
 export async function reconfigure(
 	source: tg.Unresolved<tg.Directory>,
-	options: Omit<Arg, "source"> = {},
+	...args: tg.Args<Omit<Arg, "source">>
 ) {
+	const options = await std.packages.applyArgs<Omit<Arg, "source">>(...args);
 	const host = options.host ?? std.triple.host();
 	const tools = options.bootstrap
 		? null
-		: env({ build: options.build ?? host, host });
+		: std.cc.env({ build: options.build, host, developmentTools: true });
 	return std.phases
 		.run({
 			...std.args.optional("bootstrap", options.bootstrap),
@@ -52,6 +53,7 @@ export async function reconfigure(
 		.then(tg.Directory.expect);
 }
 
-export function env(arg: EnvArg) {
-	return std.env(std.cc.env({ ...arg, developmentTools: true }));
+export async function shell(...args: tg.Args<ShellArg>) {
+	const { build, host } = await std.packages.applyArgs<ShellArg>(...args);
+	return std.shell(std.cc.env({ build, host, developmentTools: true }));
 }

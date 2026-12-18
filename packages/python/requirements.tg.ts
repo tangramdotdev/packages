@@ -5,11 +5,14 @@ import * as libffi from "libffi" with { source: "../libffi.tg.ts" };
 import { wrapScripts } from "./tangram.ts";
 export type Arg = tg.File;
 
+type Options = std.args.Execution & { env?: std.env.Arg | null };
+
 export async function install(
 	pythonArtifactArg: tg.Unresolved<tg.Directory> | undefined,
 	requirementsArg: tg.Unresolved<Arg>,
-	options: std.args.Execution & { env?: std.env.Arg | null } = {},
+	...args: tg.Args<Options>
 ) {
+	const options = await std.packages.applyArgs<Options>(...args);
 	const pythonArtifact = await tg.resolve(pythonArtifactArg ?? null);
 	const requirements = await tg.resolve(requirementsArg);
 	// Construct an env with the standard C/C++ sdks, the Rust toolchain, Python, and libffi (needed by cffi, a common native extension build dependency).
@@ -19,7 +22,8 @@ export async function install(
 	const toolchains = options.bootstrap
 		? std.env.compose(pythonArtifact, options.env ?? null)
 		: std.env.compose(
-				rust.env({ proxy: false }),
+				std.sdk(),
+				rust.self({ proxy: false }),
 				pythonArtifact,
 				libffi.self(),
 				{

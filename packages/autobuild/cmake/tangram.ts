@@ -7,6 +7,6 @@ export const metadata = {
 };
 
 export const build = cmake.build;
-export const env = cmake.env;
+export const shell = cmake.shell;
 export default build;
 export type { Arg } from "../common";
