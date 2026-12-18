@@ -57,7 +57,7 @@ export async function self(...args: tg.Args<Arg>) {
 		...args,
 	);
 
-	// Get the perl artifact for wrapping scripts later.
+	// Resolve the Perl interpreter for the installed scripts.
 	const { perl: perlArtifact } = await std.deps.artifacts(deps, arg);
 	tg.assert(perlArtifact !== undefined);
 
@@ -69,26 +69,22 @@ export async function self(...args: tg.Args<Arg>) {
 		...std.args.optional("sdk", arg.sdk),
 	});
 
-	const shellSripts = ["autoconf"];
-
-	const perlScripts = [
-		"autoheader",
-		"autoreconf",
-		"autoscan",
-		"autoupdate",
-		"ifnames",
-	];
-
 	const shareDirectory = await autoconf.get("share").then(tg.Directory.expect);
-
+	const macroDirectory = await tg`${shareDirectory}/autoconf`;
 	const interpreter = await tg.symlink({
 		artifact: perlArtifact,
 		path: "bin/perl",
 	});
 
-	let binDirectory = tg.directory();
-
-	// Wrap autom4te
+	// Override the absolute M4 path that configure wrote into the Perl scripts.
+	const m4Artifact = m4.self({ build: arg.build, host: arg.host });
+	const env = {
+		autom4te_perllibdir: macroDirectory,
+		AUTOM4TE_CFG: tg`${macroDirectory}/autom4te.cfg`,
+		M4: tg.Mutation.setIfUnset(tg`${m4Artifact}/bin/m4`),
+		M4PATH: tg.Mutation.suffix(macroDirectory, ":"),
+		PERL5LIB: tg.Mutation.suffix(macroDirectory, ":"),
+	};
 	const autom4te = await std.wrap(
 		tg.symlink({
 			artifact: autoconf,
@@ -96,73 +92,43 @@ export async function self(...args: tg.Args<Arg>) {
 		}),
 		{
 			interpreter,
-			args: ["-B", await tg`${shareDirectory}/autoconf`],
+			args: ["-B", macroDirectory],
 			env: std.env.arg(
 				grep({ build: arg.build, host: arg.host }),
-				m4.self({ build: arg.build, host: arg.host }),
-				{
-					autom4te_perllibdir: tg`${shareDirectory}/autoconf`,
-					AC_MACRODIR: tg.Mutation.suffix(tg`${shareDirectory}/autoconf`, ":"),
-					M4PATH: tg.Mutation.suffix(tg`${shareDirectory}/autoconf`, ":"),
-					PERL5LIB: tg.Mutation.suffix(tg`${shareDirectory}/autoconf`, ":"),
-					AUTOM4TE_CFG: tg`${shareDirectory}/autoconf/autom4te.cfg`,
-				},
+				m4Artifact,
+				env,
+				{ AC_MACRODIR: tg.Mutation.suffix(macroDirectory, ":") },
 			),
 		},
 	);
 
-	binDirectory = tg.directory(binDirectory, { ["autom4te"]: autom4te });
-
-	// Wrap the shell scripts.
-	for (const script of shellSripts) {
-		const wrappedScript = await std.wrap(
-			tg.File.expect(await autoconf.get(`bin/${script}`)),
-			{
-				env: {
-					trailer_m4: tg.Mutation.setIfUnset(
-						tg`${shareDirectory}/autoconf/autoconf/trailer.m4`,
-					),
-					AUTOCONF: tg`${binDirectory}/autoconf`,
-					AUTOHEADER: tg`${binDirectory}/autoheader`,
-					AUTOM4TE: autom4te,
-					M4PATH: tg.Mutation.suffix(tg`${shareDirectory}/autoconf`, ":"),
-					PERL5LIB: tg.Mutation.suffix(tg`${shareDirectory}/autoconf`, ":"),
-					AUTOM4TE_CFG: tg`${shareDirectory}/autoconf/autom4te.cfg`,
-				},
-			},
-		);
-
-		binDirectory = tg.directory(binDirectory, {
-			[script]: wrappedScript,
+	// Run every script with the packaged Perl interpreter, including autoconf.
+	const wrapScript = (name: string, extra?: tg.Unresolved<std.env.Arg>) =>
+		std.wrap(autoconf.get(`bin/${name}`).then(tg.File.expect), {
+			interpreter,
+			env: std.env.compose(env, { AUTOM4TE: autom4te }, extra ?? null),
 		});
-	}
-
-	// Wrap the perl scripts.
-	for (const script of perlScripts) {
-		const wrappedScript = await std.wrap(
-			tg.File.expect(await autoconf.get(`bin/${script}`)),
-			{
-				interpreter,
-				env: {
-					AUTOCONF: tg`${binDirectory}/autoconf`,
-					AUTOHEADER: tg`${binDirectory}/autoheader`,
-					AUTOM4TE: autom4te,
-					M4PATH: tg.Mutation.suffix(tg`${shareDirectory}/autoconf`, ":"),
-					AUTOM4TE_CFG: tg`${shareDirectory}/autoconf/autom4te.cfg`,
-					PERL5LIB: tg.Mutation.suffix(tg`${shareDirectory}/autoconf`, ":"),
-				},
-			},
-		);
-
-		binDirectory = tg.directory(binDirectory, {
-			[script]: wrappedScript,
-		});
-	}
-
-	const output = tg.directory(autoconf, {
-		["bin"]: binDirectory,
+	const autoconfScript = wrapScript("autoconf", {
+		trailer_m4: tg.Mutation.setIfUnset(
+			tg`${macroDirectory}/autoconf/trailer.m4`,
+		),
 	});
-	return output;
+	const autoheader = wrapScript("autoheader");
+
+	return tg.directory(autoconf, {
+		bin: {
+			autoconf: autoconfScript,
+			autoheader,
+			autom4te,
+			autoreconf: wrapScript("autoreconf", {
+				AUTOCONF: autoconfScript,
+				AUTOHEADER: autoheader,
+			}),
+			autoscan: wrapScript("autoscan"),
+			autoupdate: wrapScript("autoupdate"),
+			ifnames: wrapScript("ifnames"),
+		},
+	});
 }
 
 export async function patchAutom4teCfg(
@@ -214,5 +180,15 @@ export async function runtime(...args: tg.Args<Arg>) {
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(self, spec);
+	await std.assert.pkg(self, spec);
+
+	const autoconf = await self();
+	const output = await std.build`
+		printf '%s\\n' 'AC_INIT([probe], [1.0])' 'AC_OUTPUT' > configure.ac
+		${autoconf}/bin/autoconf
+		./configure --version > ${tg.output}
+	`.then(tg.File.expect);
+	tg.assert((await output.text).includes("probe configure 1.0"));
+
+	return true;
 }
