@@ -97,11 +97,11 @@ export async function runtime(...args: tg.Args<Arg>) {
 export async function test() {
 	const spec = {
 		...std.assert.defaultSpec(metadata),
-		binaries: std.assert.allBinaries(metadata.provides.binaries, {
-			testArgs: [],
-			snapshot: "Usage:",
-			exitOnErr: false,
-		}),
+		binaries: [
+			{ name: "chacl", testArgs: [], snapshot: "Usage:", exitOnErr: false },
+			std.assert.displaysVersion("getfacl", metadata.version),
+			std.assert.displaysVersion("setfacl", metadata.version),
+		],
 		libraries: [{ name: "acl", runtimeDeps: [attr.build()] }],
 	};
 	return await std.assert.pkg(build, spec);
