@@ -134,6 +134,18 @@ impl Args {
 		self.values("--emit").contains(&"dep-info")
 	}
 
+	// Whether rustc writes an executable to the output directory.
+	pub fn emits_executable(&self) -> bool {
+		let emit = self.values("--emit");
+		if !emit.is_empty() && !emit.contains(&"link") {
+			return false;
+		}
+		let types = self.values("--crate-type");
+		types.is_empty()
+			|| types.contains(&"bin")
+			|| self.passthrough.iter().any(|arg| arg == "--test")
+	}
+
 	// Whether rustc writes the metadata of the compilation, which Cargo reads to start the crate's dependents before rustc generates code.
 	pub fn emits_metadata(&self) -> bool {
 		self.values("--emit").contains(&"metadata")
