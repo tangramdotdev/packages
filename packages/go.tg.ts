@@ -79,7 +79,9 @@ export async function self(
 
 export default self;
 
-export type Arg = {
+export type Arg = std.args.Execution & {
+	dependencies?: std.args.DependencyArgs;
+	phases?: std.phases.Arg;
 	/** The machine performing the compilation. */
 	build?: string | null;
 
@@ -156,63 +158,45 @@ export type ResolvedArg = Omit<Arg, "build" | "host" | "source"> & {
 
 /** Resolve go args to a mutable arg object. Returns an Arg with build, host, and source guaranteed to be resolved. */
 export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
-	const collect = await tg.Args.apply<
+	const { deps, source, ...options } = await tg.Args.apply<
 		Arg,
 		tg.ValueOrMaybeMutationMap<Arg>,
 		Arg
 	>({
 		args,
-		map: async (arg) => arg,
+		map: (arg) => arg,
 		reduce: {
-			env: (a, b) => std.env.arg(a ?? null, b ?? null),
-			sdk: (a, b) => std.sdk.mergeArg(a, b),
-			subtreeEnv: (a, b) => std.env.arg(a ?? null, b ?? null),
-			subtreeSdk: (a, b) => std.sdk.mergeArg(a, b),
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+			sdk: std.sdk.mergeArg,
+			subtreeEnv: (a, b) => std.env.compose(a ?? null, b ?? null),
+			subtreeSdk: std.sdk.mergeArg,
 		},
 	});
-
-	const {
-		build: build_,
-		deps,
-		env: userEnv,
-		host: host_,
-		source: source_,
-		...rest
-	} = collect;
-
-	tg.assert(
-		source_ !== undefined && source_ !== null,
-		"source must be defined",
+	tg.assert(source, "provide a source directory");
+	const host = options.host ?? std.triple.host();
+	const build = options.build ?? host;
+	const env = await std.deps.env(
+		deps ?? undefined,
+		{ ...options, build, host },
+		{ utils: false },
 	);
-	const source = await tg.resolve(source_);
+	return { ...options, build, env, host, source };
+}
 
-	// Determine build and host triples.
-	const host = host_ ?? std.triple.host();
-	const build = build_ ?? host;
+export async function toolchain(arg: Arg = {}) {
+	const host = arg.build ?? arg.host ?? std.triple.host();
+	const target = arg.target ?? arg.host ?? host;
+	const sdk = await std.sdk.mergeArg(arg.subtreeSdk, arg.sdk);
+	return std.env.compose(
+		self({ host }),
+		sdk === "none" ? null : std.sdk(sdk ?? {}, { host, target }),
+		sdk === "none" ? null : std.cc.crossEnv(host, target),
+		{ SSL_CERT_FILE: tg`${std.caCertificates()}/cacert.pem` },
+	);
+}
 
-	// Build dependencies and create env.
-	const depsConfig = await std.deps.resolveConfig(deps);
-	const depsEnv = depsConfig
-		? await std.deps.env(depsConfig, {
-				build,
-				host,
-				...std.args.optional("sdk", rest.sdk),
-				...std.args.optional("env", userEnv),
-				...std.args.optional("subtreeEnv", rest.subtreeEnv),
-				...std.args.optional("subtreeSdk", rest.subtreeSdk),
-			})
-		: undefined;
-
-	// Merge env: deps env → user env.
-	const env = await std.env.arg(depsEnv ?? null, userEnv ?? null);
-
-	return {
-		build,
-		host,
-		source,
-		env,
-		...rest,
-	};
+export function env(arg?: Arg) {
+	return std.env(toolchain(arg));
 }
 
 export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
@@ -227,21 +211,18 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		install,
 		network = false,
 		processName,
-		sdk: sdkArg,
+		bootstrap,
+		sandbox,
 		source,
 		target: target_,
 		vendor: vendor_,
 	} = resolved;
-	const system = std.triple.archAndOs(host);
+	const system = std.triple.archAndOs(build_);
 	const target = target_ ?? host;
-
-	// A Go build always needs a C toolchain for cgo, so an `sdk: "none"` argument contributes no arguments rather than suppressing the SDK.
-	const sdkArgObject = std.sdk.argObject(sdkArg);
-	const sdk = std.sdk(
-		{ host, target },
-		...(sdkArgObject !== undefined ? [sdkArgObject] : []),
+	const tools = await std.env.compose(
+		bootstrap ? null : toolchain(resolved),
+		env_ ?? null,
 	);
-
 	// Determine if we should vendor and which method to use.
 	// vendor_ can be: undefined, boolean, "native", "go", or a template arg
 	let shouldCreateVendor = false;
@@ -281,6 +262,9 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 			// Use traditional go mod vendor command
 			tg.assert(vendorCommand !== undefined);
 			vendorArtifact = await vendor({
+				...std.args.optional("bootstrap", bootstrap),
+				...std.args.optional("sandbox", sandbox),
+				env: tools,
 				command: vendorCommand,
 				source,
 			});
@@ -310,15 +294,12 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	}
 
 	// Build the vendored source code without internet access.
-	const goArtifact = self({ host });
-
-	const certFile = tg`${std.caCertificates()}/cacert.pem`;
 	const cgoEnabled = cgo ? "1" : "0";
 
 	// If cgo is enabled on Linux, we need to set linkmode to external to force using the Tangram proxy for every link operation, so that host object files can link to the SDK's libc.
 	// On Darwin, this is not necessary because these symbols are provided by the OS in libSystem.dylib, and causes a codesigning failure.
 	// See https://github.com/golang/go/blob/30c18878730434027dbefd343aad74963a1fdc48/src/cmd/cgo/doc.go#L999-L1023
-	if (cgo && std.triple.os(system) === "linux") {
+	if (!bootstrap && cgo && std.triple.os(system) === "linux") {
 		buildArgs += " -ldflags=-linkmode=external";
 	}
 
@@ -344,19 +325,10 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	const goArch = arch === "aarch64" ? "arm64" : "amd64";
 	const goOs = std.triple.os(target);
 
-	const envs: Array<tg.Unresolved<std.env.Arg>> = [
-		sdk,
-		goArtifact,
-		{
-			CGO_ENABLED: cgoEnabled,
-			GOARCH: goArch,
-			GOOS: goOs,
-			SSL_CERT_FILE: certFile,
-		},
-		env_ ?? null,
-	];
-
-	const env = std.env.arg(...envs);
+	const env = await std.env.compose(
+		{ CGO_ENABLED: cgoEnabled, GOARCH: goArch, GOOS: goOs },
+		tools,
+	);
 
 	// Build the setup commands for vendor directory.
 	let vendorSetup = await tg``;
@@ -366,7 +338,7 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		ln -sf ${vendorArtifact} ./work/vendor`;
 	}
 
-	let builder = $`
+	const prepare = tg`
 		set -x
 		cp -R ${source}/. ./work
 		chmod -R u+w ./work
@@ -382,23 +354,29 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		export GOMODCACHE=$TMPDIR
 		export GOTMPDIR=$TMPDIR
 
-		${generateCommand}
-		${installCommand}`
-		.env(env)
-		.host(system)
-		.checksum(checksum ?? null)
-		.network(network ?? false);
-	if (processName !== undefined) {
-		builder = builder.named(processName);
-	}
-	const output = await builder.then(tg.Directory.expect);
+		`;
+	const output = await std.phases
+		.run({
+			...std.args.optional("bootstrap", bootstrap),
+			...std.args.optional("sandbox", sandbox),
+			env,
+			host: system,
+			network: network ?? false,
+			checksum: checksum ?? null,
+			processName: processName ?? null,
+			phases: await std.phases.arg(
+				{ prepare, build: generateCommand, install: installCommand },
+				resolved.phases ?? null,
+			),
+		})
+		.then(tg.Directory.expect);
 
 	// Get a list of all dynamically-linked binaries in the output.
 	let binDir = await output.get("bin").then(tg.Directory.expect);
 
 	// Wrap each executable in the /bin directory.
 	for await (const [name, file] of binDir) {
-		if (!(file instanceof tg.Directory)) {
+		if (!bootstrap && !(file instanceof tg.Directory)) {
 			binDir = await tg.directory(binDir, {
 				[name]: std.wrap({
 					executable: file,
@@ -413,7 +391,8 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	});
 }
 
-export type VendorArgs = {
+export type VendorArgs = std.args.Execution & {
+	env?: std.env.Arg;
 	source: tg.Directory;
 	/** Command to run to vendor the deps, by default `go mod vendor`. */
 	command?: tg.Unresolved<tg.Template.Arg>;
@@ -421,26 +400,33 @@ export type VendorArgs = {
 
 export async function vendor({
 	command: optionalCommand,
+	bootstrap,
+	sandbox,
+	env,
 	source,
 }: VendorArgs): Promise<tg.Directory> {
 	const pruned = source;
 
 	const command = optionalCommand ?? "go mod vendor -v";
-	return await $`
-				export GOMODCACHE="$(mktemp -d)"
-
-				# Create a writable temp dir.
-				work="$(mktemp -d)" && cp -r -T '${pruned}/' "$work" && cd "$work"
-				mkdir -p "${tg.output}"
-
-				${command}
-
-				mv -T ./vendor "${tg.output}" || true
-			`
-		.env(self())
-		.env({ SSL_CERT_DIR: std.caCertificates() })
-		.checksum("sha256:any")
-		.network(true)
+	return std.phases
+		.run({
+			...std.args.optional("bootstrap", bootstrap),
+			...std.args.optional("sandbox", sandbox),
+			env: env ?? (bootstrap ? {} : toolchain()),
+			checksum: "sha256:any",
+			network: true,
+			phases: {
+				build: tg`
+			export GOMODCACHE="$(mktemp -d)"
+			mkdir source
+			cp -R "${pruned}/." source
+			chmod -R u+w source
+			cd source
+			${command}
+			if [ -d vendor ]; then mv vendor "$TANGRAM_OUTPUT"; else mkdir -p "$TANGRAM_OUTPUT"; fi
+		`,
+			},
+		})
 		.then(tg.Directory.expect);
 }
 

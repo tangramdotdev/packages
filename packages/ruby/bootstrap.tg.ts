@@ -21,6 +21,8 @@ export async function ruby(host: string) {
 		host,
 		source: source(),
 		phases: {
+			// The bootstrap interpreter needs the standard library and extensions only.
+			install: { args: ["INSTRUBY_OPTS=--exclude=bundled-gems"] },
 			configure: {
 				args: [
 					"--disable-install-doc",
@@ -31,20 +33,7 @@ export async function ruby(host: string) {
 		},
 	});
 
-	const { arch: hostArch, os: hostOs } = std.triple.components(host);
-	const rubylib = tg.Template.join(
-		":",
-		...(await Promise.all([
-			tg`${build}/lib/ruby/site_ruby/3.1.0`,
-			tg`${build}/lib/ruby/site_ruby/3.1.0/${hostArch}-${hostOs}`,
-			tg`${build}/lib/ruby/site_ruby`,
-			tg`${build}/lib/ruby/vendor_ruby/3.1.0`,
-			tg`${build}/lib/ruby/vendor_ruby/3.1.0/${hostArch}-${hostOs}`,
-			tg`${build}/lib/ruby/vendor_ruby`,
-			tg`${build}/lib/ruby/3.1.0`,
-			tg`${build}/lib/ruby/3.1.0/${hostArch}-${hostOs}`,
-		])),
-	);
+	const rubylib = await libraryPath(build, "3.1.0");
 	const unwrapped = build.get("bin/ruby").then(tg.File.expect);
 	return tg.directory({
 		["bin/ruby"]: std.wrap({
@@ -55,4 +44,20 @@ export async function ruby(host: string) {
 			},
 		}),
 	});
+}
+
+/** Locate the platform directory that Ruby installed, including the Darwin version when present. */
+export async function libraryPath(ruby: tg.Directory, version: string) {
+	const lib = await ruby.get(`lib/ruby/${version}`).then(tg.Directory.expect);
+	for await (const [platform, entry] of lib) {
+		if (entry instanceof tg.Directory && (await entry.tryGet("rbconfig.rb"))) {
+			const paths = ["site_ruby/", "vendor_ruby/", ""].flatMap((prefix) => [
+				tg`${ruby}/lib/ruby/${prefix}${version}`,
+				tg`${ruby}/lib/ruby/${prefix}${version}/${platform}`,
+				...(prefix ? [tg`${ruby}/lib/ruby/${prefix}`] : []),
+			]);
+			return tg.Template.join(":", ...(await Promise.all(paths)));
+		}
+	}
+	throw new Error("Could not find the installed Ruby configuration.");
 }

@@ -2,6 +2,8 @@
 
 This repository contains a collection of community maintained Tangram packages. To learn more about Tangram, [click here](https://www.tangram.dev).
 
+See the [builder guide](BUILDERS.md) for interactive environments, packaged builds, host tools and Cargo target reuse.
+
 ## Scripts
 
 Run the repository scripts with `tg run` from the repository:

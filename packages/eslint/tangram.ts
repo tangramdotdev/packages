@@ -32,7 +32,7 @@ export async function source() {
 	});
 }
 
-export type Arg = {
+export type Arg = std.args.Execution & {
 	env?: std.env.Arg;
 	host?: string;
 	nodejs?: Omit<node.Arg, "deps">;
@@ -43,16 +43,10 @@ export async function build(...args: tg.Args<Arg>) {
 	const {
 		nodejs = {},
 		source: source_,
-		...rest
+		...options
 	} = await std.packages.applyArgs<Arg>(...args);
-
-	// Build the binaries provided by eslint.
 	return node.build(
-		{
-			...rest,
-			packageLock,
-			source: source_ ?? source(),
-		},
+		{ ...options, source: source_ ?? source(), packageLock },
 		nodejs,
 	);
 }

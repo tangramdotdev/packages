@@ -32,7 +32,7 @@ export function source() {
 	});
 }
 
-export type Arg = {
+export type Arg = std.args.Execution & {
 	env?: std.env.Arg;
 	host?: string;
 	nodejs?: Omit<node.Arg, "deps">;
@@ -41,19 +41,12 @@ export type Arg = {
 
 export async function build(...args: tg.Args<Arg>) {
 	const {
-		env,
-		host,
 		nodejs = {},
 		source: source_,
+		...options
 	} = await std.packages.applyArgs<Arg>(...args);
-
 	return node.build(
-		{
-			env,
-			host,
-			source: source_ ?? source(),
-			packageLock,
-		},
+		{ ...options, source: source_ ?? source(), packageLock },
 		nodejs,
 	);
 }

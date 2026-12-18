@@ -59,6 +59,7 @@ export function versionString(version?: string) {
 /** Return the source code for the specified Python version. */
 export async function source(
 	pythonVersion?: keyof typeof versions,
+	options: std.args.Execution & { env?: std.env.Arg | null } = {},
 ): Promise<tg.Directory> {
 	const versionKey = pythonVersion ?? defaultVersion;
 	const { version, checksum } = versions[versionKey];
@@ -70,7 +71,7 @@ export async function source(
 		.extractArchive({ checksum, base, name, version, extension })
 		.then(tg.Directory.expect)
 		.then(std.directory.unwrap)
-		.then((source) => std.patch(source, getpathPatch));
+		.then((source) => std.patch(source, getpathPatch, options));
 }
 
 export function deps() {
@@ -133,9 +134,9 @@ export async function self(...args: tg.Args<Arg>) {
 
 	// Get individual artifacts for libraryPaths wrapping.
 	const artifacts = await std.deps.artifacts(deps, {
+		...customOptions,
 		build,
 		host,
-		...std.args.optional("sdk", customOptions.sdk),
 	});
 
 	// Build configure args.
@@ -147,11 +148,11 @@ export async function self(...args: tg.Args<Arg>) {
 	const makeArgs: Array<string> = [];
 	if (os === "darwin") {
 		configureArgs.push(
-			"DYLD_FALLBACK_LIBRARY_PATH=$DYLD_FALLBACK_LIBRARY_PATH",
+			"DYLD_FALLBACK_LIBRARY_PATH=${DYLD_FALLBACK_LIBRARY_PATH:-}",
 			"ax_cv_c_float_words_bigendian=no",
 		);
 		makeArgs.push(
-			"RUNSHARED=DYLD_FALLBACK_LIBRARY_PATH=$DYLD_FALLBACK_LIBRARY_PATH",
+			"RUNSHARED=DYLD_FALLBACK_LIBRARY_PATH=${DYLD_FALLBACK_LIBRARY_PATH:-}",
 		);
 		// Skip the profiling test that runs `/usr/bin/defaults`, which the sandbox does not allow, because a failed test fails the profiling run and the build.
 		if (enableOptimizations) {
@@ -163,12 +164,12 @@ export async function self(...args: tg.Args<Arg>) {
 
 	const arg = await std.autotools.arg(
 		{
-			source: await source(versionKey),
+			source: customOptions.source ?? (await source(versionKey, customOptions)),
 			// Build in a copy of the source when optimizing, because the tests that the profiling run executes remove files beside the modules in the source's `Lib` directory.
 			buildInTree: enableOptimizations,
 			deps,
 			opt: "3",
-			setRuntimeLibraryPath: true,
+			setRuntimeLibraryPath: !customOptions.bootstrap,
 			phases: {
 				configure: { args: configureArgs },
 				build: { args: makeArgs },
@@ -179,6 +180,13 @@ export async function self(...args: tg.Args<Arg>) {
 	);
 
 	const output = await std.autotools.build(arg);
+	if (arg.bootstrap) {
+		if (!requirementsArg) return output;
+		return tg.directory(
+			output,
+			requirements.install(output, requirementsArg, arg),
+		);
+	}
 
 	// The python interpreter does not itself depend on these libraries, but submodules do. As a result, they were not automatically added during compilation. Explicitly add all the required library paths to the interpreter wrapper, and preserve them so that filtering does not drop libraries the interpreter itself does not need.
 	const libraryPaths: Array<std.wrap.LibraryPath> = [];
@@ -238,7 +246,7 @@ export async function self(...args: tg.Args<Arg>) {
 	});
 
 	if (requirementsArg) {
-		const deps = requirements.install(python, requirementsArg);
+		const deps = requirements.install(python, requirementsArg, arg);
 		return tg.directory(python, deps);
 	}
 
@@ -247,9 +255,21 @@ export async function self(...args: tg.Args<Arg>) {
 
 export default self;
 
+/** Locate the installed modules relative to the checked-out launcher. */
+function hostScript(body: string) {
+	return tg.file(
+		`#!/usr/bin/env python3
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "../lib/python3/site-packages"))
+${body}
+`,
+		{ executable: true },
+	);
+}
+
 /** Internal: wrap a directory containing a /bin subdirectory with python scripts. */
 export async function wrapScripts(
-	pythonInterpreter: tg.Symlink | tg.File,
+	pythonInterpreter: tg.Symlink | tg.File | undefined,
 	pythonPath: tg.Template.Arg,
 	artifact: tg.Directory,
 	pythonVersionStr?: string,
@@ -258,7 +278,7 @@ export async function wrapScripts(
 	let interpreterId;
 	if (pythonInterpreter instanceof tg.File) {
 		interpreterId = pythonInterpreter.id;
-	} else {
+	} else if (pythonInterpreter) {
 		const pythonInterpreterTarget = await pythonInterpreter.resolve();
 		if (pythonInterpreterTarget instanceof tg.File) {
 			interpreterId = pythonInterpreterTarget.id;
@@ -277,6 +297,14 @@ export async function wrapScripts(
 
 	for (const script of scripts) {
 		const executable = (await bin.get(script)) as tg.File;
+		if (!pythonInterpreter) {
+			artifact = await tg.directory(artifact, {
+				[`bin/${script}`]: hostScript(
+					(await executable.text).split("\n").slice(1).join("\n"),
+				),
+			});
+			continue;
+		}
 		artifact = await tg.directory(artifact, {
 			[`bin/${script}`]: std.wrap(executable, {
 				interpreter: pythonInterpreter,
@@ -365,7 +393,7 @@ export async function wrapVenv(
 	});
 }
 
-export type BuildArg = {
+export type BuildArg = std.args.Execution & {
 	/** The machine this package will build on. */
 	build?: string;
 
@@ -388,8 +416,36 @@ export type BuildArg = {
 	version?: string;
 };
 
+export function env(arg?: Arg) {
+	return std.env(self(arg ?? {}));
+}
+
+/** Look up a supplied interpreter before falling back to the host at launch time. */
+export async function interpreter(
+	arg: std.args.Execution & {
+		env?: std.env.Arg | null;
+		build?: string;
+		host?: string;
+		python?: Arg;
+	},
+) {
+	if (arg.bootstrap)
+		return std.env.whichArtifact({
+			env: std.env.compose(arg.env ?? null),
+			name: "python3",
+		});
+	return self(arg.python ?? {}, {
+		...std.args.optional("build", arg.build),
+		...std.args.optional("host", arg.host),
+		...std.args.optional("env", arg.env),
+		...std.args.optional("sandbox", arg.sandbox),
+	});
+}
+
 export async function build(...args: tg.Args<BuildArg>) {
 	const {
+		bootstrap,
+		sandbox,
 		build: buildTriple_,
 		env,
 		host: host_,
@@ -404,17 +460,47 @@ export async function build(...args: tg.Args<BuildArg>) {
 	>({
 		args,
 		map: async (arg) => arg,
-		reduce: { source: "set" },
+		reduce: {
+			source: "set",
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+		},
 	});
 	const host = host_ ?? std.triple.host();
 	const buildTriple = buildTriple_ ?? host;
 
 	tg.assert(source, "Must specify a source directory.");
 
-	// Read the pyproject.toml.
-	let pyprojectTomlFile =
-		pyprojectToml_ ?? (await source.get("pyproject.toml").then(tg.File.expect));
-	tg.assert(pyprojectTomlFile !== undefined, "could not locate pyproject.toml");
+	// Build the base python environment.
+	const options = {
+		build: buildTriple,
+		host,
+		env: env ?? null,
+		bootstrap: bootstrap ?? false,
+		sandbox: sandbox ?? true,
+		...std.args.optional("python", pythonArg),
+	};
+	const runtime = await interpreter(options);
+	let baseEnv = runtime ?? (await tg.directory());
+	if (bootstrap && pythonArg?.requirements) {
+		baseEnv = await tg.directory(
+			baseEnv,
+			requirements.install(runtime, pythonArg.requirements, options),
+		);
+	}
+
+	const pyprojectTomlFile =
+		pyprojectToml_ ?? (await source.tryGet("pyproject.toml"));
+	if (!pyprojectTomlFile) {
+		// Older projects declare their entry points in setup.cfg or setup.py.
+		const project = await setup(source, options, baseEnv);
+		const output = await tg.directory(baseEnv, project);
+		return wrapScripts(
+			runtime ? await tg.symlink(tg`${runtime}/bin/python3`) : undefined,
+			await tg`${output}/lib/python3/site-packages`,
+			output,
+		);
+	}
+	tg.File.assert(pyprojectTomlFile);
 	const pyprojectToml = tg.encoding.toml.decode(
 		await pyprojectTomlFile.text,
 	) as PyProjectToml;
@@ -440,14 +526,6 @@ export async function build(...args: tg.Args<BuildArg>) {
 		}
 		packageDir = tg.Directory.expect(flatLayoutPath);
 	}
-
-	// Build the base python environment.
-	const baseEnv = await self({
-		...pythonArg,
-		build: buildTriple,
-		...std.args.optional("env", env),
-		host,
-	});
 
 	// Merge the package source with any existing package directory in site-packages.
 	// This handles namespace packages (e.g. poetry.core from poetry-core coexisting with poetry from source).
@@ -476,6 +554,20 @@ export async function build(...args: tg.Args<BuildArg>) {
 		["lib/python3/site-packages"]: sitePackages,
 	});
 
+	if (!runtime) {
+		const bin = await generateScripts(undefined, pyprojectToml);
+		return tg.directory(pythonArtifact, {
+			bin: tg.directory(
+				await pythonArtifact
+					.tryGet("bin")
+					.then((entry) =>
+						entry instanceof tg.Directory ? entry : tg.directory(),
+					),
+				bin,
+			),
+		});
+	}
+
 	// Create the bin directory by symlinking in the python artifacts.
 	const pythonBins = tg.Directory.expect(await pythonArtifact.get("bin"));
 	let binDir = tg.directory();
@@ -500,6 +592,51 @@ export async function build(...args: tg.Args<BuildArg>) {
 	return output;
 }
 
+/** Install a setuptools project with the selected Python and no implicit pip downloads. */
+async function setup(
+	source: tg.Directory,
+	options: std.args.Execution & { env: std.env.Arg | null },
+	runtime: tg.Directory,
+) {
+	if (!(await source.tryGet("setup.py"))) {
+		tg.assert(
+			await source.tryGet("setup.cfg"),
+			"The project requires a pyproject.toml, setup.cfg or setup.py file.",
+		);
+		source = await tg.directory(source, {
+			"setup.py": tg.file("from setuptools import setup\nsetup()\n"),
+		});
+	}
+	const backend = options.bootstrap
+		? null
+		: {
+				PYTHONPATH: tg.Mutation.prefix(
+					std.download.extractArchive({
+						url: "https://files.pythonhosted.org/packages/a3/dc/17031897dae0efacfea57dfd3a82fdd2a2aeb58e0ff71b77b87e44edc772/setuptools-80.9.0-py3-none-any.whl",
+						checksum:
+							"sha256:062d34222ad13e0cc312a4c02d73f059e86a4acbfbdea8f8f76b28c99f306922",
+					}),
+					":",
+				),
+			};
+	return std.phases
+		.run({
+			...std.args.optional("bootstrap", options.bootstrap),
+			...std.args.optional("sandbox", options.sandbox),
+			env: std.env.compose(runtime, backend, options.env),
+			phases: {
+				prepare: tg`cp -R ${source} project
+				chmod -R u+w project
+				cd project`,
+				build: tg`site="$TANGRAM_OUTPUT/lib/python3/site-packages"
+				python3 -m pip install --no-index --no-deps --no-build-isolation --no-compile --target "$site" .`,
+				install:
+					'if [ -d "$site/bin" ]; then mv "$site/bin" "$TANGRAM_OUTPUT/bin"; else mkdir -p "$TANGRAM_OUTPUT/bin"; fi',
+			},
+		})
+		.then(tg.Directory.expect);
+}
+
 type PyProjectToml = {
 	project?: {
 		name: string;
@@ -512,7 +649,7 @@ type PyProjectToml = {
 
 /** Given a parsed pyproject.toml, generate a directory of scripts corresponding to the configuration's scripts, entry-points, or console_scripts configuration. */
 export function generateScripts(
-	pythonArtifact: tg.Directory,
+	pythonArtifact: tg.Directory | undefined,
 	pyproject?: PyProjectToml,
 	pythonVersionStr?: string,
 ) {
@@ -546,6 +683,14 @@ export function generateScripts(
 		tg.assert(attribute);
 
 		// Generate a python script that will run.
+		if (!pythonArtifact) {
+			bin = tg.directory(bin, {
+				[name]: hostScript(
+					`from ${object} import ${attribute}\nsys.exit(${attribute}())`,
+				),
+			});
+			continue;
+		}
 		const script = tg.file`
 			# Generated by tangram://python
 			import sys
@@ -553,15 +698,10 @@ export function generateScripts(
 			sys.exit(${attribute}())`;
 
 		// Wrap the script.
-		const versionSuffix = pythonVersionStr
-			? versionString(pythonVersionStr)
-			: versionString();
 		bin = tg.directory(bin, {
 			[name]: std.wrap({
 				executable: script,
-				interpreter: tg.symlink(
-					tg`${pythonArtifact}/bin/python${versionSuffix}`,
-				),
+				interpreter: tg.symlink(tg`${pythonArtifact}/bin/python3`),
 				env: {
 					PYTHONPATH: tg`${pythonArtifact}/lib/python3/site-packages`,
 				},
@@ -676,6 +816,7 @@ except ImportError as e:
 
 /** Test the default Python version. */
 export async function test() {
+	await testBootstrapScripts();
 	return await testVersion();
 }
 
@@ -687,4 +828,24 @@ export async function test313() {
 /** Test Python 3.14. */
 export async function test314() {
 	return await testVersion("3.14");
+}
+
+/** Run an installed script with the interpreter selected at launch and with an explicit interpreter. */
+export async function testBootstrapScripts() {
+	const source = await tg.directory({
+		"pyproject.toml": tg.file(
+			'[project]\nname = "example"\n[project.scripts]\nhello = "example:main"\n',
+		),
+		"example/__init__.py": tg.file('def main():\n    print("hello")\n'),
+	});
+	const tools = await env();
+	const host = await build({ source, bootstrap: true });
+	const supplied = await build({ source, bootstrap: true, env: tools });
+	tg.assert(!(await host.tryGet("bin/python3")));
+	const output = await std.build`${host}/bin/hello > ${tg.output}
+		${supplied}/bin/hello >> ${tg.output}`
+		.env(tools)
+		.then(tg.File.expect);
+	tg.assert((await output.text) === "hello\nhello\n");
+	return true;
 }

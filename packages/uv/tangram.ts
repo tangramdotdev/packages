@@ -75,7 +75,8 @@ const releases: { [key: string]: { checksum: tg.Checksum; triple: string } } = {
 	},
 };
 
-export type Arg = {
+export type Arg = std.args.Execution & {
+	dependencies?: std.args.DependencyArgs;
 	/** The dependency groups that provide the build backends of the project and of any source distributions. They are made available to builds but are not installed. Default: `["build"]` if the project defines that group. */
 	buildGroups?: Array<string>;
 
@@ -141,42 +142,53 @@ export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
 		Arg
 	>({
 		args,
-		map: async (arg) => arg,
+		map: (arg) => arg,
 		reduce: {
 			buildGroups: "append",
-			env: (a, b) => std.env.arg(a ?? null, b ?? null),
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
 			extras: "append",
 			groups: "append",
 			packages: "append",
-			sdk: (a, b) => std.sdk.mergeArg(a, b),
-			subtreeEnv: (a, b) => std.env.arg(a ?? null, b ?? null),
-			subtreeSdk: (a, b) => std.sdk.mergeArg(a, b),
+			sdk: std.sdk.mergeArg,
+			subtreeEnv: (a, b) => std.env.compose(a ?? null, b ?? null),
+			subtreeSdk: std.sdk.mergeArg,
 		},
 	});
-	const { deps, env: userEnv, host: host_, source, ...rest } = collect;
+	const { deps, host: host_, source, ...rest } = collect;
 	tg.assert(source !== undefined, "source must be defined");
 	const host = host_ ?? std.triple.host();
 
-	// Build the dependencies and create the env.
-	const depsConfig = await std.deps.resolveConfig(deps);
-	const depsEnv = depsConfig
-		? await std.deps.env(depsConfig, {
-				build: host,
-				host,
-				...std.args.optional("env", userEnv),
-				...std.args.optional("sdk", rest.sdk),
-				...std.args.optional("subtreeEnv", rest.subtreeEnv),
-				...std.args.optional("subtreeSdk", rest.subtreeSdk),
-			})
-		: undefined;
-	const env = await std.env.arg(depsEnv ?? null, userEnv ?? null);
+	const env = await std.deps.env(
+		deps,
+		{ ...rest, build: host, host },
+		{ utils: false },
+	);
+	return { ...rest, env, host, source };
+}
 
-	return { env, host, source, ...rest };
+export async function toolchain(arg: Arg = {}) {
+	const host = arg.host ?? std.triple.host();
+	const sdk = await std.sdk.mergeArg(arg.subtreeSdk, arg.sdk);
+	return std.env.compose(
+		sdk === "none" ? null : std.sdk(sdk ?? {}, { host }),
+		self({ host }),
+		python.self(arg.python ?? {}, {
+			host,
+			...std.args.optional("pythonVersion", arg.pythonVersion),
+		}),
+	);
+}
+
+export function env(arg?: Arg) {
+	return std.env(toolchain(arg));
 }
 
 /** Install a uv project and its locked dependencies. uv selects the packages, every distribution is downloaded with the digest recorded in `uv.lock`, and uv runs without network access. */
 export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
+	const resolved = await arg(...args);
 	const {
+		bootstrap,
+		sandbox,
 		buildGroups: buildGroups_,
 		defaultGroups = false,
 		env: env_,
@@ -186,11 +198,9 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		lockfile: lockfile_,
 		packages = [],
 		processName,
-		python: pythonArg,
 		pythonVersion: pythonVersion_,
-		sdk: sdkArg,
 		source: source_,
-	} = await arg(...args);
+	} = resolved;
 
 	// Place the lockfile in the source.
 	const file = lockfile_ ?? (await source_.tryGet("uv.lock"));
@@ -201,20 +211,8 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	const pythonVersion =
 		pythonVersion_ ??
 		(await selectPythonVersion(source, await lockfile.parse(file)));
-	const pythonArtifact = await python.self(pythonArg ?? {}, {
-		host,
-		pythonVersion,
-	});
-	const interpreterPath =
-		await tg`${pythonArtifact}/bin/python${pythonVersion}`;
-	const interpreter = await tg.symlink(interpreterPath);
-
-	// Create the env. An `sdk: "none"` argument adds no toolchain.
-	const sdk = sdkArg === "none" ? [] : [std.sdk({ host }, sdkArg ?? {})];
-	const env = await std.env.arg(
-		...sdk,
-		self({ host }),
-		pythonArtifact,
+	const env = await std.env.compose(
+		bootstrap ? null : toolchain({ ...resolved, pythonVersion }),
 		{
 			UV_COMPILE_BYTECODE: "0",
 			UV_LINK_MODE: "copy",
@@ -223,11 +221,17 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 			UV_OFFLINE: "1",
 		},
 		// Select wheels for the deployment target of the SDK, not for the version of the machine that runs the build.
-		std.triple.os(host) === "darwin"
+		!bootstrap && std.triple.os(host) === "darwin"
 			? { MACOSX_DEPLOYMENT_TARGET: std.sdk.macOsDeploymentTarget }
 			: null,
 		env_ ?? null,
 	);
+	const runtime = await std.env.whichArtifact({ env, name: "python3" });
+	// Keep the interpreter name in the path that uv writes into script shebangs.
+	const interpreterPath = runtime
+		? await tg`${runtime}/bin/python3`
+		: `python${pythonVersion}`;
+	const interpreter = runtime ? await tg.symlink(interpreterPath) : undefined;
 
 	// Create the selection flags, validating each name so that it reaches uv as a single argument.
 	const buildGroups = buildGroups_ ?? (await defaultBuildGroups(source));
@@ -263,7 +267,18 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		buildGroups.length > 0
 			? tg`${exportPylock} ${buildSelection} -o ${tg.output}/pylock.build.toml`
 			: "";
-	const plan = await std.build`
+	const run = (script: tg.Unresolved<tg.Template>, name?: string) =>
+		std.phases
+			.run({
+				...std.args.optional("bootstrap", bootstrap),
+				...std.args.optional("sandbox", sandbox),
+				env,
+				host: std.triple.archAndOs(host),
+				processName: name ?? null,
+				phases: { build: script },
+			})
+			.then(tg.Directory.expect);
+	const plan = await run(tg`
 		${prepare(manifests)}
 		if ! ${exportRequirements} --no-emit-local ${selection} -o ${tg.output}/requirements.txt; then
 			echo 'error: uv could not verify uv.lock against the project without network access. If the lockfile is out of date, run "uv lock".' >&2
@@ -271,10 +286,7 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		fi
 		${exportPylock} ${selection} -o ${tg.output}/pylock.toml
 		${exportBuildPylock}
-		PYTHONPATH=${packaging()} ${interpreterPath} ${planScript} ${tg.output}/downloads.json ${tg.output}/pylock*.toml`
-		.env(env)
-		.host(std.triple.archAndOs(host))
-		.then(tg.Directory.expect);
+		PYTHONPATH=${packaging()} ${interpreterPath} ${planScript} ${tg.output}/downloads.json ${tg.output}/pylock*.toml`);
 	const requirements = await plan.get("requirements.txt").then(tg.File.expect);
 	const downloads = await plan
 		.get("downloads.json")
@@ -304,16 +316,14 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		fi`;
 
 	// Install the locked dependencies.
-	const dependencies = await std.build`
+	const dependencies = await run(tg`
 		${prepare()}
 		${install} --require-hashes -r ${requirements}
-		${normalize}`
-		.env(env)
-		.host(std.triple.archAndOs(host))
-		.then(tg.Directory.expect);
+		${normalize}`);
 
 	// Build and install the project and any local packages it depends on.
-	let builder = std.build`
+	const project = await run(
+		tg`
 		${prepare(source)}
 		${exportRequirements} --only-emit-local --no-editable --no-hashes ${selection} -o "$TMPDIR/requirements.txt"
 		if grep -q '[^[:space:]]' "$TMPDIR/requirements.txt"; then
@@ -322,25 +332,21 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 				exit 1
 			fi
 		fi
-		${normalize}`
-		.env(env)
-		.host(std.triple.archAndOs(host));
-	if (processName !== undefined) {
-		builder = builder.named(processName);
-	}
-	const project = await builder.then(tg.Directory.expect);
+		${normalize}`,
+		processName,
+	);
 
 	// Combine the installations, and make the site-packages directory available at a path that does not depend on the Python version.
 	let output = await tg.directory(dependencies, project);
 	const sitePackages = `lib/python${pythonVersion}/site-packages`;
-	if ((await output.tryGet(sitePackages)) !== undefined) {
+	if (await output.tryGet(sitePackages)) {
 		output = await tg.directory(output, {
 			"lib/python3": tg.symlink(`python${pythonVersion}`),
 		});
 	}
 
 	// Wrap the scripts.
-	if ((await output.tryGet("bin")) !== undefined) {
+	if (await output.tryGet("bin")) {
 		output = await python.wrapScripts(
 			interpreter,
 			await tg`${output}/${sitePackages}`,
@@ -538,7 +544,17 @@ async function run(output: tg.Directory, script: tg.Template.Arg) {
 
 export async function testHello() {
 	const source = await tests.get("hello").then(tg.Directory.expect);
-	const output = await build({ source });
+	// Verify that the caller can override both the uv executable and its defaults.
+	const check = std.wrap({
+		executable: tg`test "$UV_LINK_MODE" = hardlink || exit 1
+exec "${self()}/bin/uv" "$@"`,
+	});
+	const output = await build({
+		source,
+		env: std.env.compose(tg.directory({ "bin/uv": check }), {
+			UV_LINK_MODE: "hardlink",
+		}),
+	});
 	const text = await run(output, "hello");
 	tg.assert(text.trim() === "Hello from uv!", `unexpected output: ${text}`);
 	return output;

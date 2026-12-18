@@ -50,107 +50,69 @@ export async function source() {
 		.then(std.directory.unwrap);
 }
 
-export type Arg = std.autotools.Arg & {
-	dependencies?: {
-		gmp?: gmp.Arg;
-		libffi?: libffi.Arg;
-		libyaml?: libyaml.Arg;
-		ncurses?: ncurses.Arg;
-		openssl?: openssl.Arg;
-		readline?: readline.Arg;
-		zlib?: zlib.Arg;
-	};
-};
+export function deps() {
+	return std.deps({
+		gmp: gmp.build,
+		libffi: libffi.build,
+		libyaml: libyaml.build,
+		ncurses: ncurses.build,
+		openssl: openssl.build,
+		readline: readline.build,
+		zlib: zlib.build,
+	});
+}
+
+export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
+
+export function env(arg?: Arg) {
+	return std.env(self(arg ?? {}));
+}
 
 export async function self(...args: tg.Args<Arg>) {
-	// Extract custom dependency options.
-	const {
-		dependencies: {
-			gmp: gmpArg = {},
-			libffi: libffiArg = {},
-			libyaml: libyamlArg = {},
-			ncurses: ncursesArg = {},
-			openssl: opensslArg = {},
-			readline: readlineArg = {},
-			zlib: zlibArg = {},
-		} = {},
-	} = await tg.Args.apply<Arg, tg.ValueOrMaybeMutationMap<Arg>, Arg>({
-		args,
-		map: async (arg) => arg,
-		reduce: {},
-	});
-
-	// Resolve autotools args to get build/host.
-	const arg = await std.autotools.arg(
-		{
-			source: source(),
-		},
-		...args,
-	);
-
+	const arg = await std.autotools.arg({ source: source() }, ...args);
 	const { build, host } = arg;
-
-	// We need to skip the makefile step that attempts to update any .gem files in the bundle and replace them with the .gems we download ourself.
-	const sourceDir = await std.patch(arg.source, skipUpdateGems);
-
-	// Build dependencies.
-	const gmpArtifact = gmp.build({ build, host }, gmpArg);
-	const libYamlArtifact = libyaml.build({ build, host }, libyamlArg);
-	const depsEnv = [
-		gmpArtifact,
-		libffi.build({ build, host }, libffiArg),
-		libYamlArtifact,
-		ncurses.build({ build, host }, ncursesArg),
-		openssl.build({ build, host }, opensslArg),
-		readline.build({ build, host }, readlineArg),
-		rust.self({ host: build, target: build }),
-		zlib.build({ build, host }, zlibArg),
-		// Ruby requires an existing Ruby to build, so we pull in an older version.
-		bootstrap.ruby(build),
-	];
+	const sourceDir = await std.patch(arg.source, skipUpdateGems, arg);
+	const artifacts = await std.deps.artifacts(deps, arg);
+	const { gmp: gmpArtifact, libyaml: libYamlArtifact } = artifacts;
+	const tools = Object.values(artifacts).filter(
+		(dep): dep is tg.Directory => dep !== undefined,
+	);
+	if (!arg.bootstrap) {
+		// Ruby requires an existing interpreter to build.
+		tools.push(
+			await rust.self({ host: build, target: build }),
+			await bootstrap.ruby(build),
+		);
+	}
 
 	// Build ruby.
-	const ruby = await std.autotools.build({
-		...arg,
-		source: sourceDir,
-		env: std.env.arg(arg.env ?? null, ...depsEnv),
-		phases: {
-			configure: {
-				args: [
-					// Skip documentation.
-					"--disable-install-doc",
-					// Enable optimized bignum.
-					tg`--with-gmp-dir=${gmpArtifact}`,
-					// Required for `psych` to work with rdoc.
-					tg`--with-opt-dir=${libYamlArtifact}`,
-					// Work around glibc 2.43 qsort_r incompatibility.
-					"ac_cv_func_qsort_r=no",
-				],
+	const ruby = await std.autotools.build(
+		{
+			phases: {
+				configure: {
+					args: [
+						// Skip documentation.
+						"--disable-install-doc",
+						// Enable optimized bignum.
+						...(gmpArtifact ? [tg`--with-gmp-dir=${gmpArtifact}`] : []),
+						// Required for `psych` to work with rdoc.
+						...(libYamlArtifact ? [tg`--with-opt-dir=${libYamlArtifact}`] : []),
+						// Work around glibc 2.43 qsort_r incompatibility.
+						"ac_cv_func_qsort_r=no",
+					],
+				},
 			},
 		},
-	});
+		{
+			...arg,
+			source: sourceDir,
+			env: std.env.compose(...tools, arg.env ?? null),
+		},
+	);
+	if (arg.bootstrap) return ruby;
 
-	// Create the RUBYLIB environment variable.
-	let { arch: hostArch, os: hostOs } = std.triple.components(host);
-	const os = std.triple.os(host);
-	if (os === "darwin") {
-		if (hostArch === "aarch64") {
-			hostArch = "arm64";
-		}
-		hostOs = "darwin24.5.0";
-	}
 	const version = libraryVersion(metadata.version);
-	const libs = [
-		tg`${ruby}/lib/ruby/site_ruby/${version}`,
-		tg`${ruby}/lib/ruby/site_ruby/${version}/${hostArch}-${hostOs}`,
-		tg`${ruby}/lib/ruby/site_ruby`,
-		tg`${ruby}/lib/ruby/vendor_ruby/${version}`,
-		tg`${ruby}/lib/ruby/vendor_ruby/${version}/${hostArch}-${hostOs}`,
-		tg`${ruby}/lib/ruby/vendor_ruby`,
-		tg`${ruby}/lib/ruby/${version}`,
-		tg`${ruby}/lib/ruby/${version}/${hostArch}-${hostOs}`,
-	];
-	const rubylib = tg.Template.join(":", ...(await Promise.all(libs)));
+	const rubylib = await bootstrap.libraryPath(ruby, version);
 
 	// Create the GEM_PATH, GEM_HOME environment variable.
 	const gems = [tg`${ruby}/lib/ruby/gems/${version}`];
@@ -185,7 +147,7 @@ export async function self(...args: tg.Args<Arg>) {
 	for (const name of binNames) {
 		bin = tg.directory(bin, {
 			[name]: std.wrap({
-				env: std.env.arg(libYamlArtifact),
+				env: std.env.compose(libYamlArtifact ?? null),
 				executable: tg.symlink(tg`${ruby}/bin/${name}`),
 				interpreter: rubyBin,
 			}),
@@ -337,7 +299,7 @@ export async function test() {
 	await std.assert.pkg(self, spec);
 
 	const output = await $`ruby -e 'puts "Hello, tangram!"' > ${tg.output}`
-		.env(self())
+		.env(env())
 		.then(tg.File.expect)
 		.then((f) => f.text)
 		.then((t) => t.trim());

@@ -30,6 +30,8 @@ export function source() {
 		version,
 		compression: "xz",
 		checksum,
+		// The test fixtures include paths that differ only in case.
+		tar: true,
 	});
 }
 

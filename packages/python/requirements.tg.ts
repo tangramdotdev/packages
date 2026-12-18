@@ -1,36 +1,51 @@
 import * as rust from "rust" with { source: "../rust" };
 import * as std from "std" with { source: "../std" };
-import { $ } from "std" with { source: "../std" };
 
 import * as libffi from "libffi" with { source: "../libffi.tg.ts" };
-import { versionString, wrapScripts } from "./tangram.ts";
+import { wrapScripts } from "./tangram.ts";
 export type Arg = tg.File;
 
 export async function install(
-	pythonArtifactArg: tg.Unresolved<tg.Directory>,
+	pythonArtifactArg: tg.Unresolved<tg.Directory> | undefined,
 	requirementsArg: tg.Unresolved<Arg>,
+	options: std.args.Execution & { env?: std.env.Arg | null } = {},
 ) {
-	const pythonArtifact = await tg.resolve(pythonArtifactArg);
+	const pythonArtifact = await tg.resolve(pythonArtifactArg ?? null);
 	const requirements = await tg.resolve(requirementsArg);
 	// Construct an env with the standard C/C++ sdks, the Rust toolchain, Python, and libffi (needed by cffi, a common native extension build dependency).
-	const certFile = tg`${std.caCertificates()}/cacert.pem`;
-	const toolchains = std.env.arg(
-		std.sdk(),
-		rust.self(),
-		pythonArtifact,
-		libffi.build(),
-		{
-			SSL_CERT_FILE: certFile,
-			CARGO_HTTP_CAINFO: certFile,
-		},
-	);
+	const certFile = options.bootstrap
+		? null
+		: tg`${std.caCertificates()}/cacert.pem`;
+	const toolchains = options.bootstrap
+		? std.env.compose(pythonArtifact, options.env ?? null)
+		: std.env.compose(
+				rust.env({ proxy: false }),
+				pythonArtifact,
+				libffi.build(),
+				{
+					SSL_CERT_FILE: certFile,
+					CARGO_HTTP_CAINFO: certFile,
+				},
+				options.env ?? null,
+			);
 
 	// Download the requirements specified in any requirements.txt files.
-	const downloads = await $`
+	const run = (script: tg.Unresolved<tg.Template>) =>
+		std.phases
+			.run({
+				...std.args.optional("bootstrap", options.bootstrap),
+				...std.args.optional("sandbox", options.sandbox),
+				checksum: "sha256:any",
+				network: true,
+				env: toolchains,
+				phases: { build: script },
+			})
+			.then(tg.Directory.expect);
+	const downloads = await run(tg`
 			mkdir work
 			cd work
 			mkdir tmp
-			export TMPDIR=tmp
+			export TMPDIR="$PWD/tmp"
 			mkdir -p ${tg.output}
 
 			# Set up a writable CARGO_HOME for Rust-based packages.
@@ -44,23 +59,19 @@ export async function install(
 				--no-deps        \\
 				--require-hashes \\
 				--disable-pip-version-check \\
-				-r ${requirements}`
-		.env(toolchains)
-		.checksum("sha256:any")
-		.network(true)
-		.then(tg.Directory.expect);
+				-r ${requirements}`);
 
 	let installedBins = tg.directory();
 	let installedSitePackages = await tg.directory();
 
 	// For each download, install to a local directory.
 	for await (const [name, file] of downloads) {
-		const installed = await $`
+		const installed = await run(tg`
 				mkdir work
 				cd work
 				cp "${file}" "${name}"
 				mkdir tmp
-				export TMPDIR=tmp
+				export TMPDIR="$PWD/tmp"
 				export PYTHONUSERBASE=${tg.output}
 				mkdir -p ${tg.output}
 
@@ -74,16 +85,15 @@ export async function install(
 					--disable-pip-version-check \\
 					--user                      \\
 					--no-deps                   \\
-				${name} || true # allow failure, needed to skip unnecessary errors in pip install.`
-			.env(toolchains)
-			.checksum("sha256:any")
-			.network(true)
-			.then(tg.Directory.expect);
+				"${name}"`);
 
 		// Get any site-packages or bin directories that were installed by pip.
-		const sitePackages = await installed.tryGet(
-			`lib/python${versionString()}/site-packages`,
+		const lib = await installed.tryGet("lib");
+		if (!(lib instanceof tg.Directory)) continue;
+		const version = Object.keys(await lib.entries).find((name) =>
+			name.startsWith("python"),
 		);
+		const sitePackages = await lib.tryGet(`${version}/site-packages`);
 		if (!(sitePackages instanceof tg.Directory)) {
 			continue;
 		}
@@ -107,11 +117,10 @@ export async function install(
 		["bin"]: installedBins,
 		["lib/python3/site-packages"]: installedSitePackages,
 	});
-	console.log("INSTALLED", installed.id);
 
-	const interpreter = await tg.symlink(
-		tg`${pythonArtifact}/bin/python${versionString()}`,
-	);
+	const interpreter = pythonArtifact
+		? await tg.symlink(tg`${pythonArtifact}/bin/python3`)
+		: undefined;
 
 	return wrapScripts(
 		interpreter,
