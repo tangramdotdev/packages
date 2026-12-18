@@ -144,8 +144,8 @@ export async function test() {
 	};
 	await std.assert.pkg(build, spec);
 
-	// Print the source information of a recipe, as the Tangram release does for the AUR.
-	const recipe = tg.file(`pkgname=hello-bin
+	// Print the source information of a PKGBUILD, as the Tangram release does for the AUR.
+	const pkgbuild = tg.file(`pkgname=hello-bin
 pkgver=1.0.0
 pkgrel=1
 pkgdesc='A test package'
@@ -167,7 +167,7 @@ package() {
 	const srcinfo = await $`
 		set -eu
 		mkdir package
-		cp ${recipe} package/PKGBUILD
+		cp ${pkgbuild} package/PKGBUILD
 		cd package
 		BUILDDIR=$PWD PKGDEST=$PWD SRCDEST=$PWD makepkg --printsrcinfo > ${tg.output}
 	`

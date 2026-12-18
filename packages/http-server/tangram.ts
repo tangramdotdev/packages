@@ -39,20 +39,13 @@ export type Arg = std.args.BasePackageArg & {
 
 export async function build(...args: tg.Args<Arg>) {
 	const {
-		build,
-		host,
-		nodejs: nodeArgs = {},
+		nodejs: overrides = {},
 		source: source_,
+		...options
 	} = await std.packages.applyArgs<Arg>(...args);
-
 	return nodejs.build(
-		{
-			build,
-			host,
-			source: source_ ?? source(),
-			packageLock,
-		},
-		nodeArgs,
+		{ ...options, source: source_ ?? source(), packageLock },
+		overrides,
 	);
 }
 

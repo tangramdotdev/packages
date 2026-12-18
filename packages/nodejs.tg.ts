@@ -94,6 +94,7 @@ export async function self(args?: tg.Unresolved<ToolchainArg>) {
 }
 
 export async function test() {
+	await testCallerEnv();
 	const node = self();
 	return await $`
 		set -x
@@ -105,6 +106,26 @@ export async function test() {
 	`.env(node);
 }
 
+/** A caller can override NODE_PATH independently of the local dependencies. */
+export async function testCallerEnv() {
+	const source = await tg.directory({
+		"package.json": tg.file(
+			JSON.stringify({
+				scripts: {
+					build: 'test "$NODE_PATH" = caller && test -L node_modules || exit 1',
+				},
+			}),
+		),
+		"package-lock.json": tg.file('{"packages":{}}'),
+	});
+	await build({
+		bootstrap: true,
+		env: std.env.compose(std.bootstrap.utils(), { NODE_PATH: "caller" }),
+		source,
+	});
+	return true;
+}
+
 type PackageJson = {
 	bin?: Record<string, string>;
 	scripts?: {
@@ -114,7 +135,8 @@ type PackageJson = {
 
 export default self;
 
-export type Arg = {
+export type Arg = std.args.Execution & {
+	dependencies?: std.args.DependencyArgs;
 	/** The machine performing the compilation. */
 	build?: string;
 
@@ -151,69 +173,49 @@ export type ResolvedArg = Omit<Arg, "deps" | "env"> & {
 	build: string;
 	host: string;
 	source: tg.Directory;
-	env?: tg.Unresolved<std.env.Arg>;
+	env?: std.env.Arg;
 };
 
 /** Resolve nodejs args to a mutable arg object. Returns an Arg with build, host, and source guaranteed to be resolved. */
-export async function arg(...args: tg.Args<any>): Promise<ResolvedArg> {
-	// biome-ignore lint/suspicious/noExplicitAny: Arg contains non-Value types (deps).
-	const collect = await tg.Args.apply<
-		any,
-		tg.ValueOrMaybeMutationMap<any>,
-		any
+export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
+	const { deps, source, ...options } = await tg.Args.apply<
+		Arg,
+		tg.ValueOrMaybeMutationMap<Arg>,
+		Arg
 	>({
 		args,
-		map: async (arg) => arg,
+		map: (arg) => arg,
 		reduce: {
-			env: (a, b) => std.env.arg(a ?? null, b ?? null),
-			sdk: (a, b) => std.sdk.mergeArg(a, b),
-			subtreeEnv: (a, b) => std.env.arg(a ?? null, b ?? null),
-			subtreeSdk: (a, b) => std.sdk.mergeArg(a, b),
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+			sdk: std.sdk.mergeArg,
+			subtreeEnv: (a, b) => std.env.compose(a ?? null, b ?? null),
+			subtreeSdk: std.sdk.mergeArg,
 		},
 	});
-
-	const {
-		build: build_,
-		deps,
-		env: userEnv,
-		host: host_,
-		source,
-		...rest
-	} = collect;
-
-	tg.assert(source !== undefined, "source must be defined");
-
-	// Determine build and host triples.
-	const host = host_ ?? std.triple.host();
-	const build = build_ ?? host;
-
-	// Build dependencies and create env.
-	const depsConfig = await std.deps.resolveConfig(deps);
-	const depsEnv = depsConfig
-		? await std.deps.env(depsConfig, {
-				build,
-				host,
-				sdk: rest.sdk,
-				env: userEnv,
-				subtreeEnv: rest.subtreeEnv,
-				subtreeSdk: rest.subtreeSdk,
-			})
-		: undefined;
-
-	// Merge env: deps env → user env.
-	const env = await std.env.arg(depsEnv ?? null, userEnv ?? null);
-
-	return {
-		build,
-		host,
-		source,
-		env,
-		...rest,
-	};
+	tg.assert(source, "provide a source directory");
+	const host = options.host ?? std.triple.host();
+	const build = options.build ?? host;
+	const env = await std.deps.env(
+		deps ?? undefined,
+		{ ...options, build, host },
+		{ utils: false },
+	);
+	return { ...options, build, env, host, source };
 }
 
-// biome-ignore lint/suspicious/noExplicitAny: Args are contravariant, requiring type erasure here.
-export async function build(...args: tg.Args<any>) {
+export function toolchain(arg: Arg = {}) {
+	const host = arg.build ?? arg.host ?? std.triple.host();
+	return std.env.compose(
+		arg.sdk === "none" ? null : std.sdk(arg.sdk ?? {}, { host }),
+		self({ host }),
+	);
+}
+
+export function env(arg?: Arg) {
+	return std.env(toolchain(arg));
+}
+
+export async function build(...args: tg.Args<Arg>) {
 	const resolved = await arg(...args);
 	const {
 		build,
@@ -223,8 +225,12 @@ export async function build(...args: tg.Args<any>) {
 		source,
 	} = resolved;
 
-	const node = await self(std.triple.rotate({ build, host }));
-	const interpreter = await node.get("bin/node").then(tg.File.expect);
+	const tools = resolved.bootstrap ? null : await toolchain(resolved);
+	const node = await std.env.whichArtifact({
+		env: await std.env.compose(tools, env_ ?? null),
+		name: "node",
+	});
+	const interpreter = await node?.get("bin/node").then(tg.File.expect);
 
 	// Retrieve and parse the package.json, package-lock.json files.
 	const packageJsonFile = tg.File.expect(await source.get("package.json"));
@@ -255,13 +261,17 @@ export async function build(...args: tg.Args<any>) {
 			for (const [name, path] of Object.entries(pkg.bin)) {
 				// Use a symlink to preserve the directory context so that relative requires work.
 				const executable = tg.symlink(tg`${devDependencies}/${dst}/${path}`);
-				const wrapped = std.wrap({
-					executable,
-					interpreter,
-					env: {
-						NODE_PATH: tg`${devDependencies}/node_modules`,
-					},
-				});
+				const wrapped = interpreter
+					? std.wrap({
+							executable,
+							interpreter,
+							env: {
+								NODE_PATH: tg.Mutation.setIfUnset(
+									tg`${devDependencies}/node_modules`,
+								),
+							},
+						})
+					: executable;
 				devBins = tg.directory(devBins, {
 					[`bin/${name}`]: wrapped,
 				});
@@ -273,28 +283,48 @@ export async function build(...args: tg.Args<any>) {
 	if (packageJson.scripts?.build) {
 		defaultBuildCommand = packageJson.scripts?.build;
 	}
-	const sdk = await tg.build(std.sdk, { host });
-	const env = await std.env.arg(
-		sdk,
-		node,
+	const env = await std.env.compose(
+		tools,
 		devBins,
 		{ NODE_PATH: tg`${devDependencies}/node_modules` },
 		env_ ?? null,
 	);
-
-	const built = await $`
+	const built = await std.phases
+		.run({
+			...std.args.optional("bootstrap", resolved.bootstrap),
+			...std.args.optional("sandbox", resolved.sandbox),
+			env,
+			host: std.triple.archAndOs(build),
+			phases: {
+				build: tg`
 		mkdir -p ${tg.output}
 		cd ${tg.output}
 		cp -R "${source}/." .
-		ln -s "$NODE_PATH" node_modules
+		ln -s "${devDependencies}/node_modules" node_modules
 		${defaultBuildCommand}
 		unlink node_modules
-	`
-		.env(env)
+	`,
+			},
+		})
 		.then(tg.Directory.expect);
 
 	// If the package contained any bin entries we return a bin directory with them wrapped.
-	if (packageJson.bin) {
+	if (packageJson.bin && !node) {
+		const bin: Record<string, tg.Unresolved<tg.File>> = {};
+		for (const [name, path] of Object.entries(packageJson.bin)) {
+			const entry = "'" + path.replaceAll("'", "'\\''") + "'";
+			bin[name] = tg.file(
+				`#!/bin/sh
+root=$(dirname "$0")/..
+export NODE_PATH="\${NODE_PATH:+$NODE_PATH:}$root/node_modules"
+exec node "$root/build"/${entry} "$@"
+`,
+				{ executable: true },
+			);
+		}
+		return tg.directory(dependencies, { bin, build: built });
+	}
+	if (packageJson.bin && node) {
 		const bin = wrapBin(node, built, packageJson.bin, dependencies);
 		return tg.directory(bin, {
 			build: built,

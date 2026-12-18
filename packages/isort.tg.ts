@@ -34,16 +34,12 @@ export function source() {
 export type Arg = std.args.BasePackageArg;
 
 export async function build(...args: tg.Args<Arg>) {
-	const {
-		build,
-		host,
-		source: source_,
-	} = await std.packages.applyArgs<Arg>(...args);
-
+	const { source: source_, ...options } = await std.packages.applyArgs<Arg>(
+		...args,
+	);
 	return python.build({
-		build,
-		host,
-		source: source_ ?? (await source()),
+		...options,
+		source: source_ ?? source(),
 		version: metadata.version,
 	});
 }

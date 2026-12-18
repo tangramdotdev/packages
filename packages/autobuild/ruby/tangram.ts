@@ -1,6 +1,5 @@
-import * as std from "std" with { source: "../../std" };
 import * as ruby from "ruby" with { source: "../../ruby" };
-import { wrapScripts } from "../common";
+import { type Arg, wrapScripts } from "../common";
 
 export const metadata = {
 	name: "autobuild-ruby",
@@ -8,43 +7,11 @@ export const metadata = {
 	tag: "autobuild-ruby/0.0.0",
 };
 
-export type Arg = {
-	build?: string;
-	env?: std.env.Arg;
-	host?: string;
-	source: tg.Directory;
-};
+export const env = ruby.env;
 
-export async function plain(arg: tg.Unresolved<Arg>) {
-	const resolved = await tg.resolve(arg);
-	const { env: envArg, source } = resolved;
-
-	const env_ =
-		envArg ??
-		(await std.env.arg(
-			env({ build: resolved.build ?? null, host: resolved.host ?? null }),
-			envArg ?? null,
-		));
-	const toolchain = await ruby.self();
-	const interpreter = await toolchain.get("bin/ruby").then(tg.File.expect);
-	return wrapScripts({
-		directory: source,
-		extension: ".rb",
-		interpreter,
-		env: env_,
-	});
+export function plain(arg: tg.Unresolved<Arg>) {
+	return wrapScripts(arg, ".rb", "ruby", env);
 }
 
 export default plain;
-
-type EnvArg = {
-	build?: string | null;
-	host?: string | null;
-};
-
-export async function env(arg: tg.Unresolved<EnvArg>) {
-	const { build: build_, host: host_ } = arg ? await tg.resolve(arg) : {};
-	const host = host_ ?? std.triple.host();
-	const build = build_ ?? host;
-	return std.env(ruby.self({ ...std.triple.rotate({ build, host }) }));
-}
+export type { Arg } from "../common";

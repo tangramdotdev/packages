@@ -34,7 +34,7 @@ export async function source() {
 	});
 }
 
-type Arg = {
+type Arg = std.args.Execution & {
 	build?: string;
 	python?: python.BuildArg;
 	host?: string;
@@ -43,23 +43,18 @@ type Arg = {
 
 export async function build(...args: tg.Args<Arg>) {
 	const {
-		build,
-		python: pythonArg = {},
-		host,
+		python: overrides = {},
 		source: source_,
+		...options
 	} = await std.packages.applyArgs<Arg>(...args);
-
-	const sourceArtifact = source_ ?? (await source());
-
 	return python.build(
 		{
-			build,
-			source: sourceArtifact,
+			...options,
+			source: source_ ?? source(),
 			pyprojectToml,
 			python: { requirements },
-			host,
 		},
-		pythonArg,
+		overrides,
 	);
 }
 

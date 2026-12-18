@@ -6,27 +6,47 @@ export const metadata = {
 	tag: "autobuild-common/0.0.0",
 };
 
-export type WrapScriptsArg = std.wrap.ArgObject & {
-	directory: tg.Directory;
-	extension: string;
+export type Arg = std.args.Execution & {
+	build?: string;
 	env?: std.env.Arg;
+	host?: string;
+	source: tg.Directory;
 };
 
-/** Wrap all the scripts with a given extension to use the given interpreter */
+export type EnvArg = { build: string; host: string };
+
+/** Use the selected interpreter or resolve it from the host when the script runs. */
 export async function wrapScripts(
-	arg: tg.Unresolved<WrapScriptsArg>,
-): Promise<tg.Directory> {
-	const resolved = await tg.resolve(arg);
-	const { directory, env, extension, ...wrapArg } = resolved;
-	let ret = resolved.directory;
-	for await (const [name, artifact] of resolved.directory) {
-		if (name.endsWith(extension) && artifact instanceof tg.File) {
-			ret = await tg.directory(ret, {
-				[`${name}`]: std.wrap(artifact, wrapArg, {
+	arg: tg.Unresolved<Arg>,
+	extension: string,
+	name: string,
+	defaults: (arg: EnvArg) => tg.Unresolved<std.env.Arg>,
+) {
+	const {
+		bootstrap,
+		build,
+		env,
+		host = std.triple.host(),
+		source,
+	} = await tg.resolve(arg);
+	const tools = await std.env.compose(
+		bootstrap ? null : defaults({ build: build ?? host, host }),
+		env ?? null,
+	);
+	const runtime = await std.env.whichArtifact({ env: tools, name });
+	let output = source;
+	for await (const [path, file] of source) {
+		if (!path.endsWith(extension) || !(file instanceof tg.File)) continue;
+		const script = runtime
+			? std.wrap(file, {
+					interpreter: tg.symlink(tg`${runtime}/bin/${name}`),
 					...std.args.optional("env", env),
-				}),
-			});
-		}
+				})
+			: tg.file(
+					`#!/usr/bin/env ${name}\n${(await file.text).replace(/^#![^\n]*\n?/, "")}`,
+					{ executable: true },
+				);
+		output = await tg.directory(output, { [path]: script });
 	}
-	return ret;
+	return output;
 }
