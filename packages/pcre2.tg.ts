@@ -32,8 +32,8 @@ function source() {
 
 export type Arg = std.autotools.Arg;
 
-export async function build(...args: tg.Args<Arg>) {
-	const arg = await std.autotools.arg(
+export function build(...args: tg.Args<Arg>) {
+	return std.autotools.build(
 		{
 			source: source(),
 			phases: {
@@ -44,15 +44,6 @@ export async function build(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
-	let phases = arg.phases ?? null;
-	if (arg.build !== arg.host) {
-		phases = await std.phases.arg(phases, {
-			configure: {
-				args: [`--build=${arg.build}`, `--host=${arg.host}`],
-			},
-		});
-	}
-	return std.autotools.build({ ...arg, phases });
 }
 
 export default build;

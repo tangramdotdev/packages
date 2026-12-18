@@ -69,27 +69,21 @@ export async function self(...args: tg.Args<Arg>) {
 		{ source: source(), deps, setRuntimeLibraryPath: true },
 		...args,
 	);
-	const { build: build_, host, source: sourceDir } = arg;
+	const { host, source: sourceDir } = arg;
 	const os = std.triple.os(host);
 
 	// Get individual artifacts for env and libraryPaths wrapping.
-	const artifacts = await std.deps.artifacts(deps, {
-		build: build_,
-		host,
-		...std.args.optional("sdk", arg.sdk),
-		...std.args.optional("subtreeEnv", arg.subtreeEnv),
-		...std.args.optional("subtreeSdk", arg.subtreeSdk),
-	});
+	const artifacts = await std.deps.artifacts(deps, arg);
 	const artifactList = Object.values(artifacts).filter(
 		(v): v is tg.Directory => v !== undefined,
 	);
 
 	const configureArgs = [
-		"--parallel=$(nproc)",
+		os === "darwin" ? "--parallel=8" : "--parallel=$(nproc)",
 		"--system-curl",
 		"--",
-		`-DCMAKE_LIBRARY_PATH="$(echo $LIBRARY_PATH | tr ':' ';')"`,
-		`-DCMAKE_INCLUDE_PATH="$(echo $CPATH | tr ':' ';');$(echo | cc -E -Wp,-v - 2>&1 >/dev/null | sed -n 's|^ /|/|p' | tr '\\n' ';')"`,
+		`-DCMAKE_LIBRARY_PATH="$(echo \${LIBRARY_PATH:-} | tr ':' ';')"`,
+		`-DCMAKE_INCLUDE_PATH="$(echo \${CPATH:-} | tr ':' ';');$(echo | cc -E -Wp,-v - 2>&1 >/dev/null | sed -n 's|^ /|/|p' | tr '\\n' ';')"`,
 	];
 	const prepare = {
 		command: tg.Mutation.prefix("mkdir work && cd work", "\n"),
@@ -99,15 +93,20 @@ export async function self(...args: tg.Args<Arg>) {
 		args: configureArgs,
 	};
 
-	const env = await std.env.arg(...artifactList, arg.env ?? null);
+	const env = await std.env.compose(...artifactList, arg.env ?? null);
 
 	let result = await std.autotools.build({
 		...arg,
+		deps: null,
+		setRuntimeLibraryPath: !arg.bootstrap && arg.setRuntimeLibraryPath === true,
 		env,
-		phases: { prepare, configure },
+		phases: [
+			{ prepare, configure },
+			...(Array.isArray(arg.phases) ? arg.phases : [arg.phases ?? {}]),
+		],
 	});
 
-	if (os === "linux") {
+	if (!arg.bootstrap && os === "linux") {
 		const libraryPaths = artifactList.map((dir) =>
 			dir.get("lib").then(tg.Directory.expect),
 		);
@@ -124,190 +123,42 @@ export async function self(...args: tg.Args<Arg>) {
 
 export default self;
 
-export type BuildArg = {
-	/** The machine performing the compilation. */
-	build?: string | null;
-
-	/** Path to use for the build directory. Default: "build". */
-	buildDir?: string;
-
-	/** If the build requires network access, provide a checksum or the string "any" to accept any result. */
-	checksum?: tg.Checksum | null;
-
-	/** The CPU bounds for the build's sandbox, in hardware threads. A number is a maximum, and `{ min }` reserves that many threads without capping the build. Default: the runner's default. */
+type Options = {
 	cpu?: number | tg.Sandbox.Cpu;
-
-	/** Debug mode will enable additional log output, allow failures in subprocesses, and include a folder of logs at ${tg.output}/.tangram_logs. Default: false */
-	debug?: boolean;
-
-	/** Dependencies configuration. */
-	deps?: std.deps.ConfigArg | null;
-
-	/** Any environment to add to the target. */
-	env?: std.env.Arg | null;
-
-	/** Should the build environment include `m4`, `bison`, `perl`, and `gettext`? Default: true. */
-	extended?: boolean;
-
-	/** Should the flags include FORTIFY_SOURCE? `false` will disable, `true` will default to 3, values less than 0 or greater than 3 will throw an error. Default: 3. */
-	fortifySource?: boolean | number | null;
-
-	/** Use full RELRO? Will use partial if disabled. May cause long start-up times in large programs. Default: true. */
-	fullRelro?: boolean;
-
-	/** Which generator to use. Default: "Ninja" */
 	generator?: "Ninja" | "Unix Makefiles";
-
-	/** Should we add the extra set of hardening CFLAGS? Default: true */
-	hardeningCFlags?: boolean;
-
-	/** The computer this build should get compiled on. */
-	host?: string | null;
-
-	/** The value to pass to `-march` in the default CFLAGS. Default: undefined. */
-	march?: string | null;
-
-	/** The memory bounds for the build's sandbox, in bytes. A number is a maximum, and `{ min }` reserves that much memory without capping the build. Default: the runner's default. */
 	memory?: number | tg.Sandbox.Resource;
-
-	/** The value to pass to `-mtune` in the default CFLAGS. Default: "generic". */
-	mtune?: string | null;
-
-	/** A name for the build process. */
-	processName?: string | null;
-
-	/** Should this build have network access? Must set a checksum to enable. Default: false. */
-	network?: boolean;
-
-	/** The optlevel to pass. Defaults to "2" */
-	opt?: "1" | "2" | "3" | "s" | "z" | "fast" | null;
-
-	/** Override the default phase order. Default: ["configure", "build", "install"]. */
-	order?: Array<string> | null;
-
-	/** Should make jobs run in parallel? Default: false until new branch. */
 	parallel?: boolean | number | null;
-
-	/** Override the phases. */
-	phases?: std.phases.Arg | std.phases.Arg[] | null;
-
-	/** Compile with `-pipe`? This option allows the compiler to use pipes instead of temporary files internally, speeding up compilation at the cost of increased memory. Disable if compiling in low-memory environments. This has no effect on the output. Default: true. */
-	pipe?: boolean;
-
-	/** Should the build environment include pkg-config? Default: true */
-	pkgConfig?: boolean;
-
-	/** The filepath to use as the installation prefix. Usually the default is what you want here. */
-	prefixPath?: tg.Template.Arg | null;
-
-	/** Arguments to use for the SDK. */
-	sdk?: std.sdk.Arg | null;
-
-	/** The source to build. Can be a Directory or a template path that resolves to a directory. */
-	source?: tg.Directory | tg.Template | null;
-
-	/** Environment to propagate to all dependencies in the subtree. */
-	subtreeEnv?: std.env.Arg;
-
-	/** SDK configuration to propagate to all dependencies in the subtree. */
-	subtreeSdk?: std.sdk.Arg | null;
-
-	/** Should executables be stripped? Default is true. */
-	stripExecutables?: boolean;
-
-	/** The computer this build produces executables for. */
 	target?: string | null;
-
-	/** Export native executables in bin, sbin, and libexec without Tangram wrappers or artifact dependencies. Select static dependencies through the project's CMake options. */
+	/** Export native executables that use system libraries. */
 	unwrapped?: boolean | std.sdk.UnwrappedArg;
 };
 
-/** The result of arg() - a BuildArg with build, host, and source guaranteed to be resolved. */
-export type ResolvedArg = Omit<
-	BuildArg,
-	"build" | "host" | "source" | "phases"
-> & {
-	build: string;
-	host: string;
-	source: tg.Directory | tg.Template;
-	/** User phases - either a single Arg or array of Args. Array form preserves mutations until merged with defaults. */
-	phases?: std.phases.Arg | Array<std.phases.Arg>;
-};
+export type BuildArg = std.cc.BuildArg & Options;
+export type ResolvedArg = std.cc.ResolvedBuildArg & Options;
 
-/** Resolve cmake args to a mutable arg object. Returns a BuildArg with build, host, and source guaranteed to be resolved. */
-export async function arg(...args: tg.Args<BuildArg>): Promise<ResolvedArg> {
-	type MergedArg = Omit<BuildArg, "phases"> & {
-		phases: Array<std.phases.Arg>;
-	};
-	const merged = await tg.Args.apply<BuildArg, MergedArg, MergedArg>({
-		args,
-		map: async (arg) => {
-			const phases = Array.isArray(arg.phases)
-				? arg.phases
-				: arg.phases !== undefined && arg.phases !== null
-					? [arg.phases]
-					: [];
-			return {
-				...arg,
-				phases,
-			} as MergedArg;
-		},
-		reduce: {
-			env: (a, b) => std.env.arg(a ?? null, b ?? null),
-			phases: "append",
-			sdk: (a, b) => std.sdk.mergeArg(a, b),
-			subtreeEnv: (a, b) => std.env.arg(a ?? null, b ?? null),
-			subtreeSdk: (a, b) => std.sdk.mergeArg(a, b),
-		},
-	});
+export function arg(...args: tg.Args<BuildArg>): Promise<ResolvedArg> {
+	return std.cc.buildArg(...args);
+}
 
-	const {
-		build: build_,
-		deps,
-		env: userEnv,
-		host: host_,
-		phases: userPhaseArgs = [],
-		source: source_,
-		...rest
-	} = merged;
-
-	tg.assert(
-		source_ !== undefined && source_ !== null,
-		"source must be defined",
+/** Compose CMake and its generator with the compiler for the selected target. */
+export function toolchain(
+	arg: std.cc.EnvArg & { generator?: BuildArg["generator"] },
+) {
+	const host = arg.build ?? arg.host;
+	const generator =
+		arg.generator === "Unix Makefiles"
+			? tg.build(make.build, { host })
+			: tg.build(ninja.build, { host });
+	return std.env.compose(
+		arg.sdk === "none" ? null : std.cc.crossEnv(host, arg.host),
+		std.cc.env(arg),
+		tg.build(self, { host }),
+		generator,
 	);
-	const source = await tg.resolve(source_);
+}
 
-	// Determine build and host triples.
-	const host = host_ ?? std.triple.host();
-	const build = build_ ?? host;
-
-	// Build dependencies and create env.
-	const depsConfig = await std.deps.resolveConfig(deps);
-	const depsEnv = depsConfig
-		? await std.deps.env(depsConfig, {
-				build,
-				host,
-				...std.args.optional("sdk", rest.sdk),
-				...std.args.optional("env", userEnv),
-				...std.args.optional("subtreeEnv", rest.subtreeEnv),
-				...std.args.optional("subtreeSdk", rest.subtreeSdk),
-			})
-		: undefined;
-
-	// Merge phases.
-	const mergedPhases = await std.phases.arg(...userPhaseArgs);
-
-	// Merge env: deps env → user env.
-	const env = await std.env.arg(depsEnv ?? null, userEnv ?? null);
-
-	return {
-		build,
-		host,
-		source,
-		env,
-		phases: mergedPhases,
-		...rest,
-	};
+export function env(arg: Parameters<typeof toolchain>[0]) {
+	return std.env(toolchain(arg));
 }
 
 /** Construct a cmake package build target. */
@@ -320,71 +171,32 @@ export async function build(...args: tg.Args<BuildArg>) {
 		cpu,
 		debug = false,
 		env: userEnv,
-		extended = true,
-		fortifySource: fortifySource_ = 2,
-		fullRelro = true,
 		generator = "Ninja",
-		hardeningCFlags = true,
 		host,
-		march,
 		memory,
-		mtune = "generic",
 		processName,
 		network = false,
-		opt = "2",
 		order,
 		parallel = true,
 		phases: userPhaseArgs,
-		pkgConfig = true,
-		pipe = true,
 		prefixPath = tg`${tg.output}`,
-		sdk: sdkArg,
 		source,
-		stripExecutables = true,
 		target: target_,
 		unwrapped = false,
 	} = resolved;
 
 	const target = target_ ?? host;
-	const os = std.triple.os(host);
+	const os = std.triple.os(build_);
 
-	// Set up env.
-	let envs: Array<tg.Unresolved<std.env.Arg>> = [];
+	const env = await std.env.compose(
+		resolved.bootstrap
+			? null
+			: toolchain({ ...resolved, host: target, env: null }),
+		userEnv ?? null,
+	);
 
-	// Add C/C++ compiler environment (flags, SDK, build tools).
-	const ccEnv = await std.cc.env({
-		host: unwrapped ? target : host,
-		build: build_,
-		extended,
-		fortifySource: fortifySource_ ?? 2,
-		fullRelro,
-		hardeningCFlags,
-		...std.args.optional("march", march),
-		mtune: mtune ?? "generic",
-		opt: opt ?? "2",
-		pipe,
-		pkgConfig,
-		...std.args.optional("sdk", sdkArg),
-		stripExecutables,
-		unwrapped,
-	});
-	envs.push(ccEnv);
-
-	// Add cmake to env.
-	const cmakeArtifact = await tg.build(self, { host });
-	envs.push(cmakeArtifact);
-
-	// If the generator is ninja, add ninja to env.
-	if (generator === "Ninja") {
-		envs.push(await tg.build(ninja.build, { host }));
-	} else if (generator === "Unix Makefiles") {
-		envs.push(await tg.build(make.build, { host }));
-	}
-
-	// Include any user-defined env with higher precedence than the SDK and cmake settings.
-	const env = await std.env.arg(...envs, userEnv ?? null);
-
-	const ccName = host !== target ? `${target}-cc` : `cc`;
+	const cross =
+		std.sdk.canonicalTriple(build_) !== std.sdk.canonicalTriple(target);
 
 	// Define default phases.
 	const configureArgs = [
@@ -394,8 +206,14 @@ export async function build(...args: tg.Args<BuildArg>) {
 		`"${generator}"`,
 		tg`-DCMAKE_INSTALL_PREFIX=${prefixPath}`,
 		`-DCMAKE_INSTALL_LIBDIR=lib`,
+		...(cross
+			? [
+					`-DCMAKE_SYSTEM_NAME=${std.triple.os(target) === "darwin" ? "Darwin" : "Linux"}`,
+					`-DCMAKE_SYSTEM_PROCESSOR=${std.triple.arch(target)}`,
+				]
+			: []),
 		`-DCMAKE_LIBRARY_PATH="$(printenv LIBRARY_PATH | tr ':' ';')"`,
-		`-DCMAKE_INCLUDE_PATH="$(printenv CPATH | tr ':' ';');$(echo | ${ccName} -E -Wp,-v - 2>&1 >/dev/null | sed -n 's|^ /|/|p' | tr '\\n' ';')"`,
+		`-DCMAKE_INCLUDE_PATH="$(printenv CPATH | tr ':' ';');$(echo | \${CC:-cc} -E -Wp,-v - 2>&1 >/dev/null | sed -n 's|^ /|/|p' | tr '\\n' ';')"`,
 		`-B`,
 		buildDir,
 	];
@@ -429,20 +247,12 @@ export async function build(...args: tg.Args<BuildArg>) {
 			: {}),
 	};
 
-	// Normalize user phases to array for merging.
-	const userPhasesArray = Array.isArray(userPhaseArgs)
-		? userPhaseArgs
-		: userPhaseArgs !== undefined
-			? [userPhaseArgs]
-			: [];
-
-	// Merge default phases with user phases.
-	const mergedPhases = await std.phases.arg(defaultPhases, ...userPhasesArray);
-
-	const system = std.triple.archAndOs(host);
+	const mergedPhases = await std.phases.arg(defaultPhases, userPhaseArgs);
+	const system = std.triple.archAndOs(build_);
 	const output = await std.phases
 		.run({
-			utils: "bootstrap",
+			...std.args.optional("bootstrap", resolved.bootstrap),
+			...std.args.optional("sandbox", resolved.sandbox),
 			debug,
 			phases: mergedPhases,
 			env,
@@ -464,7 +274,25 @@ export async function build(...args: tg.Args<BuildArg>) {
 		: output;
 }
 
+/** A supplied environment must be sufficient even with bootstrap enabled. */
+export async function testSuppliedTools() {
+	const source = await tg.directory({
+		"CMakeLists.txt": tg.file(
+			"cmake_minimum_required(VERSION 3.20)\nproject(hello C)\nadd_executable(hello main.c)\ninstall(TARGETS hello DESTINATION bin)\n",
+		),
+		"main.c": tg.file("int main(void) { return 0; }\n"),
+	});
+	const output = await build({
+		bootstrap: true,
+		source,
+		env: env({ host: std.triple.host() }),
+		phases: { install: { post: 'test -x "$TANGRAM_OUTPUT/bin/hello"' } },
+	});
+	await std.build`${output}/bin/hello`;
+}
+
 export async function test() {
+	await testSuppliedTools();
 	await testCheckTypeSize();
 	await testDependencyXattrs();
 	await testInstallTargets();
