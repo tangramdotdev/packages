@@ -282,15 +282,15 @@ export async function test() {
 	}
 
 	const binaries = [
-		hasVersion("bundle", "4.0.3"),
-		hasVersion("bundler", "4.0.3"),
-		hasVersion("erb", "6.0.1"),
-		hasVersion("gem", "4.0.3"),
+		hasVersion("bundle", "4.0.16"),
+		hasVersion("bundler", "4.0.16"),
+		hasVersion("erb", "6.0.1.1"),
+		hasVersion("gem", "4.0.16"),
 		hasVersion("irb", "1.16.0"),
 		hasVersion("racc", "1.8.1"),
-		hasVersion("rdoc", "7.0.3"),
+		hasVersion("rdoc", "7.0.4"),
 		hasVersion("ruby", metadata.version),
-		hasVersion("ri", "7.0.3"),
+		hasVersion("ri", "7.0.4"),
 	];
 	const spec = {
 		...std.assert.defaultSpec(metadata),
