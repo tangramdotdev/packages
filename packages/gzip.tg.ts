@@ -7,6 +7,7 @@ export const metadata = {
 	license: "GPL-3.0-or-later",
 	name: "gzip",
 	repository: "https://git.savannah.gnu.org/git/gzip.git",
+	run: "gzip",
 	version: "1.15",
 	tag: "gzip/1.15",
 	provides: {

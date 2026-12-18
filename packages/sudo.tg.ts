@@ -8,6 +8,7 @@ export const metadata = {
 	license: "https://github.com/sudo-project/sudo/blob/main/LICENSE.md",
 	name: "sudo",
 	repository: "https://github.com/sudo-project/sudo",
+	run: "sudo",
 	version: "1.9.17p2",
 	tag: "sudo/1.9.17p2",
 	provides: {

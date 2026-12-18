@@ -10,6 +10,7 @@ export const metadata = {
 	license: "GPL-3.0-or-later",
 	name: "libtool",
 	repository: "https://git.savannah.gnu.org/git/libtool.git",
+	run: "libtool",
 	version: "2.6.2",
 	tag: "libtool/2.6.2",
 	provides: {

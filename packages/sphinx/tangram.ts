@@ -8,6 +8,7 @@ export const metadata = {
 	license: "BSD-2-Clause",
 	name: "sphinx",
 	repository: "https://github.com/sphinx-doc/sphinx",
+	run: "sphinx-build",
 	version: "9.1.0",
 	tag: "sphinx/9.1.0",
 	provides: {

@@ -15,6 +15,7 @@ export const metadata = {
 	license:
 		"https://github.com/llvm/llvm-project/blob/llvmorg-23.1.6/LICENSE.TXT",
 	repository: "https://github.com/llvm/llvm-project/",
+	run: "clang",
 	version: "23.1.6",
 	tag: "llvm/23.1.6",
 };

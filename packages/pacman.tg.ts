@@ -19,6 +19,7 @@ export const metadata = {
 	license: "GPL-2.0-or-later",
 	name: "pacman",
 	repository: "https://gitlab.archlinux.org/pacman/pacman",
+	run: "pacman",
 	version: "7.1.0",
 	tag: "pacman/7.1.0",
 	provides: {

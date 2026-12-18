@@ -11,6 +11,7 @@ export const metadata = {
 	license: "GPL-3.0-or-later",
 	name: "autoconf",
 	repository: "https://git.savannah.gnu.org/git/autoconf.git",
+	run: "autoconf",
 	version: "2.73",
 	tag: "autoconf/2.73",
 	provides: {

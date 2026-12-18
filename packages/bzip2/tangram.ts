@@ -10,6 +10,7 @@ export const metadata = {
 		"https://sourceware.org/git/?p=bzip2.git;a=blob;f=LICENSE;hb=6a8690fc8d26c815e798c588f796eabe9d684cf0",
 	name: "bzip2",
 	repository: "https://sourceware.org/git/bzip2.git",
+	run: "bzip2",
 	version: "1.0.8",
 	tag: "bzip2/1.0.8",
 	provides: {

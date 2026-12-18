@@ -5,6 +5,7 @@ export const metadata = {
 	homepage: "https://www.nasm.us/",
 	name: "nasm",
 	repository: "https://github.com/netwide-assembler/nasm",
+	run: "nasm",
 	version: "3.02",
 	tag: "nasm/3.02",
 	provides: {

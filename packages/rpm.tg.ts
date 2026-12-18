@@ -26,6 +26,7 @@ export const metadata = {
 	license: "GPL-2.0-or-later",
 	name: "rpm",
 	repository: "https://github.com/rpm-software-management/rpm",
+	run: "rpm",
 	version: "6.1.0",
 	tag: "rpm/6.1.0",
 	provides: {

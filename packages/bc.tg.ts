@@ -6,6 +6,7 @@ export const metadata = {
 	name: "bc",
 	license: "BSD-2-Clause",
 	repository: "https://github.com/gavinhoward/bc",
+	run: "bc",
 	version: "7.1.0",
 	tag: "bc/7.1.0",
 	provides: {
