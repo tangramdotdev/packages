@@ -81,9 +81,11 @@ export async function build(...args: tg.Args<Arg>) {
 	envs.push({
 		CFLAGS: tg.Mutation.suffix("-Wno-implicit-function-declaration", " "),
 	});
-	const env = std.env.arg(...envs, env_ ?? null);
+	const env = std.env.compose(...envs, env_ ?? null);
 
 	const output = await std.autotools.build({
+		...std.args.optional("bootstrap", arg.bootstrap),
+		...std.args.optional("sandbox", arg.sandbox),
 		build,
 		host,
 		defaultCrossArgs: false,

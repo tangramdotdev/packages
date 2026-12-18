@@ -6,7 +6,7 @@ import {
 } from "./args.tg.ts";
 
 /** Minimal constraint for package arg types. Only requires host for test execution. The host is nullable so that every builder arg satisfies this constraint, because `BasePackageArg` and the builder args all declare `host?: string | null`. */
-export type MinimalPackageArg = {
+export type MinimalPackageArg = std.args.Execution & {
 	host?: string | null;
 };
 
@@ -23,7 +23,9 @@ export async function buildCommandOutput<T extends MinimalPackageArg>(
 	if (typeof cmd === "function") {
 		return await (cmd as (...args: Array<T>) => PromiseLike<tg.Directory>)(arg);
 	}
-	return tg.Directory.expect(await cmd.build(arg));
+	return tg.Directory.expect(
+		await (arg.sandbox === false ? cmd.run(arg) : cmd.build(arg)),
+	);
 }
 
 /** After application, the resulting type always has concrete values for build, host, and sdk. */
@@ -47,7 +49,11 @@ export type ResolvedPackageArg<T extends BasePackageArg> = Omit<
 };
 
 export type ResolvedDependencyArgs = {
-	[key: string]: ResolvedPackageArg<BasePackageArg> | boolean | tg.Directory;
+	[key: string]:
+		| ResolvedPackageArg<BasePackageArg>
+		| boolean
+		| "host"
+		| tg.Directory;
 };
 
 /** Resolve a dependency's `sdk` field. `"none"` passes through untouched, and anything else resolves to a concrete argument object so that every resolved dependency carries one. */
@@ -112,83 +118,44 @@ export async function applyArgs<T extends PackageArg>(
 			continue;
 		}
 		for (let [key, value] of Object.entries(dependency)) {
-			// Convert true to empty object
-			if (value === true) {
-				if (!(key in resolvedDependencies)) {
-					value = {
-						build,
-						dependencies: {},
-						env: {},
-						host,
-						sdk: {},
-					};
-				}
-			}
-
-			// A directory replaces whatever preceded it, in the same way a boolean does. It must be handled before the merge paths below, because spreading a directory would discard it.
-			if (value instanceof tg.Directory) {
+			if (
+				value instanceof tg.Directory ||
+				value === "host" ||
+				value === false
+			) {
 				resolvedDependencies[key] = value;
 				continue;
 			}
-
-			const existing = resolvedDependencies[key];
-			// A boolean and a directory have no fields to merge, so a later argument object replaces one rather than merging into it.
-			if (typeof existing === "boolean" || existing instanceof tg.Directory) {
-				if (typeof value === "boolean") {
-					resolvedDependencies[key] = value;
-				} else {
-					resolvedDependencies[key] = {
-						// Spread value first to preserve package-specific options.
-						...value,
-						build,
-						dependencies:
-							(value.dependencies
-								? (
-										await applyArgs({
-											dependencies: value.dependencies as DependencyArgs,
-										})
-									).dependencies
-								: {}) ?? {},
-						env: await std.env.compose((value.env as std.env.Arg) ?? null),
-						host,
-						sdk: await resolveDependencySdk(
-							null,
-							value.sdk as std.sdk.Arg | undefined,
-						),
-					};
-				}
-			} else {
-				if (typeof value === "boolean") {
-					resolvedDependencies[key] = value;
-				} else {
-					resolvedDependencies[key] = {
-						// Spread existing then value to preserve package-specific options.
-						...existing,
-						...value,
-						build: existing?.build ?? build,
-						dependencies:
-							(value.dependencies
-								? (
-										await applyArgs({
-											dependencies: {
-												...existing?.dependencies,
-												...(value.dependencies as DependencyArgs),
-											},
-										})
-									).dependencies
-								: existing?.dependencies) ?? {},
-						env: await std.env.compose(
-							existing?.env ?? null,
-							(value.env as std.env.Arg) ?? null,
-						),
-						host: existing?.host ?? host,
-						sdk: await resolveDependencySdk(
-							existing?.sdk,
-							value.sdk as std.sdk.Arg | undefined,
-						),
-					};
-				}
-			}
+			const previous = resolvedDependencies[key];
+			const existing =
+				typeof previous === "object" && !(previous instanceof tg.Directory)
+					? previous
+					: undefined;
+			const options = value === true ? {} : value;
+			resolvedDependencies[key] = {
+				...existing,
+				...options,
+				build,
+				host,
+				dependencies: options.dependencies
+					? ((
+							await applyArgs({
+								dependencies: {
+									...existing?.dependencies,
+									...(options.dependencies as DependencyArgs),
+								},
+							})
+						).dependencies ?? {})
+					: (existing?.dependencies ?? {}),
+				env: await std.env.compose(
+					existing?.env ?? null,
+					(options.env as std.env.Arg) ?? null,
+				),
+				sdk: await resolveDependencySdk(
+					existing?.sdk,
+					options.sdk as std.sdk.Arg | undefined,
+				),
+			};
 		}
 	}
 
@@ -318,6 +285,8 @@ export namespace deps {
 
 	/** Context required for deps resolution. */
 	export type Context = {
+		bootstrap?: boolean;
+		sandbox?: boolean;
 		build: string;
 		host: string;
 		sdk?: std.sdk.Arg;
@@ -335,7 +304,7 @@ export namespace deps {
 	 *
 	 * The resolved argument of every builder satisfies this shape, so the argument may be passed directly without reconstructing a context. `Context` differs only in rejecting `null`, so every `Context` is also a `ContextArg`.
 	 */
-	export type ContextArg = {
+	export type ContextArg = std.args.Execution & {
 		build: string;
 		/** Dependency argument overrides from user input. The build and host fields are added automatically. */
 		dependencies?: std.args.DependencyArgs | null;
@@ -354,6 +323,8 @@ export namespace deps {
 		return {
 			build,
 			host,
+			...std.args.optional("bootstrap", arg.bootstrap),
+			...std.args.optional("sandbox", arg.sandbox),
 			...std.args.optional("dependencies", dependencies),
 			...std.args.optional("env", env),
 			...std.args.optional("sdk", sdk),
@@ -514,17 +485,12 @@ export namespace deps {
 		ctxArg: ContextArg,
 		{ utils = true }: { utils?: boolean } = {},
 	): Promise<std.env.EnvObject> {
-		const compose = utils ? std.env.arg : std.env.compose;
-		const ctx = context(ctxArg);
-		const config = await resolveConfig(configArg);
-		if (!config) {
-			return compose(ctx.env ?? null);
-		}
-		const artifactMap = await artifacts(config, ctx);
+		const compose = utils && !ctxArg.bootstrap ? std.env.arg : std.env.compose;
+		const artifactMap = configArg ? await artifacts(configArg, ctxArg) : {};
 		const artifactList = Object.values(artifactMap).filter(
 			(v): v is tg.Directory => v !== undefined,
 		);
-		return compose(...artifactList, ctx.env ?? null);
+		return compose(...artifactList, ctxArg.env ?? null);
 	}
 
 	/** Resolve a deps config to individual artifacts by name. */
@@ -548,7 +514,11 @@ export namespace deps {
 			const arg = dependencies[key];
 
 			// Skip the dependencies the caller disabled and those excluded by their condition.
-			if (!enabled[key]) {
+			if (
+				!enabled[key] ||
+				arg === "host" ||
+				(ctx.bootstrap && arg === undefined)
+			) {
 				artifactMap[key] = undefined;
 				continue;
 			}
@@ -571,42 +541,26 @@ export namespace deps {
 				continue;
 			}
 
-			// Prepare build argument.
-			// Dependencies receive subtreeSdk as their sdk, and subtree* propagate down.
-			// Plain sdk/env do NOT inherit to dependencies.
-			const host_ = setHostToBuild ? build : host;
-			let buildArg: Record<string, unknown>;
-			if (arg === undefined || typeof arg === "boolean") {
-				buildArg = {
-					build,
-					host: host_,
-					sdk: subtreeSdk ?? {},
-					...(subtreeSdk !== undefined ? { subtreeSdk } : {}),
-					...(subtreeEnv !== undefined ? { subtreeEnv } : {}),
-				};
-			} else {
-				// When user provides custom sdk for a dependency, merge with subtreeSdk.
-				const argSdk = arg.sdk as std.sdk.Arg | undefined;
-				const mergedSdk = argSdk
-					? ((await std.sdk.mergeArg(subtreeSdk, argSdk)) ?? {})
-					: (subtreeSdk ?? {});
-				// Allow the dependency to override the subtree values, otherwise propagate.
-				const argSubtreeSdk =
-					(arg as Record<string, unknown>).subtreeSdk ?? subtreeSdk;
-				const argSubtreeEnv =
-					(arg as Record<string, unknown>).subtreeEnv ?? subtreeEnv;
-				buildArg = {
-					...arg,
-					build,
-					host: host_,
-					sdk: mergedSdk,
-					...(argSubtreeSdk !== undefined ? { subtreeSdk: argSubtreeSdk } : {}),
-					...(argSubtreeEnv !== undefined ? { subtreeEnv: argSubtreeEnv } : {}),
-				};
-			}
-
-			// Build the dependency.
-			let output = await buildCommandOutput(spec.build, buildArg);
+			// Only subtree options flow into the child. Its own overrides take precedence.
+			const options: BasePackageArg = typeof arg === "object" ? arg : {};
+			const env =
+				subtreeEnv === undefined
+					? options.env
+					: await std.env.compose(subtreeEnv, options.env ?? null);
+			const sdk = options.sdk
+				? await std.sdk.mergeArg(subtreeSdk, options.sdk)
+				: subtreeSdk;
+			let output = await buildCommandOutput(spec.build, {
+				...options,
+				build,
+				host: setHostToBuild ? build : host,
+				sdk: sdk ?? {},
+				...std.args.optional("env", env),
+				...std.args.optional("subtreeSdk", options.subtreeSdk ?? subtreeSdk),
+				...std.args.optional("subtreeEnv", options.subtreeEnv ?? subtreeEnv),
+				...std.args.optional("bootstrap", ctx.bootstrap),
+				...std.args.optional("sandbox", ctx.sandbox),
+			});
 
 			// Filter subdirs if needed.
 			if (subdirs !== undefined) {

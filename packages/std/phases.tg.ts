@@ -6,9 +6,11 @@ import * as std from "./tangram.ts";
 export type Arg = PhasesArg;
 
 /** Argument type for run() - execution metadata plus phases. Every field must be a `tg.Value`, because `run` is passed to `tg.build` as a function. */
-export type RunArg = {
-	/** Run the script under the bootstrap shell and utils rather than the std ones. */
-	bootstrap?: boolean;
+export type RunArg = std.args.Execution & {
+	/** Use the minimal shell and bootstrap utilities when building the SDK itself. */
+	utils?: "bootstrap";
+	/** Keep the current directory when the build script selects its own workspace. */
+	cd?: boolean;
 	checksum?: tg.Checksum | null;
 	/** The CPU bounds for the sandbox, in hardware threads. A number is a maximum. */
 	cpu?: number | tg.Sandbox.Cpu | null;
@@ -22,24 +24,16 @@ export type RunArg = {
 	network?: boolean;
 	/** The phases to run, and the order to run them in. Phases absent from the order are skipped. */
 	order?: Array<string> | null;
-	phases?: PhasesArg | null;
+	/** Merge the phase definitions in the order supplied. */
+	phases?: PhasesArg | PhasesArg[] | null;
 	/** The name to display for the process. */
 	processName?: string | null;
 };
 
 /** The result of merging `RunArg`s. Envs accumulate into a list so the process builder merges them, and the phases are resolved. */
-type MergedRunArg = {
-	bootstrap?: boolean;
-	checksum?: tg.Checksum | null;
-	cpu?: number | tg.Sandbox.Cpu | null;
-	debug?: boolean;
+type MergedRunArg = Omit<RunArg, "env" | "phases"> & {
 	env?: Array<std.env.Arg> | null;
-	host?: string | null;
-	memory?: number | tg.Sandbox.Resource | null;
-	network?: boolean;
-	order?: Array<string> | null;
 	phases?: Phases;
-	processName?: string | null;
 };
 
 /** Resolved phases after merging. */
@@ -100,7 +94,10 @@ export type PhaseArgObject = {
 /** Construct a script and run it. */
 export async function run(...args: tg.Args<RunArg>) {
 	const {
-		bootstrap = false,
+		bootstrap,
+		cd = true,
+		sandbox,
+		utils,
 		checksum,
 		cpu,
 		network = false,
@@ -131,12 +128,14 @@ export async function run(...args: tg.Args<RunArg>) {
 	if (debug) {
 		script = tg`${empty}
 		set -x
-		set +e
 		export LOGDIR=${tg.output}/.tangram_logs
 		mkdir -p "$LOGDIR"
 		export buildlog=$LOGDIR/build.log
 		start=$(date +%s)
-		echo "Running phases: ${order.join(", ")}\n" | tee "$buildlog"`;
+		echo "Running phases: ${order.join(", ")}\n" | tee "$buildlog"
+		# Keep the failure handler separate from any exit traps installed by the phases.
+		trap 'if [ -f "$LOGDIR/current" ]; then cat "$LOGDIR/current" >&2; fi' EXIT
+		(`;
 	} else {
 		script = empty;
 	}
@@ -159,10 +158,11 @@ export async function run(...args: tg.Args<RunArg>) {
 					${phaseName}_start=$(date +%s)
 					${phaseName}_log=$LOGDIR/${phaseName}_phase.log
 					echo "Running ${phaseName} phase:" | tee -a "$buildlog"
-					echo "${phaseTemplate}" | tee -a "$buildlog"
-					echo "${phaseTemplate}" | tee "$${phaseName}_log"
-					echo "----------------------------------------" | tee -a "$${phaseName}_log"
-					(${phaseTemplate}) 2>&1 | tee -a "$${phaseName}_log"
+					{
+						${phaseTemplate}
+					} > "$LOGDIR/current" 2>&1
+					mv "$LOGDIR/current" "$${phaseName}_log"
+					cat "$${phaseName}_log"
 					${phaseName}_end=$(date +%s)
 					${phaseName}_duration=$(( ${phaseName}_end - ${phaseName}_start ))
 					echo "${phaseName} phase completed in $${phaseName}_duration seconds" | tee -a "$buildlog"
@@ -177,15 +177,20 @@ export async function run(...args: tg.Args<RunArg>) {
 	}
 	if (debug) {
 		script = tg`${script}
+		)
 		end=$(date +%s)
 		duration=$(( end - start ))
 		echo "Build completed in $duration seconds" | tee -a "$buildlog"
 		`;
 	}
 
-	// The shell must be chosen before the template, so select it here rather than toggling it on the constructed builder.
-	const shell = bootstrap ? std.shBootstrap : std.sh;
-	let builder = std.build(shell`${script}`);
+	const shell = std.sh({
+		bootstrap: bootstrap === true || utils === "bootstrap",
+		cd,
+		...std.args.optional("utils", utils),
+	});
+	const execute = sandbox === false ? std.run : std.build;
+	let builder = execute(shell`${script}`);
 	// The shell contributes the utils env, so an absent env must not be forwarded as `null`, which would clear it.
 	for (const env of envs ?? []) {
 		builder = builder.env(env);
@@ -199,6 +204,7 @@ export async function run(...args: tg.Args<RunArg>) {
 	if (processName !== undefined && processName !== null) {
 		builder = builder.named(processName);
 	}
+	if (sandbox === false) return await builder;
 	if (network) {
 		builder = builder.network(network);
 	}
@@ -340,139 +346,45 @@ export function isCommandBody(
 	);
 }
 
-/** Internal type for phase arg processing. */
-type PhaseArgIntermediate = {
-	body?: BodyArg;
-	pre?: BodyArg;
-	post?: BodyArg;
-};
-
-/** Convert a PhaseArg to PhaseArgIntermediate. */
-function toPhaseArgIntermediate(
-	arg?: PhaseArg,
-): PhaseArgIntermediate | "unset" | "set_if_unset" {
-	if (arg === undefined) {
-		return {};
-	} else if (arg instanceof tg.Mutation) {
-		if (arg.inner.kind === "unset") {
-			return "unset";
-		} else if (arg.inner.kind === "set") {
-			// Unwrap the set mutation and process the inner value.
-			const inner = arg.inner.value;
-			if (inner === undefined) {
-				return {};
-			} else if (isPhaseArgObject(inner)) {
-				return inner;
-			} else if (isBodyArg(inner)) {
-				return { body: inner };
-			} else {
-				throw new Error(`Unexpected value in set mutation: ${inner}`);
-			}
-		} else if (arg.inner.kind === "set_if_unset") {
-			// Return marker so we can handle set_if_unset at the phase level.
-			return "set_if_unset";
-		} else if (arg.inner.kind === "prefix" || arg.inner.kind === "suffix") {
-			// prefix/suffix mutations apply to the body.
-			return { body: arg as tg.Mutation<tg.Template.Arg> };
-		} else {
-			throw new Error(`Unexpected mutation kind for phase: ${arg.inner.kind}`);
-		}
-	} else if (isPhaseArgObject(arg)) {
-		return arg;
-	} else if (isBodyArg(arg)) {
-		return { body: arg };
-	} else {
-		throw new Error(`Unexpected phase arg type: ${arg}`);
-	}
-}
-
-/** Extract the inner value from a set_if_unset mutation. */
-function extractSetIfUnsetValue(arg: PhaseArg): PhaseArgIntermediate {
-	if (!(arg instanceof tg.Mutation) || arg.inner.kind !== "set_if_unset") {
-		throw new Error("Expected set_if_unset mutation");
-	}
-	const inner = arg.inner.value;
-	if (inner === undefined) {
-		return {};
-	} else if (isPhaseArgObject(inner)) {
-		return inner;
-	} else if (isBodyArg(inner)) {
-		return { body: inner };
-	} else {
-		throw new Error(`Unexpected value in set_if_unset mutation: ${inner}`);
-	}
-}
-
-/** Merge phase args into a resolved Phase. */
+/** Merge the phase bodies and hooks in argument order. */
 export async function mergePhaseArgs(
 	...args: Array<tg.Unresolved<PhaseArg | null>>
 ): Promise<Phase | undefined> {
 	const resolved = await Promise.all(args.map(tg.resolve));
+	let phase: Partial<Phase> | undefined;
+	for (const arg of resolved) {
+		if (arg === null) continue;
 
-	// Merge the phase arg objects, tracking state for set_if_unset.
-	let body: ScriptBody | CommandBody | undefined;
-	let pre: ScriptBody | CommandBody | undefined;
-	let post: ScriptBody | CommandBody | undefined;
-	let hasContent = false;
+		// A hook alone also counts as an existing phase.
+		const mutation = arg instanceof tg.Mutation ? arg.inner : undefined;
+		if (mutation?.kind === "unset") return undefined;
+		if (mutation?.kind === "set_if_unset" && phase) continue;
+		const value =
+			mutation?.kind === "set" || mutation?.kind === "set_if_unset"
+				? mutation.value
+				: arg;
+		if (value === undefined) continue;
 
-	for (let i = 0; i < resolved.length; i++) {
-		const arg = resolved[i];
-		if (arg === null) {
-			continue;
-		}
-		const intermediate = toPhaseArgIntermediate(arg);
-
-		if (intermediate === "unset") {
-			// Unset clears the phase entirely.
-			return undefined;
-		} else if (intermediate === "set_if_unset") {
-			// Only apply if no content has been set yet.
-			if (!hasContent) {
-				const value = extractSetIfUnsetValue(arg as PhaseArg);
-				if (value.body !== undefined) {
-					body = await mergeBodyArgs(body, value.body);
-					hasContent = true;
-				}
-				if (value.pre !== undefined) {
-					pre = await mergeBodyArgs(pre, value.pre);
-					hasContent = true;
-				}
-				if (value.post !== undefined) {
-					post = await mergeBodyArgs(post, value.post);
-					hasContent = true;
-				}
-			}
-			// If hasContent is true, skip the set_if_unset.
-		} else {
-			// Regular phase arg - merge it.
-			if (intermediate.body !== undefined) {
-				body = await mergeBodyArgs(body, intermediate.body);
-				hasContent = true;
-			}
-			if (intermediate.pre !== undefined) {
-				pre = await mergeBodyArgs(pre, intermediate.pre);
-				hasContent = true;
-			}
-			if (intermediate.post !== undefined) {
-				post = await mergeBodyArgs(post, intermediate.post);
-				hasContent = true;
-			}
+		// Apply each supplied field to the corresponding body or hook.
+		const fields = phaseArgObject(value);
+		for (const key of ["body", "pre", "post"] as const) {
+			const field = fields[key];
+			if (field === undefined) continue;
+			phase ??= {};
+			phase[key] = await mergeBodyArgs(phase[key], field);
 		}
 	}
 
-	// Allow phases with only pre/post hooks (no body) - they will merge with builder defaults.
-	if (body === undefined && pre === undefined && post === undefined) {
-		return undefined;
-	}
+	if (!phase) return undefined;
+	const body = phase.body ?? (await tg.template(""));
 
-	// Create a phase. If body is undefined, use an empty template as placeholder.
-	// The builder will replace this with its default when merging.
-	const finalBody = body ?? (await tg.template(""));
-	return {
-		body: finalBody,
-		...(pre !== undefined ? { pre } : {}),
-		...(post !== undefined ? { post } : {}),
-	};
+	return { ...phase, body };
+}
+
+function phaseArgObject(value: unknown): PhaseArgObject {
+	if (isPhaseArgObject(value)) return value;
+	if (isBodyArg(value)) return { body: value };
+	throw new Error(`unexpected argument ${value} for the phase`);
 }
 
 /** Handle prefix mutation on a body. */
@@ -830,7 +742,7 @@ export async function testBasic() {
 		phases,
 	};
 
-	const output = await run(arg, { bootstrap: true }).then(tg.File.expect);
+	const output = await run(arg, { utils: "bootstrap" }).then(tg.File.expect);
 	const text = await output.text;
 	const expected =
 		"preparing\nconfiguring\nbuilding\nchecking\ninstalling\nfixing up\n";
@@ -861,7 +773,7 @@ export async function testOrder() {
 		order,
 	};
 
-	const output = await run(arg, { bootstrap: true }).then(tg.File.expect);
+	const output = await run(arg, { utils: "bootstrap" }).then(tg.File.expect);
 	const text = await output.text;
 	const expected = "fixing up\npreparing\ninstalling\nbuilding\nconfiguring\n";
 	tg.assert(text === expected);
@@ -954,7 +866,7 @@ export async function testOverride() {
 	tg.assert(resolved.fixup !== undefined, "fixup phase should exist");
 
 	// Also verify the full run still works using the merged phases.
-	const output = await run({ phases: resolved, bootstrap: true }).then(
+	const output = await run({ phases: resolved, utils: "bootstrap" }).then(
 		tg.File.expect,
 	);
 	tg.assert(
@@ -1036,6 +948,15 @@ export async function testSetIfUnset() {
 		`set_if_unset should not override existing, got: ${existingText}`,
 	);
 
+	// A hook alone prevents the fallback from supplying a body.
+	const hooked = await mergePhaseArgs(
+		{ pre: "before" },
+		tg.Mutation.setIfUnset("fallback"),
+		{ post: "after" },
+	);
+	tg.assert(hooked?.pre && hooked.post);
+	tg.assert(isScriptBody(hooked.body) && isEmptyTemplate(hooked.body));
+
 	// When phase does not exist, set_if_unset should set it.
 	const empty: PhasesArg = {};
 	const withFallback = await arg(empty, {
@@ -1096,7 +1017,7 @@ export async function testPrePostHooks() {
 	const output = await run({
 		phases: resolved,
 		order: ["build"],
-		bootstrap: true,
+		utils: "bootstrap",
 	}).then(tg.File.expect);
 	const text = await output.text;
 	tg.assert(
@@ -1220,4 +1141,32 @@ export async function testCommandMutations() {
 	);
 
 	return true;
+}
+
+export async function testPhaseState() {
+	for (const debug of [true, false]) {
+		const output = await run({
+			debug,
+			utils: "bootstrap",
+			phases: [
+				{
+					prepare: "mkdir workspace && cd workspace && export WORD=hello",
+					build: 'echo "$WORD" > result',
+					check: "exit 1",
+					install: tg`mkdir -p ${tg.output} && cp result ${tg.output}/result`,
+				},
+				{
+					prepare: { post: 'export WORD="$WORD world"' },
+					build: tg.Mutation.prefix('WORD="prefix $WORD"', "\n"),
+					check: tg.Mutation.unset(),
+				},
+				{
+					build: tg.Mutation.suffix("echo suffix >> result", "\n"),
+					install: tg.Mutation.setIfUnset("exit 1"),
+				},
+			],
+		}).then(tg.Directory.expect);
+		const result = await output.get("result").then(tg.File.expect);
+		tg.assert((await result.text) === "prefix hello world\nsuffix\n");
+	}
 }

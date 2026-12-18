@@ -305,6 +305,7 @@ export async function parentBuild(
 		libFiles.parentOption = tg.file(resolved.parentOption);
 	const artifacts = await std.deps.artifacts(leafDeps, resolved);
 	const leafDir = artifacts.leaf;
+	if (resolved.bootstrap) tg.assert(!leafDir);
 	if (leafDir) {
 		// Read pkgAOption from leaf (which uses pkgABuild).
 		const optionFile = await leafDir.tryGet("lib/pkgAOption");
@@ -388,7 +389,7 @@ async function testBaseFieldsPreserved() {
 	const pkgAArg = resolved.dependencies?.pkgA;
 	tg.assert(
 		pkgAArg !== undefined &&
-			typeof pkgAArg !== "boolean" &&
+			typeof pkgAArg === "object" &&
 			!(pkgAArg instanceof tg.Directory),
 	);
 	tg.assert(pkgAArg.sdk !== undefined, "sdk preserved");
@@ -835,7 +836,7 @@ async function testDependencySourceOverride() {
 	const pkgAArg = resolved.dependencies?.pkgA;
 	tg.assert(
 		pkgAArg !== undefined &&
-			typeof pkgAArg !== "boolean" &&
+			typeof pkgAArg === "object" &&
 			!(pkgAArg instanceof tg.Directory),
 	);
 	const resolvedSource = pkgAArg.source;
@@ -899,7 +900,7 @@ async function testMergeOrder() {
 		{ dependencies: { pkgA: { pkgAOption: "second" } } },
 	);
 	const pkgAArg = resolved.dependencies?.pkgA;
-	tg.assert(pkgAArg !== undefined && typeof pkgAArg !== "boolean");
+	tg.assert(pkgAArg !== undefined && typeof pkgAArg === "object");
 	tg.assert(
 		(pkgAArg as PkgAArg).pkgAOption === "second",
 		"later overrides earlier",
@@ -1107,6 +1108,7 @@ export async function test() {
 		testConfigureArgsIgnoreUndeclaredFlags(),
 		testDepsContextNormalizesNulls(),
 		testDependencySourceOverride(),
+		testBootstrapDependencies(),
 		testDependencyArtifactOverride(),
 		testDependencyArtifactOverrideFiltersByKind(),
 		testMergeOrder(),
@@ -1119,4 +1121,88 @@ export async function test() {
 		testPhaseMerge(),
 	]);
 	return true;
+}
+
+export async function suppliedToolBuild(
+	...args: tg.Args<std.args.BasePackageArg>
+) {
+	const arg = await std.packages.applyArgs<std.args.BasePackageArg>(...args);
+	tg.assert(arg.bootstrap);
+	return std.phases
+		.run({
+			bootstrap: arg.bootstrap,
+			...std.args.optional("sandbox", arg.sandbox),
+			...std.args.optional("env", arg.env),
+			phases: {
+				build: tg`mkdir -p ${tg.output}/lib
+			test -z "\${PARENT_ONLY:-}"
+			provided-tool > ${tg.output}/lib/result`,
+			},
+		})
+		.then(tg.Directory.expect);
+}
+
+export async function testBootstrapDependencies() {
+	const host = std.triple.host();
+	const context = { host, build: host, bootstrap: true };
+	const config = await mockDeps();
+	const tools = await tg.directory({
+		"bin/provided-tool": tg.file('#!/bin/sh\necho "$SHARED $CHILD"\n', {
+			executable: true,
+		}),
+	});
+	const env = await std.deps.env(mockDeps, {
+		...context,
+		dependencies: { buildtimeDep: tools },
+		env: { PARENT_ONLY: "private" },
+	});
+	tg.assert(await std.env.tryWhich({ env, name: "provided-tool" }));
+	const parent = await std.env.getKey({ env, key: "PARENT_ONLY" });
+	tg.assert(templateText(parent) === "private");
+	tg.assert(!(await std.env.providesUtils(env)));
+
+	const child = await std.deps.artifacts(
+		std.deps({ child: suppliedToolBuild }),
+		{
+			...context,
+			env: { PARENT_ONLY: "private" },
+			subtreeEnv: std.env.compose(std.bootstrap.utils(host), tools, {
+				SHARED: "shared",
+				CHILD: "default",
+			}),
+			dependencies: { child: { env: { CHILD: "override" } } },
+		},
+	);
+	tg.assert(child.child);
+	tg.assert(
+		(await readFileText(child.child, "lib/result")) === "shared override\n",
+	);
+	const defaults = await std.deps.artifacts(config, context);
+	const explicit = await std.deps.artifacts(transitiveDeps, {
+		...context,
+		dependencies: { parent: true },
+	});
+	tg.assert(explicit.parent);
+	tg.assert(std.deps.enabledMap(config, context).pkgA && !defaults.pkgA);
+	const supplied = await tg.directory({ lib: { marker: tg.file("provided") } });
+	for (const bootstrap of [true, false]) {
+		const args = await std.packages.applyArgs<MockDepsArg>(
+			{ bootstrap, dependencies: { pkgA: { pkgAOption: "old" } } },
+			{ dependencies: { pkgA: "host", pkgB: false } },
+		);
+		const enabled = std.deps.enabledMap(config, std.deps.context(args));
+		tg.assert(enabled.pkgA && !enabled.pkgB);
+		tg.assert(!(await std.deps.artifacts(config, args)).pkgA);
+		for (const pkgA of [true, supplied, { pkgAOption: "new" }] as const) {
+			const overrides = await std.packages.applyArgs<MockDepsArg>(args, {
+				dependencies: { pkgA },
+			});
+			const artifact = (await std.deps.artifacts(config, overrides)).pkgA;
+			tg.assert(artifact);
+			if (pkgA === supplied)
+				tg.assert((await readFileText(artifact, "lib/marker")) === "provided");
+			else if (pkgA !== true)
+				tg.assert((await readFileText(artifact, "lib/pkgAOption")) === "new");
+		}
+	}
 }

@@ -2853,6 +2853,7 @@ function isManifestTemplate(
 	return (
 		typeof arg === "object" &&
 		arg !== null &&
+		!(arg instanceof tg.Template) &&
 		"components" in arg &&
 		typeof arg.components === "object" &&
 		arg.components instanceof Array &&
@@ -3058,7 +3059,7 @@ export function argAndEnvDumpCross() {
 
 /**
  * Reproduces the wrapper SEGV that occurs when a wrapped binary is invoked on
- * a host that has neither /.tangram/store nor /opt/tangram/store.
+ * a host without a default store directory.
  */
 export async function demoFindStoreDirHostRun() {
 	const exe = await argAndEnvDump();
@@ -3478,6 +3479,22 @@ export async function testBasicCross() {
 	);
 
 	return wrapper;
+}
+
+export async function testLongEnvironmentTemplate() {
+	const prefix = "x".repeat(4096);
+	const file = await tg.file("tail");
+	const command = await std.wrap({
+		buildToolchain: bootstrap.sdk(),
+		executable: 'printf "%s" "$LONG_VALUE"',
+		env: {
+			LONG_VALUE: tg`${prefix}${file}`,
+			EMPTY_FLAGS: tg.Mutation.suffix(tg.template(), " "),
+		},
+	});
+	await std.build(std.shBootstrap`test "$(${command})" = "${prefix}${file}"
+		touch ${tg.output}`);
+	return true;
 }
 
 export async function testContentExecutable() {

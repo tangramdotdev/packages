@@ -92,7 +92,7 @@ export async function kernelHeaders(arg?: tg.Unresolved<Arg>) {
 			.build(
 				std.phases.run,
 				{
-					bootstrap: true,
+					utils: "bootstrap",
 					env,
 					phases: { build, install },
 					order,

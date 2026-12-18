@@ -1,6 +1,6 @@
 import * as std from "./tangram.ts";
 
-export type Arg = {
+export type Arg = std.args.Execution & {
 	/** The machine performing the compilation. */
 	build?: string | null;
 
@@ -125,17 +125,9 @@ export type Arg = {
 export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	const resolved = await arg(...args);
 
-	// If deps were provided, resolve them to env.
-	let depsEnv = resolved.env;
-	const depsConfig = await std.deps.resolveConfig(resolved.deps);
-	if (depsConfig) {
-		// The resolved argument already satisfies `ContextArg`, and `deps.context` drops the
-		// fields that are null or unset, so it may be forwarded directly.
-		depsEnv = await std.deps.env(depsConfig, {
-			...resolved,
-			...std.args.optional("env", depsEnv),
-		});
-	}
+	const depsEnv = await std.deps.env(resolved.deps ?? undefined, resolved, {
+		utils: false,
+	});
 
 	// For the top-level package, the subtree SDK applies to this build as well, and the build's own argument takes precedence.
 	const effectiveSdk = await std.sdk.mergeArg(
@@ -188,6 +180,7 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 
 	// Add C/C++ compiler environment (flags, SDK, build tools).
 	const ccEnv = await std.cc.env({
+		...std.args.optional("bootstrap", resolved.bootstrap),
 		host,
 		build,
 		...std.args.optional("buildTools", buildTools),
@@ -208,7 +201,7 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	envs.push(ccEnv);
 
 	// When cross-compiling, point the standard tool variables at the cross toolchain. The toolchain prefix is the canonical host triple, where the output runs.
-	if (defaultCrossEnv && isCross) {
+	if (!resolved.bootstrap && defaultCrossEnv && isCross) {
 		const hostPrefix = `${std.sdkModule.sdk.canonicalTriple(host)}-`;
 		envs.push({
 			CC: `${hostPrefix}cc`,
@@ -219,7 +212,7 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 
 	// Include any user-defined env with higher precedence than the SDK and autotools settings. A build that brings its own toolchain also brings its own utilities, so only a build with an SDK gets the standard set.
 	const env =
-		effectiveSdk === "none"
+		resolved.bootstrap || effectiveSdk === "none"
 			? await std.env.compose(...envs, userEnv ?? null)
 			: await std.env.arg(...envs, userEnv ?? null);
 
@@ -308,7 +301,11 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	const mergedPhases = await std.phases.arg(defaultPhases, ...userPhasesArray);
 
 	const result = std.phases.run({
-		bootstrap: true,
+		...std.args.optional("bootstrap", resolved.bootstrap),
+		...std.args.optional("sandbox", resolved.sandbox),
+		...(!resolved.bootstrap && effectiveSdk === "none"
+			? { utils: "bootstrap" as const }
+			: {}),
 		debug,
 		phases: mergedPhases,
 		env,

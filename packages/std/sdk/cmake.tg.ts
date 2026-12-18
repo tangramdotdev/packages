@@ -352,7 +352,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 	const system = std.triple.archAndOs(host);
 	const output = await std.phases
 		.run({
-			bootstrap: true,
+			utils: "bootstrap",
 			debug,
 			phases: mergedPhases,
 			env,
