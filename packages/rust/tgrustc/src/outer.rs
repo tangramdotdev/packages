@@ -184,7 +184,7 @@ impl Early {
 		if !caller::needed(excluded, report.env.as_ref(), false).is_empty() {
 			return Ok(());
 		}
-		let artifact = tg::Artifact::with_referent(report.artifact);
+		let artifact = tg::Artifact::with_id(report.artifact.node);
 		let directory =
 			tg::Directory::with_entries([(report.name.clone(), artifact.clone())].into());
 		directory.store().await?;
@@ -255,7 +255,7 @@ pub(crate) fn sandbox(
 		env,
 		executable: Some(executable),
 		host: Some(tg::host::current().to_owned()),
-		name: Some(name),
+		name: name.into(),
 		retry: std::env::var("TGRUSTC_RETRY").is_ok_and(|value| value == "1"),
 		sandbox: Some(tg::process::SandboxArg::Bool(true)),
 		stderr: tg::process::Stdio::Log,
@@ -1276,7 +1276,7 @@ pub(crate) fn prepend_sdk_to_path(env: &mut tg::value::Map, sdk: tg::Artifact) {
 }
 
 pub(crate) async fn checkin(path: &Path) -> tg::Result<tg::Artifact> {
-	Ok(tg::Artifact::with_referent(checkin_referent(path).await?))
+	Ok(tg::Artifact::with_id(checkin_referent(path).await?.node))
 }
 
 pub(crate) async fn checkin_referent(path: &Path) -> tg::Result<tg::Referent<tg::artifact::Id>> {

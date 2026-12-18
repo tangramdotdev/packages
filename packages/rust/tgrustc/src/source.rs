@@ -67,7 +67,9 @@ async fn checkin_crate(crate_directory: &Path) -> tg::Result<Source> {
 
 	// Place the crate's directory in a new root.
 	let (directory, crate_path) = placement(crate_directory, source_directory.as_deref())?;
-	let mut root = tg::Directory::builder().add(&crate_path, crate_artifact).await?;
+	let mut root = tg::Directory::builder()
+		.add(&crate_path, crate_artifact)
+		.await?;
 
 	// Place each included file at its path in the Cargo source.
 	for file in files {
@@ -512,5 +514,9 @@ fn file_path(path: &Path, source_directory: &Path) -> Option<PathBuf> {
 
 // Place an artifact at a relative path in a new directory.
 async fn place(path: &Path, artifact: tg::Artifact) -> tg::Result<tg::Artifact> {
-	Ok(tg::Directory::builder().add(path, artifact).await?.build().into())
+	Ok(tg::Directory::builder()
+		.add(path, artifact)
+		.await?
+		.build()
+		.into())
 }

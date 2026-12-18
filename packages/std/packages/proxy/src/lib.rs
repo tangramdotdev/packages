@@ -21,11 +21,11 @@ pub fn artifact_path(
 	} else {
 		(referent.node.clone(), None)
 	};
-	let artifact = tg::Artifact::with_referent(referent.clone().map(|_| id));
+	let artifact = tg::Artifact::with_id(id);
 	Ok((artifact, path.filter(|path| !path.is_empty())))
 }
 
-/// Build a template from checkin's authorized root and optional subpath.
+/// Build a template from the checked-in root and optional subpath.
 pub fn template_from_referent(
 	referent: &tg::Referent<tg::artifact::Id>,
 ) -> tg::Result<tg::Template> {
