@@ -16,6 +16,7 @@ export const metadata = {
 	provides: {
 		binaries: [
 			"cp",
+			"install",
 			"ls",
 			"mv",
 			"rm",
@@ -34,20 +35,24 @@ export const metadata = {
 	},
 };
 
-export async function source() {
+type SourceArg = Pick<std.autotools.Arg, "host">;
+
+export async function source(...args: tg.Args<SourceArg>) {
+	const { host } = await std.packages.applyArgs<SourceArg>(...args);
 	const { name, version } = metadata;
 	const checksum =
 		"sha256:a480198559733e9b3da999e90543ac6f888a2caa544d8d664c5a1f17e528e210";
-	let source = await std.download.fromGnu({
+	const source = await std.download.fromGnu({
 		name,
 		version,
 		compression: "xz",
 		checksum,
 	});
 
-	// Apply the xattr preservation patch so that coreutils' own `install`
-	// command preserves extended attributes during `make install`.
-	source = await std.patch(source, alwaysPreserveXattrsPatch);
+	// Only require extended attributes on Linux because GNU cp cannot copy them on macOS.
+	if (std.triple.os(host) === "linux") {
+		return std.patch(source, alwaysPreserveXattrsPatch);
+	}
 
 	return source;
 }
@@ -79,12 +84,26 @@ export function deps() {
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export function self(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
+	const { build, host }: Arg = await tg.Args.apply({
+		args,
+		map: ({ build, host }) => ({ build, host }),
+		reduce: {},
+	});
+	const target = host ?? std.triple.host();
+
+	// Use the build environment's install on macOS to preserve the extended attributes that record wrapper dependencies.
+	const phases =
+		std.triple.os(build ?? target) === "darwin"
+			? { install: { args: ["'INSTALL=install -c'"] } }
+			: {};
+
 	return std.autotools.build(
 		{
-			source: source(),
+			source: source({ host: target }),
 			deps,
 			env: { FORCE_UNSAFE_CONFIGURE: true },
+			phases,
 		},
 		...args,
 	);
@@ -101,5 +120,15 @@ export async function runtime(...args: tg.Args<Arg>) {
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(self, spec);
+	await std.assert.pkg(self, spec);
+
+	const coreutils = await self();
+	const output = await std.build`
+		echo coreutils > input
+		${coreutils}/bin/cp input copy
+		${coreutils}/bin/install copy ${tg.output}
+	`.then(tg.File.expect);
+	tg.assert((await output.text) === "coreutils\n");
+
+	return true;
 }
