@@ -83,10 +83,14 @@ trap 'rm -rf "$work"' EXIT
 ${targetDir === true ? "" : typeof targetDir === "string" ? `export CARGO_TARGET_DIR=${quote(targetDir)}` : 'export CARGO_TARGET_DIR="$work/target"'}
 ${options.network ? "" : "export CARGO_NET_OFFLINE=true"}`;
 
-	const build = `status=0
-cargo build ${args.map(quote).join(" ")}${options.vendorConfig ? ' --config "$CARGO_HOME/config.toml"' : ""} > "$work/messages"${options.captureStderr ? ' 2>"$TANGRAM_OUTPUT/cargo-stderr.log"' : ""} || status=$?
-${options.captureStderr ? 'cat "$TANGRAM_OUTPUT/cargo-stderr.log" >&2' : ""}
-if [ "$status" != 0 ]; then exit "$status"; fi`;
+	const config = options.vendorConfig ? ' --config "$CARGO_HOME/config.toml"' : "";
+	const command = `cargo build ${args.map(quote).join(" ")}${config} > "$work/messages"`;
+	const build = options.captureStderr
+		? `status=0
+${command} 2>"$TANGRAM_OUTPUT/cargo-stderr.log" || status=$?
+cat "$TANGRAM_OUTPUT/cargo-stderr.log" >&2
+if [ "$status" != 0 ]; then exit "$status"; fi`
+		: command;
 
 	// Cargo shares the dev and release directories with the test and bench profiles.
 	const directory =
@@ -116,6 +120,7 @@ while IFS= read -r file; do
 		*.a|*.so|*.dylib) mkdir -p "$TANGRAM_OUTPUT/lib"; copy "$file" "$TANGRAM_OUTPUT/lib/" ;;
 		*) if [ -x "$file" ]; then copy "$file" "$TANGRAM_OUTPUT/bin/"; fi ;;
 	esac
-done < "$work/outputs"`;
+done < "$work/outputs"
+${options.timings ? 'if [ -d "$CARGO_TARGET_DIR/cargo-timings" ]; then cp -R "$CARGO_TARGET_DIR/cargo-timings" "$TANGRAM_OUTPUT/"; fi' : ""}`;
 	return { prepare, build, install };
 }

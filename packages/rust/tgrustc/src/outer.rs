@@ -538,7 +538,7 @@ fn is_test_executable(name: &str) -> bool {
 }
 
 async fn resolve_toolchain(rustc: &str) -> tg::Result<tg::Artifact> {
-	// `TGRUSTC_SANDBOX_TOOLCHAIN` is set by `cargo.run` to swap the host's
+	// `TGRUSTC_SANDBOX_TOOLCHAIN` is set by the Cargo wrapper to swap the host's
 	// rustup toolchain for a wrapped tangram-managed one. When unset (the
 	// `cargo.build` path), the host rustc is already wrapped.
 	if let Some(artifact) = checkin_env_artifact("TGRUSTC_SANDBOX_TOOLCHAIN").await? {

@@ -138,7 +138,7 @@ def run_cargo_build [flags: list<string>]: nothing -> record {
 
 def tg_run_build [label: string, flags: list<string>]: nothing -> record {
     let start = date now
-    let r = (^tg run -b . -- build ...$flags | complete)
+    let r = (^tg run . -- (if ($flags | is-empty) { "dev" } else { "release" }) | complete)
     let elapsed = (date now) - $start
     print_timing $elapsed $r.stderr
     if $r.exit_code != 0 {
@@ -154,15 +154,9 @@ def modify_source [file: string, n: int] {
 
 # Write tangram.ts with a default export that returns the given expression.
 def write_tangram_ts [import_line: string, expression: string] {
-    let source_line = if ($expression | str contains "source") {
-        'import source from "." with { type: "directory" };'
-    } else {
-        ""
-    }
     [$import_line
-        $source_line
         ""
-        "export default async () => {"
+        "export default async (profile: string) => {"
         $"	return ($expression);"
         "};"
     ] | str join "\n" | save -f tangram.ts
@@ -237,7 +231,7 @@ def main [
 
     # ── Mode 1: tg run without proxy ──────────────────────────────────
     print $"=== Mode 1: tg run without proxy [($profile)] ==="
-    write_tangram_ts $import_line "cargo.run({ proxy: false, targetDir: true })"
+    write_tangram_ts $import_line "cargo.build({ source: \".\", profile, bootstrap: true, targetDir: true })"
 
     print "  cargo build (full)..."
     let r = (run_cargo_build $cargo_flags)
@@ -290,10 +284,10 @@ def main [
         print $"=== Mode 2: tg run with proxy + passthrough [($profile)] ==="
 
         # Reuse the existing target directory without recompiling unchanged crates.
-        write_tangram_ts $import_line "cargo.build({ source, targetDir: true })"
         let r = (tg_run_build "tg run (existing target directory)" $cargo_flags)
         assert equal ($r.stderr | lines | where { |l| $l =~ "Compiling" } | length) 0 "unchanged crates were recompiled"
 
+        write_tangram_ts $import_line "cargo.build({ source: \".\", profile, passthrough: true, targetDir: true })"
         # Start fresh so all crates go through the proxy on the first build.
         ^rm -rf target
 
@@ -343,7 +337,7 @@ def main [
         print $"=== Mode 3: tg run with proxy, passthrough=false [($profile)] ==="
 
         ^rm -rf target
-        write_tangram_ts $import_line "cargo.run({ proxy: true, passthrough: false, source, targetDir: true })"
+        write_tangram_ts $import_line "cargo.build({ source: \".\", profile, targetDir: true })"
 
         print "  tg run build (proxy, no passthrough, full from clean)..."
         let r = (tg_run_build "tg run (proxy, no passthrough, full)" $cargo_flags)
@@ -386,10 +380,9 @@ def main [
     # Verify that Cargo receives a custom target path, including its spaces and quote.
     if $use_proxy {
         let custom_target = ($tmp | path join "custom target's files")
-        write_tangram_ts $import_line $"cargo.build\({ source, targetDir: \"($custom_target)\" })"
-        let r = (^tg run -b . -- metadata --format-version 1 --no-deps | complete)
-        assert equal $r.exit_code 0 $"cargo metadata failed: ($r.stderr)"
-        assert equal ($r.stdout | from json | get target_directory) $custom_target "Cargo did not use the custom target directory"
+        write_tangram_ts $import_line $"cargo.build\({ source: \".\", profile, targetDir: \"($custom_target)\" }\)"
+        tg_run_build "packaged build in a custom target" $cargo_flags | ignore
+        assert ($custom_target | path join $target_subdir $bin_name | path exists) "Cargo did not use the custom target directory"
     }
 
     # Cleanup.

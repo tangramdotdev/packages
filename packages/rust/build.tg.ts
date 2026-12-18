@@ -1,59 +1,59 @@
-import { compiler } from "./compiler.tg.ts";
 import * as std from "std" with { source: "../std" };
 import { $ } from "std" with { source: "../std" };
 import tests from "./tests" with { type: "directory" };
-import { rustTriple } from "./tangram.ts";
+import { rustTriple, env as rustEnv, type ToolchainArg } from "./tangram.ts";
 
-export type Arg = {
-	/** The name of the crate. If not provided ,the ID of the source directory will be used. */
-	crateName?: string;
+export type Arg = { build?: string } & ToolchainArg &
+	std.args.Execution & {
+		/** The name of the crate. If not provided ,the ID of the source directory will be used. */
+		crateName?: string;
 
-	/** The type of crate to build */
-	crateType?:
-		| "bin"
-		| "lib"
-		| "rlib"
-		| "dylib"
-		| "cdylib"
-		| "staticlib"
-		| "proc-macro";
+		/** The type of crate to build */
+		crateType?:
+			| "bin"
+			| "lib"
+			| "rlib"
+			| "dylib"
+			| "cdylib"
+			| "staticlib"
+			| "proc-macro";
 
-	/** Which rust edition to use */
-	edition?: "2015" | "2018" | "2021" | "2024";
+		/** Which rust edition to use */
+		edition?: "2015" | "2018" | "2021" | "2024";
 
-	/** Environment variables to set during the build */
-	env?: std.env.Arg;
+		/** Environment variables to set during the build */
+		env?: std.env.Arg;
 
-	/** Arbitrary cfg ooptions to set */
-	cfgOptions?: Array<string>;
+		/** Arbitrary cfg ooptions to set */
+		cfgOptions?: Array<string>;
 
-	/** Host to run `rustc` on */
-	host?: string;
+		/** Host to run `rustc` on */
+		host?: string;
 
-	/** Optimization level */
-	optimizationLevel?: RustOptimizationLevel;
+		/** Optimization level */
+		optimizationLevel?: RustOptimizationLevel;
 
-	/** Whether to enable Link Time Optimization */
-	lto?: boolean | "thin" | "fat";
+		/** Whether to enable Link Time Optimization */
+		lto?: boolean | "thin" | "fat";
 
-	/** Additional flags to pass to rustc */
-	rustcFlags?: Array<string>;
+		/** Additional flags to pass to rustc */
+		rustcFlags?: Array<string>;
 
-	/** Dependencies to include in the build */
-	rustDependencies?: Array<RustDependency>;
+		/** Dependencies to include in the build */
+		rustDependencies?: Array<RustDependency>;
 
-	/** Should we mirror the contents `LIBRARY_PATH` in `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH`? Default: false */
-	setRuntimeLibraryPath?: boolean;
+		/** Should we mirror the contents `LIBRARY_PATH` in `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH`? Default: false */
+		setRuntimeLibraryPath?: boolean;
 
-	/** If a directory, locate either main.rs or lib.rs, and infer the crate type. If a file, must specify the crate type. */
-	source: tg.Directory;
+		/** If a directory, locate either main.rs or lib.rs, and infer the crate type. If a file, must specify the crate type. */
+		source: tg.Directory;
 
-	/** Target to compile for */
-	target?: string;
+		/** Target to compile for */
+		target?: string;
 
-	/** Should we use verbose settings? Default: false */
-	verbose?: boolean;
-};
+		/** Should we use verbose settings? Default: false */
+		verbose?: boolean;
+	};
 
 export type RustOptimizationLevel = "0" | "1" | "2" | "3" | "s" | "z";
 
@@ -71,42 +71,30 @@ export type RustDependency = {
 };
 
 export async function build(...args: tg.Args<Arg>) {
+	const resolved = await std.packages.applyArgs<Arg>(...args);
 	const {
 		crateName: crateName_,
 		crateType: crateType_,
 		edition = "2024",
-		env: env_,
 		cfgOptions,
-		host,
 		lto,
 		optimizationLevel,
 		rustcFlags,
 		rustDependencies,
 		setRuntimeLibraryPath = false,
 		source,
-		target: target_,
 		verbose = false,
-	} = await std.packages.applyArgs<Arg>(...args);
+		...options
+	} = resolved;
+	const { env: env_, host, target: target_ } = options;
 
-	const os = std.triple.os(host);
+	const os = std.triple.os(resolved.build);
 	const target = target_ ?? host;
-	const targetPrefix = host === target ? "" : `${target}-`;
+	const targetPrefix = resolved.build === target ? "" : `${target}-`;
 	const rustTarget = rustTriple(target);
 
 	// Determine crate name.
 	const crateName = crateName_ ?? "main";
-
-	// Collect environments.
-	const envs = [];
-
-	// Obtain the SDK and toolchain.
-	const sdk = await std.sdk({ host, target });
-	envs.push(sdk);
-	const rustToolchain = await compiler({
-		host: rustTriple(host),
-		targets: [rustTarget],
-	});
-	envs.push(rustToolchain);
 
 	// Find the main.rs or lib.rs file.
 	let entrypoint = undefined;
@@ -148,7 +136,9 @@ export async function build(...args: tg.Args<Arg>) {
 
 	// Add flags for the dependencies.
 	flags = flags.concat(
-		await Promise.all((rustDependencies ?? []).map(flagForDependency)),
+		await Promise.all(
+			(rustDependencies ?? []).map((dep) => flagForDependency(dep, options)),
+		),
 	);
 
 	// Add any additional rustc flags per the user options.
@@ -175,12 +165,18 @@ export async function build(...args: tg.Args<Arg>) {
 		pre = `${pre}\nexport ${runtimeLibEnvVar}=$LIBRARY_PATH`;
 	}
 
-	// Combine the envs with the user env last.
-	const env = std.env.arg(...envs, env_ ?? null);
-
-	// Run the rustc command.
-	const result = await std.build`${pre}\n${rustcCommand}`
-		.env(env)
+	const result = await std.phases
+		.run({
+			...std.args.optional("bootstrap", resolved.bootstrap),
+			...std.args.optional("sandbox", resolved.sandbox),
+			env: std.env.compose(
+				resolved.bootstrap
+					? null
+					: rustEnv({ ...options, host: resolved.build, target }),
+				env_ ?? null,
+			),
+			phases: { build: tg`${pre}\n${rustcCommand}` },
+		})
 		.then(tg.Directory.expect);
 
 	return result;
@@ -189,6 +185,8 @@ export async function build(...args: tg.Args<Arg>) {
 /** Produce a --extern flag for the given dependency */
 export async function flagForDependency(
 	dep: RustDependency,
+	options: ToolchainArg &
+		std.args.Execution & { env?: std.env.Arg; build?: string } = {},
 ): Promise<tg.Template.Arg> {
 	// Obtain the source for the dependency.
 	let source = undefined;
@@ -220,8 +218,9 @@ export async function flagForDependency(
 	}
 	tg.assert(source !== undefined);
 
-	// Build the dependency.
+	// Build the dependency with the same toolchain and execution settings.
 	const builtDependency = await build({
+		...options,
 		crateName: dep.name,
 		source,
 	});

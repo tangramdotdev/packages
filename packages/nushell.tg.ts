@@ -37,8 +37,8 @@ export async function build(...args: tg.Args<Arg>) {
 	const arg = await cargo.arg({ source: source() }, ...args);
 	// On macOS, the `libproc` dependency generates its bindings with `bindgen`, which locates libclang through `LIBCLANG_PATH`.
 	const env =
-		std.triple.os(arg.host) === "darwin"
-			? { LIBCLANG_PATH: tg`${await libclang({ host: arg.host })}/lib` }
+		!arg.bootstrap && std.triple.os(arg.build) === "darwin"
+			? { LIBCLANG_PATH: tg`${await libclang({ host: arg.build })}/lib` }
 			: undefined;
 	return cargo.build(arg, std.args.optional("env", env));
 }

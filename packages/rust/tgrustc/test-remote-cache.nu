@@ -79,7 +79,7 @@ def main [
     save_pid $remote_pid
     print $"  Remote server started \(PID ($remote_pid))."
 
-    # Step 2: Evaluate the cargo.run command on the primary server.
+    # Step 2: Evaluate the Cargo environment on the primary server.
     print "Step 2: Building run command on primary..."
     let eval_log = "/tmp/tgnext-baseline-eval.log"
     let eval = (bash -c $"cd ($packages_dir) && tangram build ($TARGET) 2>($eval_log)" | complete)
@@ -104,7 +104,7 @@ def main [
     let spawn_log = "/tmp/tgnext-spawn-log.txt"
     ^rm -f $spawn_log
     let baseline_start = (date now)
-    bash -c $"cd ($workspace_dir) && TGRUSTC_SPAWN_LOG=($spawn_log) tangram run ($cmd_id) -- build 2>&1 | tee ($baseline_log)" o+e>| ignore
+    bash -c $"cd ($workspace_dir) && TGRUSTC_SPAWN_LOG=($spawn_log) tangram run ($cmd_id) -- cargo build 2>&1 | tee ($baseline_log)" o+e>| ignore
     let baseline_elapsed = (date now) - $baseline_start
     print $"  Baseline cargo build: ($baseline_elapsed)"
 
@@ -161,7 +161,7 @@ def main [
     let fresh_spawn_log = "/tmp/tgnext-fresh-spawn-log.txt"
     ^rm -f $fresh_spawn_log
     let rebuild_start = (date now)
-    let fresh_run = (bash -c $"cd ($workspace_dir) && TANGRAM_URL=http://localhost:($fresh_port) TGRUSTC_SPAWN_LOG=($fresh_spawn_log) tangram run ($fresh_cmd_id) -- build 2>&1 | tee ($rebuild_log); exit ${PIPESTATUS[0]}" | complete)
+    let fresh_run = (bash -c $"cd ($workspace_dir) && TANGRAM_URL=http://localhost:($fresh_port) TGRUSTC_SPAWN_LOG=($fresh_spawn_log) tangram run ($fresh_cmd_id) -- cargo build 2>&1 | tee ($rebuild_log); exit ${PIPESTATUS[0]}" | complete)
     let rebuild_elapsed = (date now) - $rebuild_start
     if $fresh_run.exit_code != 0 {
         print $"  FRESH BUILD FAILED with exit code ($fresh_run.exit_code)."

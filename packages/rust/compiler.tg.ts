@@ -19,6 +19,26 @@ export function distribution(channel: string) {
 	return { url, checksum };
 }
 
+/** Read the channel from a live workspace or an immutable source. */
+export async function projectChannel(source: string | tg.Directory) {
+	let text: string;
+	if (typeof source === "string") {
+		const path = tg.path.join(source, "rust-toolchain.toml");
+		if (!(await tg.host.exists(path))) return undefined;
+		text = tg.encoding.utf8.decode(await tg.host.readFile(path));
+	} else {
+		const file = await source.tryGet("rust-toolchain.toml");
+		if (!(file instanceof tg.File)) return undefined;
+		text = await file.text;
+	}
+	const toml = tg.encoding.toml.decode(text) as {
+		toolchain?: { channel?: string };
+	};
+	const channel = toml.toolchain?.channel;
+	// Numeric project pins use the stable release supplied by this package.
+	return channel && /^\d+\.\d+(?:\.\d+)?$/.test(channel) ? "stable" : channel;
+}
+
 /** Install the compiler components for the canonical host and target triples. */
 export async function compiler(
 	arg: {
