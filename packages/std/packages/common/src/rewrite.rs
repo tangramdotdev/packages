@@ -25,7 +25,7 @@ pub async fn wrapper(
 	let path = resolve(path)?;
 	let path = path.as_path();
 
-	// The bytes contain IDs only. Recover the wrapper's authorized dependencies before rebuilding it.
+	// The bytes contain IDs only. Recover the wrapper's dependency handles before rebuilding it.
 	let output = tg::checkin(tg::checkin::Arg {
 		options: tg::checkin::Options {
 			destructive: false,
@@ -40,7 +40,7 @@ pub async fn wrapper(
 		updates: Vec::new(),
 	})
 	.await?;
-	let file = tg::Artifact::with_referent(output.artifact)
+	let file = tg::Artifact::with_id(output.artifact.node)
 		.try_unwrap_file()
 		.map_err(|error| tg::error!(!error, "expected a wrapper file"))?;
 	manifest.resolve_from_file(&file).await?;
@@ -137,7 +137,7 @@ pub async fn wrapper(
 		updates: vec![],
 	})
 	.await?;
-	let executable = tg::Artifact::with_referent(output.artifact)
+	let executable = tg::Artifact::with_id(output.artifact.node)
 		.try_unwrap_file()
 		.map_err(|error| tg::error!(source = error, "expected a file"))?;
 	#[cfg(feature = "tracing")]
@@ -188,7 +188,7 @@ pub async fn file(path: &Path, run: impl FnOnce(&Path) -> tg::Result<()>) -> tg:
 		return run(path);
 	}
 
-	// Check in the original file to recover its authorized dependencies.
+	// Check in the original file to recover its dependencies.
 	let original = checkin_file(path).await?;
 	let dependencies = original.dependencies().await?;
 	let permissions = tokio::fs::metadata(path)
@@ -248,7 +248,7 @@ async fn checkin_file(path: &Path) -> tg::Result<tg::File> {
 		updates: vec![],
 	})
 	.await?;
-	let file = tg::Artifact::with_referent(output.artifact)
+	let file = tg::Artifact::with_id(output.artifact.node)
 		.try_unwrap_file()
 		.map_err(|error| tg::error!(source = error, "expected a file"))?;
 	Ok(file)

@@ -24,7 +24,7 @@ result_large_err = "allow"
 futures = { version = "0.3", default-features = false, features = ["alloc"] }
 proxy = { path = "../../std/packages/proxy" }
 rustix = { version = "1", features = ["stdio"] }
-tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "672b46bdb65c78725b211b17a9db077a37d8fc14" }
+tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "080f87eb9f9715870ce0fad6fe95df749690d886" }
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = ["fs", "rt", "sync"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

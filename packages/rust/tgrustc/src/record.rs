@@ -20,7 +20,7 @@ pub fn write(path: &Path, artifact: &tg::Artifact) -> tg::Result<()> {
 	let directory = record.parent().unwrap();
 	fs::create_dir_all(directory)
 		.map_err(|error| tg::error!(!error, "failed to create the record directory"))?;
-	let contents = format!("{state}\n{}\n", artifact.to_referent());
+	let contents = format!("{state}\n{}\n", artifact.id());
 
 	// Replace the record atomically, because another compilation can read it at any time.
 	let temporary = tempfile::NamedTempFile::new_in(directory)
@@ -37,12 +37,12 @@ pub fn write(path: &Path, artifact: &tg::Artifact) -> tg::Result<()> {
 // Get the artifact that the file at a path was materialized from, if the file has a record and has not changed since.
 pub fn read(path: &Path) -> Option<tg::Artifact> {
 	let contents = fs::read_to_string(record_path(path).ok()?).ok()?;
-	let (recorded, referent) = contents.trim_end().split_once('\n')?;
+	let (recorded, id) = contents.trim_end().split_once('\n')?;
 	if state(path)? != recorded {
 		return None;
 	}
-	let referent = referent.parse().ok()?;
-	Some(tg::Artifact::with_referent(referent))
+	let id = id.parse().ok()?;
+	Some(tg::Artifact::with_id(id))
 }
 
 fn record_path(path: &Path) -> tg::Result<PathBuf> {

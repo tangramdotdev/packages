@@ -341,7 +341,7 @@ async fn create_wrapper(options: &Options) -> tg::Result<()> {
 			updates: vec![],
 		})
 		.await?;
-		let output_file = tg::Artifact::with_referent(output.artifact)
+		let output_file = tg::Artifact::with_id(output.artifact.node)
 			.try_unwrap_file()
 			.map_err(|error| tg::error!(source = error, "expected a file"))?;
 
@@ -383,10 +383,8 @@ async fn create_wrapper(options: &Options) -> tg::Result<()> {
 
 	// Handle an executable or a library.
 	let output_file = if is_executable {
-		// Keep the authorized output artifact.
-		let output_artifact = output_file.clone().into();
-
 		// Create the manifest.
+		let output_artifact = output_file.clone().into();
 		let mut manifest =
 			create_manifest(output_artifact, options, interpreter, library_paths).await?;
 		tracing::trace!(?manifest);
@@ -614,7 +612,7 @@ async fn checkin_library_path(path: &str) -> tg::Result<Option<DirectoryWithSubp
 			};
 			output = target;
 		}
-		let file = tg::Artifact::with_referent(output.artifact)
+		let file = tg::Artifact::with_id(output.artifact.node)
 			.try_unwrap_file()
 			.map_err(|_| tg::error!("expected a library file"))?;
 		let filename = path
@@ -885,7 +883,7 @@ async fn create_library_directory_for_command_line_libraries<H: BuildHasher>(
 				);
 
 				let output = common::checkin_path(library_candidate_path).await?;
-				let library_candidate_file = tg::Artifact::with_referent(output.artifact)
+				let library_candidate_file = tg::Artifact::with_id(output.artifact.node)
 					.try_unwrap_file()
 					.map_err(|_| tg::error!("expected a library file"))?;
 

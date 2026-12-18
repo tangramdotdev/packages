@@ -1,8 +1,8 @@
 use super::Args;
 
 fn parse(args: &[&str]) -> Args {
-	let argv = std::iter::once("rustc").chain(args.iter().copied());
-	Args::parse(argv.map(str::to_owned)).unwrap()
+	let args = std::iter::once("rustc").chain(args.iter().copied());
+	Args::parse(args.map(str::to_owned)).unwrap()
 }
 
 #[test]

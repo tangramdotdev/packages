@@ -247,8 +247,7 @@ async fn attach_source(
 	file.store().await?;
 
 	// Check out the file over the path.
-	let artifact = tg::Artifact::from(file);
-	let referent = artifact.to_referent();
+	let referent = tg::Referent::with_node(tg::artifact::Id::from(file.id()));
 	let arg = tg::checkout::Arg {
 		dependencies: false,
 		extension: None,

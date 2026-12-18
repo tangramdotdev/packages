@@ -16,8 +16,7 @@ fn writable_outputs_preserve_cached_files_and_dependencies() {
 	let references = [reference];
 	let arg = tg::file::xattrs::Arg {
 		dependencies: Some(&references),
-		required: &[],
-		token: None,
+		required: &[tg::file::xattrs::Required::Module(Some(b"file"))],
 	};
 	tg::file::xattrs::write(&file, arg, tg::file::xattrs::Options::default()).unwrap();
 	fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
@@ -26,6 +25,10 @@ fn writable_outputs_preserve_cached_files_and_dependencies() {
 	assert_eq!(
 		tg::file::xattrs::read(&output).unwrap().dependencies,
 		Some(references.to_vec())
+	);
+	assert_eq!(
+		tg::file::xattrs::read_module(&output).unwrap(),
+		Some(tg::module::Kind::File)
 	);
 	fs::write(&output, "edited contents").unwrap();
 	fs::write(target.join("nested/new.rs"), "new contents").unwrap();

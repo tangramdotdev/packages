@@ -417,7 +417,7 @@ async fn run_proxy(mut environment: Environment, args: Args) -> tg::Result<()> {
 		env: environment.env,
 		executable: Some(executable.into()),
 		host: Some(host),
-		name: Some("cc".into()),
+		name: "cc".into(),
 		sandbox: Some(tg::process::SandboxArg::Bool(true)),
 		..Default::default()
 	};
@@ -548,7 +548,7 @@ async fn create_remapping_table(
 					.ok_or_else(|| tg::error!("expected an input filename"))?,
 			);
 		let subpath = path.strip_prefix("/").unwrap().to_owned();
-		let artifact = tg::Artifact::with_referent(output.artifact);
+		let artifact = tg::Artifact::with_id(output.artifact.node);
 		files.insert(subpath.clone(), artifact);
 		local_targets.push((table.len(), subpath));
 		// Filled once the selected files have been assembled into their common root.

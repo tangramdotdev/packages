@@ -39,7 +39,7 @@ pub async fn checkout_artifacts(artifacts: Vec<tg::Artifact>) -> tg::Result<Vec<
 	}
 	let nodes = artifacts
 		.into_iter()
-		.map(|artifact| artifact.to_referent().map(Into::into))
+		.map(|artifact| tg::Referent::with_node(artifact.id().into()))
 		.collect();
 	tg::checkout(tg::checkout::Arg {
 		dependencies: true,
@@ -72,15 +72,14 @@ pub async fn checkout_artifact_to_path(
 		extension: None,
 		force: true,
 		lock: Some(tg::checkout::Lock::Attr),
-		nodes: vec![artifact.to_referent().map(Into::into)],
+		nodes: vec![tg::Referent::with_node(artifact.id().into())],
 		path: Some(path),
 	})
 	.await?;
 	Ok(store_path)
 }
 
-/// Check in a path with its authorization and containing root/subpath context.
-/// Keep the output referent until its context has been consumed; artifact handles retain only tokens and location.
+/// Check in a path and preserve the containing root and relative path in the returned referent.
 pub async fn checkin_path(path: impl AsRef<Path>) -> tg::Result<tg::checkin::Output> {
 	tg::checkin(tg::checkin::Arg {
 		options: tg::checkin::Options {
