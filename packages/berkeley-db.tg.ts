@@ -61,6 +61,18 @@ export async function build(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+
+	// The bundled config.guess predates AArch64 Linux. Cross builds already pass the build triple.
+	if (
+		arg.build === arg.host &&
+		std.triple.archAndOs(arg.build) === "aarch64-linux"
+	) {
+		const build = std.sdk.canonicalTriple(arg.build);
+		return std.autotools.build(arg, {
+			phases: { configure: { args: [`--build=${build}`] } },
+		});
+	}
+
 	return std.autotools.build(arg);
 }
 

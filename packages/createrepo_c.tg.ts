@@ -175,10 +175,12 @@ export async function test() {
 
 	// Index a directory that contains an unsigned package, as the Tangram release does, and read the package back from the metadata.
 	const packages = await rpm.testPackage();
+	const arch = std.triple.arch(std.triple.host());
+	const filename = `hello-1.0.0-1.${arch}.rpm`;
 	const output = await $`
 		set -eu
 		mkdir repo
-		cp ${packages}/hello-1.0.0-1.x86_64.rpm repo/
+		cp ${packages}/${filename} repo/
 		createrepo_c repo
 		mkdir -p ${tg.output}
 		cp repo/repodata/repomd.xml ${tg.output}/repomd.xml
@@ -205,6 +207,7 @@ export async function test() {
 	);
 	tg.assert(primary.includes("<name>hello</name>"));
 	tg.assert(primary.includes('<version epoch="0" ver="1.0.0" rel="1"/>'));
-	tg.assert(primary.includes('<location href="hello-1.0.0-1.x86_64.rpm"/>'));
+	tg.assert(primary.includes(`<arch>${arch}</arch>`));
+	tg.assert(primary.includes(`<location href="${filename}"/>`));
 	return true;
 }

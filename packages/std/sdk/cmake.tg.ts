@@ -100,7 +100,7 @@ export async function cmake(...args: tg.Args<Arg>) {
 
 export default cmake;
 
-export type BuildArg = {
+export type BuildArg = std.args.Execution & {
 	/** Path to use for the build directory. Default: "build". */
 	buildDir?: string;
 
@@ -192,6 +192,8 @@ export async function build(...args: tg.Args<BuildArg>) {
 		phases: Array<std.phases.Arg>;
 	};
 	const {
+		bootstrap: callerTools,
+		sandbox,
 		buildDir = "build",
 		buildTools,
 		cpu,
@@ -253,6 +255,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 
 	// Add C/C++ compiler environment (flags, SDK, build tools).
 	const ccEnv = await std.cc.env({
+		...std.args.optional("bootstrap", callerTools),
 		build: host,
 		host: unwrapped ? target : host,
 		...(buildTools !== undefined ? { buildTools } : {}),
@@ -273,31 +276,24 @@ export async function build(...args: tg.Args<BuildArg>) {
 	envs.push(ccEnv);
 
 	// Add cmake to env.
-	envs.push(await tg.build(cmake, { host }).named("cmake"));
+	if (!callerTools) envs.push(await tg.build(cmake, { host }).named("cmake"));
 
 	// If the generator is ninja, add ninja to env.
-	if (generator === "Ninja") {
+	if (!callerTools && generator === "Ninja") {
 		envs.push(await tg.build(ninja, { host }).named("ninja"));
 	}
 
-	// If cross compiling, override CC/CXX to point to the correct compiler.
-	if (host !== target) {
-		envs.push({
-			CC: `${target}-cc`,
-			CXX: `${target}-c++`,
-		});
-	}
+	if (!callerTools) envs.push(std.cc.crossEnv(host, target));
 
 	// Include any user-defined env with higher precedence than the SDK and cmake settings. A build that brings its own toolchain also brings its own utilities, so only a build with an SDK gets the standard set.
 	const env =
-		sdkArg === "none"
+		callerTools || sdkArg === "none"
 			? await std.env.compose(...envs, userEnv ?? null)
 			: await std.env.arg(...envs, userEnv ?? null);
 
-	const ccName = host !== target ? `${target}-cc` : `cc`;
 	const searchPathArgs = [
 		`-DCMAKE_LIBRARY_PATH="$(printenv LIBRARY_PATH | tr ':' ';')"`,
-		`-DCMAKE_INCLUDE_PATH="$(printenv CPATH | tr ':' ';');$(echo | ${ccName} -E -Wp,-v - 2>&1 >/dev/null | sed -n 's|^ /|/|p' | tr '\\n' ';')"`,
+		`-DCMAKE_INCLUDE_PATH="$(printenv CPATH | tr ':' ';');$(echo | \${CC:-cc} -E -Wp,-v - 2>&1 >/dev/null | sed -n 's|^ /|/|p' | tr '\\n' ';')"`,
 	];
 
 	// Define default phases.
@@ -352,7 +348,9 @@ export async function build(...args: tg.Args<BuildArg>) {
 	const system = std.triple.archAndOs(host);
 	const output = await std.phases
 		.run({
-			utils: "bootstrap",
+			...std.args.optional("bootstrap", callerTools),
+			...std.args.optional("sandbox", sandbox),
+			...(!callerTools ? { utils: "bootstrap" as const } : {}),
 			debug,
 			phases: mergedPhases,
 			env,

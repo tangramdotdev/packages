@@ -129,92 +129,39 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		utils: false,
 	});
 
-	// For the top-level package, the subtree SDK applies to this build as well, and the build's own argument takes precedence.
-	const effectiveSdk = await std.sdk.mergeArg(
-		resolved.subtreeSdk,
-		resolved.sdk,
-	);
-
 	const {
 		build,
 		buildInTree = false,
-		buildTools,
 		checksum,
 		cpu,
 		debug = false,
 		defaultCrossArgs = true,
 		defaultCrossEnv = true,
-		developmentTools = false,
 		doCheck = false,
-		env: userEnv,
-		fortifySource: fortifySource_ = 2,
-		fullRelro = true,
-		extended = true,
-		hardeningCFlags = true,
 		host,
-		march,
 		memory,
-		mtune = "generic",
 		processName,
 		network = false,
 		normalizePkgConfigPrefix = true,
-		opt = "2",
 		order,
 		parallel = true,
-		pipe = true,
-		phases: userPhaseArgs,
-		pkgConfig = true,
 		prefixArg = `--prefix=`,
 		prefixPath = tg`${tg.output}`,
 		removeLibtoolArchives = true,
 		setRuntimeLibraryPath = false,
 		source,
-		stripExecutables = true,
 		unwrapped = false,
-	} = { ...resolved, env: depsEnv };
+	} = resolved;
 	const isCross = build !== host;
 	const hostOs = std.triple.os(host);
 
-	// Set up env.
-	let envs: tg.Args<std.env.Arg> = [];
-
-	// Add C/C++ compiler environment (flags, SDK, build tools).
-	const ccEnv = await std.cc.env({
-		...std.args.optional("bootstrap", resolved.bootstrap),
-		host,
-		build,
-		...std.args.optional("buildTools", buildTools),
-		developmentTools,
-		extended,
-		fortifySource: fortifySource_ ?? 2,
-		fullRelro,
-		hardeningCFlags,
-		...std.args.optional("march", march),
-		mtune: mtune ?? "generic",
-		opt: opt ?? "2",
-		pipe,
-		pkgConfig,
-		...(effectiveSdk !== undefined ? { sdk: effectiveSdk } : {}),
-		stripExecutables,
-		unwrapped,
-	});
-	envs.push(ccEnv);
-
-	// When cross-compiling, point the standard tool variables at the cross toolchain. The toolchain prefix is the canonical host triple, where the output runs.
-	if (!resolved.bootstrap && defaultCrossEnv && isCross) {
-		const hostPrefix = `${std.sdkModule.sdk.canonicalTriple(host)}-`;
-		envs.push({
-			CC: `${hostPrefix}cc`,
-			CXX: `${hostPrefix}c++`,
-			AR: `${hostPrefix}ar`,
-		});
-	}
-
-	// Include any user-defined env with higher precedence than the SDK and autotools settings. A build that brings its own toolchain also brings its own utilities, so only a build with an SDK gets the standard set.
-	const env =
-		resolved.bootstrap || effectiveSdk === "none"
-			? await std.env.compose(...envs, userEnv ?? null)
-			: await std.env.arg(...envs, userEnv ?? null);
+	const env = await std.env.compose(
+		std.cc.env({ ...resolved, env: null }),
+		!resolved.bootstrap && defaultCrossEnv
+			? std.cc.crossEnv(build, host)
+			: null,
+		depsEnv,
+	);
 
 	// Define default phases.
 	const configureArgs =
@@ -290,24 +237,14 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	// The build runs on the `build` machine.
 	const system = std.triple.archAndOs(build);
 
-	// Normalize user phases to array for merging.
-	const userPhasesArray = Array.isArray(userPhaseArgs)
-		? userPhaseArgs
-		: userPhaseArgs !== undefined
-			? [userPhaseArgs]
-			: [];
-
-	// Merge default phases with user phases.
-	const mergedPhases = await std.phases.arg(defaultPhases, ...userPhasesArray);
-
 	const result = std.phases.run({
 		...std.args.optional("bootstrap", resolved.bootstrap),
 		...std.args.optional("sandbox", resolved.sandbox),
-		...(!resolved.bootstrap && effectiveSdk === "none"
+		...(!resolved.bootstrap && (resolved.sdk ?? resolved.subtreeSdk) === "none"
 			? { utils: "bootstrap" as const }
 			: {}),
 		debug,
-		phases: mergedPhases,
+		phases: std.phases.arg(defaultPhases, resolved.phases ?? null),
 		env,
 		host: system,
 		checksum: checksum ?? null,

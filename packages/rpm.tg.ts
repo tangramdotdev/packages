@@ -262,7 +262,7 @@ export async function test() {
 		.then(tg.File.expect)
 		.then((file) => file.text);
 	tg.assert(
-		installed.trim() === "hello-1.0.0-1.x86_64",
+		installed.trim() === `hello-1.0.0-1.${std.triple.arch(std.triple.host())}`,
 		`unexpected installed packages: ${installed}`,
 	);
 	await testSign();
@@ -272,6 +272,7 @@ export async function test() {
 /** Sign the test package with an unprotected key that `gpg` generates, naming `gpg` by its path because `rpmsign` does not search the `PATH`, and verify the signature against the exported public key in a new database. */
 export async function testSign() {
 	const package_ = await testPackage();
+	const arch = std.triple.arch(std.triple.host());
 	const output = await $`
 		set -eu
 		export GNUPGHOME=$(mktemp -d)
@@ -279,7 +280,7 @@ export async function testSign() {
 		gpg --batch --passphrase '' --quick-gen-key 'Test <test@example.com>' rsa3072 sign never
 		fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ { print $10; exit }')
 		gpg --batch --armor --export "$fingerprint" > key.asc
-		cp ${package_}/hello-1.0.0-1.x86_64.rpm hello.rpm
+		cp ${package_}/hello-1.0.0-1.${arch}.rpm hello.rpm
 		chmod u+w hello.rpm
 		rpmsign --define '_openpgp_sign gpg' --define "__gpg $(command -v gpg)" --define '_gpg_digest_algo sha256' --define "_openpgp_sign_id $fingerprint!" --addsign --rpmv4 hello.rpm
 		gpg-connect-agent --no-autostart killagent /bye
@@ -298,8 +299,9 @@ export async function testSign() {
 	return true;
 }
 
-/** Build a tiny package from a spec with prebuilt files, as the Tangram release does, read it back, and record it in a new database without verifying a signature, since the package is unsigned. The output contains the package at `hello-1.0.0-1.x86_64.rpm`. */
+/** Build a native package from prebuilt files, read it back, and record it in a new database without verifying a signature, since the package is unsigned. */
 export async function testPackage() {
+	const arch = std.triple.arch(std.triple.host());
 	const specFile = tg.file(`%global _rpmformat 4
 %global _binary_payload w6.gzdio
 %global __spec_install_post %{nil}
@@ -335,10 +337,10 @@ install -Dm644 "%{SOURCE1}" "%{buildroot}%{_sysconfdir}/hello/hello.conf"
 		printf '#!/bin/sh\necho hello\n' > "$top/SOURCES/hello"
 		printf 'greeting = hello\n' > "$top/SOURCES/hello.conf"
 		cp ${specFile} hello.spec
-		rpmbuild --define "_topdir $top" --define "_tmppath $top/tmp" --target x86_64 -bb hello.spec
+		rpmbuild --define "_topdir $top" --define "_tmppath $top/tmp" --target ${arch} -bb hello.spec
 		mkdir -p ${tg.output}
-		package=$top/RPMS/x86_64/hello-1.0.0-1.x86_64.rpm
-		cp "$package" ${tg.output}/hello-1.0.0-1.x86_64.rpm
+		package=$top/RPMS/${arch}/hello-1.0.0-1.${arch}.rpm
+		cp "$package" ${tg.output}/
 		rpm -qp --info "$package" > ${tg.output}/info
 		rpm -qp --list "$package" | grep -v '^/etc/hello$' > ${tg.output}/files
 		rpm -qp --requires "$package" > ${tg.output}/requires

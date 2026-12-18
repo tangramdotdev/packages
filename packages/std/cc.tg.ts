@@ -17,7 +17,7 @@ export type FlagsArg = {
 	host: string;
 
 	/** Should the flags include FORTIFY_SOURCE? `false` will disable, `true` will default to 3, values less than 0 or greater than 3 will throw an error. Default: 2. */
-	fortifySource?: boolean | number;
+	fortifySource?: boolean | number | null;
 
 	/** Use full RELRO? Will use partial if disabled. May cause long start-up times in large programs. Default: true. */
 	fullRelro?: boolean;
@@ -26,13 +26,13 @@ export type FlagsArg = {
 	hardeningCFlags?: boolean;
 
 	/** The value to pass to `-march` in the default CFLAGS. Default: undefined. */
-	march?: string;
+	march?: string | null;
 
 	/** The value to pass to `-mtune` in the default CFLAGS. Default: "generic". */
-	mtune?: string;
+	mtune?: string | null;
 
 	/** The optlevel to pass. Default: "2". */
-	opt?: "1" | "2" | "3" | "s" | "z" | "fast";
+	opt?: "1" | "2" | "3" | "s" | "z" | "fast" | null;
 
 	/** Compile with `-pipe`? This option allows the compiler to use pipes instead of temporary files internally, speeding up compilation at the cost of increased memory. Disable if compiling in low-memory environments. This has no effect on the output. Default: true. */
 	pipe?: boolean;
@@ -78,11 +78,11 @@ export function flags(arg: FlagsArg, envs: tg.Args<std.env.Arg>): void {
 		const pipeFlag = tg.Mutation.suffix("-pipe", " ");
 		envs.push({ CFLAGS: pipeFlag, CXXFLAGS: pipeFlag });
 	}
-	if (march !== undefined) {
+	if (march != null) {
 		const marchFlag = tg.Mutation.suffix(`-march=${march}`, " ");
 		envs.push({ CFLAGS: marchFlag, CXXFLAGS: marchFlag });
 	}
-	if (mtune !== undefined) {
+	if (mtune != null) {
 		const mtuneFlag = tg.Mutation.suffix(`-mtune=${mtune}`, " ");
 		envs.push({ CFLAGS: mtuneFlag, CXXFLAGS: mtuneFlag });
 	}
@@ -154,17 +154,91 @@ export type EnvArg = Pick<std.args.Execution, "bootstrap"> &
 		pkgConfig?: boolean;
 
 		/** Granular control over the individual build tools. A `preset` given here replaces the preset implied by `pkgConfig`, `extended`, and `developmentTools`, and the individual tool flags then override that preset. */
-		buildTools?: BuildToolsOverrides;
+		buildTools?: BuildToolsOverrides | null;
 
 		/** Arguments for the SDK, or `"none"` to add no toolchain, build tools, or standard utilities, in which case the caller must provide everything the build needs. Default: the default SDK for the build machine. */
-		sdk?: std.sdk.Arg;
+		sdk?: std.sdk.Arg | null;
+		subtreeSdk?: std.sdk.Arg | null;
 
 		/** Link native executables for export with system runtime libraries. Wrappers are retained until the build helper exports the installed executables. */
 		unwrapped?: boolean | std.sdk.UnwrappedArg;
 
 		/** Any environment to merge with lower precedence than the C/C++ flags. */
-		env?: std.env.Arg;
+		env?: std.env.Arg | null;
 	};
+
+/** Options shared by native generators. Each generator adds its own command options. */
+export type BuildArg = Omit<std.args.BasePackageArg, "source" | "phases"> &
+	Omit<FlagsArg, "host"> &
+	Pick<
+		std.phases.RunArg,
+		"checksum" | "debug" | "network" | "order" | "processName"
+	> & {
+		/** Use a separate build directory, named `build` by default. */
+		buildDir?: string;
+		deps?: std.deps.ConfigArg | null;
+		extended?: boolean;
+		/** Apply these hooks and mutations to the generator's default phases. */
+		phases?: std.phases.Arg | std.phases.Arg[] | null;
+		pkgConfig?: boolean;
+		/** Install into the output directory unless a prefix is provided. */
+		prefixPath?: tg.Template.Arg;
+		source?: tg.Directory | tg.Template | null;
+	};
+
+export type ResolvedBuildArg = Omit<
+	BuildArg,
+	"build" | "deps" | "host" | "phases" | "source"
+> & {
+	build: string;
+	host: string;
+	phases: std.phases.Arg[];
+	source: tg.Directory | tg.Template;
+};
+
+/** Resolve the dependencies and keep the phase mutations until the generator supplies its commands. */
+export async function buildArg(
+	...args: tg.Args<BuildArg>
+): Promise<ResolvedBuildArg> {
+	const { deps, source, phases, ...options } = await tg.Args.apply<
+		BuildArg,
+		tg.ValueOrMaybeMutationMap<BuildArg>,
+		BuildArg
+	>({
+		args,
+		map: (arg) => arg,
+		reduce: {
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+			phases: (a, b) => [a ?? [], b ?? []].flat(),
+			sdk: std.sdk.mergeArg,
+			subtreeEnv: (a, b) => std.env.compose(a ?? null, b ?? null),
+			subtreeSdk: std.sdk.mergeArg,
+		},
+	});
+	tg.assert(source, "provide a source directory");
+	const host = options.host ?? std.triple.host();
+	const build = options.build ?? host;
+	const env = await std.deps.env(
+		deps ?? undefined,
+		{ ...options, build, host },
+		{ utils: false },
+	);
+	return {
+		...options,
+		build,
+		env,
+		host,
+		phases: [phases ?? []].flat(),
+		source,
+	};
+}
+
+/** Select the SDK tools that produce code for the target machine. */
+export function crossEnv(build: string, target: string) {
+	const triple = std.sdk.canonicalTriple(target);
+	if (std.sdk.canonicalTriple(build) === triple) return null;
+	return { AR: `${triple}-ar`, CC: `${triple}-cc`, CXX: `${triple}-c++` };
+}
 
 /** The arguments that determine which build tools an environment receives. */
 export type BuildToolsSelectionArg = {
@@ -259,19 +333,10 @@ export async function env(arg: EnvArg): Promise<std.env.Arg> {
 		extended = true,
 		host,
 		pkgConfig = true,
-		sdk: sdkArg,
+		sdk: sdk_,
 		unwrapped = false,
-		// Extract flag-related args.
-		fortifySource,
-		fullRelro,
-		hardeningCFlags,
-		march,
-		mtune,
-		opt,
-		pipe,
-		stripExecutables,
 	} = arg;
-
+	const sdkArg = await std.sdk.mergeArg(arg.subtreeSdk, sdk_);
 	const build = build_ ?? host;
 	const isCross = build !== host;
 	const detectedHost = std.sdk.canonicalTriple(std.triple.host());
@@ -296,23 +361,8 @@ export async function env(arg: EnvArg): Promise<std.env.Arg> {
 		});
 	}
 
-	// Add compiler flags.
-	flags(
-		{
-			host,
-			...(fortifySource !== undefined ? { fortifySource } : {}),
-			...(fullRelro !== undefined ? { fullRelro } : {}),
-			...(hardeningCFlags !== undefined ? { hardeningCFlags } : {}),
-			...(march !== undefined ? { march } : {}),
-			...(mtune !== undefined ? { mtune } : {}),
-			...(opt !== undefined ? { opt } : {}),
-			...(pipe !== undefined ? { pipe } : {}),
-			...(stripExecutables !== undefined ? { stripExecutables } : {}),
-		},
-		envs,
-	);
+	flags(arg, envs);
 
-	// `"none"` is the only way to obtain an environment without a compiler. The build tools selection below decides which tools accompany the SDK, never whether an SDK is added at all.
 	if (sdkArg !== "none") {
 		// Set up the native SDK for the build machine. A resolved `sdkArg` always
 		// carries a concrete `target`, so pin it alongside the host - otherwise the
@@ -338,7 +388,7 @@ export async function env(arg: EnvArg): Promise<std.env.Arg> {
 		}
 
 		const selection = selectBuildTools({
-			...(buildToolsArg !== undefined ? { buildTools: buildToolsArg } : {}),
+			...(buildToolsArg != null ? { buildTools: buildToolsArg } : {}),
 			developmentTools,
 			extended,
 			pkgConfig,

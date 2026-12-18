@@ -34,11 +34,20 @@ export type Arg = std.args.BasePackageArg;
 /** Build `meson`. */
 export async function self(...args: tg.Args<Arg>) {
 	const {
+		bootstrap,
 		build,
 		host,
 		source: source_,
 	} = await std.packages.applyArgs<Arg>(...args);
 	const sourceDir = source_ ?? (await source());
+	if (bootstrap)
+		return tg.directory({
+			"bin/meson": tg.file(
+				'#!/bin/sh\nexec python3 "$(dirname "$0")/../lib/meson/meson.py" "$@"\n',
+				{ executable: true },
+			),
+			"lib/meson": sourceDir,
+		});
 	const pythonArtifact = await python.self({ build, host });
 
 	// Run meson.py from the source directory through python's package path, so that meson records `python meson.py` as the command that build backends invoke.
@@ -51,212 +60,50 @@ export async function self(...args: tg.Args<Arg>) {
 
 export default self;
 
-export type BuildArg = {
-	/** The machine performing the compilation. */
-	build?: string | null;
-
-	/** Path to use for the build directory. Default: "build". */
-	buildDir?: string;
-
-	/** If the build requires network access, provide a checksum or the string "any" to accept any result. */
-	checksum?: tg.Checksum | null;
-
-	/** Debug mode will enable additional log output, allow failures in subprocesses, and include a folder of logs at ${tg.output}/.tangram_logs. Default: false */
-	debug?: boolean;
-
-	/** Dependencies configuration. */
-	deps?: std.deps.ConfigArg | null;
-
-	/** Any environment to add to the target. */
-	env?: std.env.Arg | null;
-
-	/** Should the build environment include `m4`, `bison`, `perl`, and `gettext`? Default: true. */
-	extended?: boolean;
-
-	/** Should the flags include FORTIFY_SOURCE? `false` will disable, `true` will default to 3, values less than 0 or greater than 3 will throw an error. Default: 2. */
-	fortifySource?: boolean | number | null;
-
-	/** Use full RELRO? Will use partial if disabled. May cause long start-up times in large programs. Default: true. */
-	fullRelro?: boolean;
-
-	/** Should we add the extra set of hardening CFLAGS? Default: true */
-	hardeningCFlags?: boolean;
-
-	/** The computer this build should get compiled on. */
-	host?: string | null;
-
-	/** The value to pass to `-march` in the default CFLAGS. Default: undefined. */
-	march?: string | null;
-
-	/** The value to pass to `-mtune` in the default CFLAGS. Default: "generic". */
-	mtune?: string | null;
-
-	/** Should this build have network access? Must set a checksum to enable. Default: false. */
-	network?: boolean;
-
-	/** The optlevel to pass. Defaults to "2" */
-	opt?: "1" | "2" | "3" | "s" | "z" | "fast" | null;
-
-	/** Override the default phase order. Default: ["configure", "build", "install"]. */
-	order?: Array<string> | null;
-
-	/** Should ninja jobs run in parallel? Default: true. */
+type Options = {
 	parallel?: boolean;
-
-	/** Override the phases. */
-	phases?: std.phases.Arg | std.phases.Arg[] | null;
-
-	/** Compile with `-pipe`? This option allows the compiler to use pipes instead of temporary files internally, speeding up compilation at the cost of increased memory. Disable if compiling in low-memory environments. This has no effect on the output. Default: true. */
-	pipe?: boolean;
-
-	/** Should the build environment include pkg-config? Default: true */
-	pkgConfig?: boolean;
-
-	/** The filepath to use as the installation prefix. Usually the default is what you want here. */
-	prefixPath?: tg.Template.Arg | null;
-
-	/** A name for the build process. */
-	processName?: string | null;
-
-	/** Arguments to use for the SDK. */
-	sdk?: std.sdk.Arg | null;
-
-	/** The source to build. Can be a Directory or a template path that resolves to a directory. */
-	source?: tg.Directory | tg.Template | null;
-
-	/** Environment to propagate to all dependencies in the subtree. */
-	subtreeEnv?: std.env.Arg;
-
-	/** SDK configuration to propagate to all dependencies in the subtree. */
-	subtreeSdk?: std.sdk.Arg | null;
-
-	/** Should executables be stripped? Default is true. */
-	stripExecutables?: boolean;
 };
 
-/** The result of arg(), a BuildArg with the build, host, and source resolved and the dependencies built into the environment. */
-export type ResolvedArg = Omit<
-	BuildArg,
-	"build" | "deps" | "host" | "phases" | "source"
-> & {
-	build: string;
-	host: string;
-	phases: Array<std.phases.Arg>;
-	source: tg.Directory | tg.Template;
-};
+export type BuildArg = std.cc.BuildArg & Options;
+export type ResolvedArg = std.cc.ResolvedBuildArg & Options;
 
-/** Resolve meson args, building the dependencies into the environment. */
-export async function arg(...args: tg.Args<BuildArg>): Promise<ResolvedArg> {
-	type MergedArg = Omit<BuildArg, "phases"> & {
-		phases: Array<std.phases.Arg>;
-	};
-	const merged = await tg.Args.apply<BuildArg, MergedArg, MergedArg>({
-		args,
-		map: async (arg) => {
-			const phases = Array.isArray(arg.phases)
-				? arg.phases
-				: arg.phases !== undefined && arg.phases !== null
-					? [arg.phases]
-					: [];
-			return { ...arg, phases } as MergedArg;
-		},
-		reduce: {
-			env: (a, b) => std.env.arg(a ?? null, b ?? null),
-			phases: "append",
-			sdk: (a, b) => std.sdk.mergeArg(a, b),
-			subtreeEnv: (a, b) => std.env.arg(a ?? null, b ?? null),
-			subtreeSdk: (a, b) => std.sdk.mergeArg(a, b),
-		},
-	});
-	const {
-		build: build_,
-		deps,
-		env: userEnv,
-		host: host_,
-		phases,
-		source: source_,
-		...rest
-	} = merged;
-	tg.assert(
-		source_ !== undefined && source_ !== null,
-		"source must be defined",
+export function arg(...args: tg.Args<BuildArg>): Promise<ResolvedArg> {
+	return std.cc.buildArg(...args);
+}
+
+export function toolchain(arg: std.cc.EnvArg) {
+	const host = arg.build ?? arg.host;
+	return std.env.compose(
+		std.cc.env(arg),
+		tg.build(self, { host }),
+		tg.build(ninja.build, { host }),
 	);
-	const source = await tg.resolve(source_);
-	const host = host_ ?? std.triple.host();
-	const build = build_ ?? host;
+}
 
-	// Build the dependencies, with the user environment taking precedence.
-	const depsConfig = await std.deps.resolveConfig(deps);
-	const depsEnv = depsConfig
-		? await std.deps.env(depsConfig, {
-				build,
-				host,
-				...std.args.optional("sdk", rest.sdk),
-				...std.args.optional("env", userEnv),
-				...std.args.optional("subtreeEnv", rest.subtreeEnv),
-				...std.args.optional("subtreeSdk", rest.subtreeSdk),
-			})
-		: undefined;
-	const env = await std.env.arg(depsEnv ?? null, userEnv ?? null);
-
-	return { ...rest, build, env, host, phases, source };
+export function env(arg: std.cc.EnvArg) {
+	return std.env(toolchain(arg));
 }
 
 /** Construct a meson package build target. */
 export async function build(...args: tg.Args<BuildArg>) {
+	const resolved = await arg(...args);
 	const {
 		build,
 		buildDir = "build",
 		checksum,
 		debug = false,
 		env: userEnv,
-		extended = true,
-		fortifySource = 2,
-		fullRelro = true,
-		hardeningCFlags = true,
 		host,
-		march,
-		mtune = "generic",
 		network = false,
-		opt = "2",
 		order,
 		parallel = true,
 		phases: userPhases,
-		pipe = true,
-		pkgConfig = true,
 		prefixPath = tg`${tg.output}`,
 		processName,
-		sdk,
 		source,
-		stripExecutables = true,
-		subtreeSdk,
-	} = await arg(...args);
-
-	// For the top-level package, the subtree SDK applies to this build as well, and the build's own argument takes precedence.
-	const effectiveSdk = await std.sdk.mergeArg(subtreeSdk, sdk);
-
-	// Add the compiler environment, and meson and ninja for the build machine, with the user environment taking precedence.
-	const ccEnv = await std.cc.env({
-		build,
-		extended,
-		fortifySource: fortifySource ?? 2,
-		fullRelro,
-		hardeningCFlags,
-		host,
-		...std.args.optional("march", march),
-		mtune: mtune ?? "generic",
-		opt: opt ?? "2",
-		pipe,
-		pkgConfig,
-		...(effectiveSdk !== undefined ? { sdk: effectiveSdk } : {}),
-		stripExecutables,
-	});
-	const mesonArtifact = await tg.build(self, { build, host: build });
-	const ninjaArtifact = await tg.build(ninja.build, { build, host: build });
-	const env = await std.env.arg(
-		ccEnv,
-		mesonArtifact,
-		ninjaArtifact,
+	} = resolved;
+	const env = await std.env.compose(
+		resolved.bootstrap ? null : toolchain({ ...resolved, env: null }),
 		userEnv ?? null,
 	);
 
@@ -290,12 +137,13 @@ export async function build(...args: tg.Args<BuildArg>) {
 			command: await std.pkgconfig.shellNormalizeCommand(),
 		},
 	};
-	const phases = await std.phases.arg(defaultPhases, ...userPhases);
+	const phases = await std.phases.arg(defaultPhases, userPhases);
 
 	// The build runs on the `build` machine.
 	return await std.phases
 		.run({
-			utils: "bootstrap",
+			...std.args.optional("bootstrap", resolved.bootstrap),
+			...std.args.optional("sandbox", resolved.sandbox),
 			checksum: checksum ?? null,
 			debug,
 			env,
@@ -310,7 +158,25 @@ export async function build(...args: tg.Args<BuildArg>) {
 		.then(tg.Directory.expect);
 }
 
+/** A supplied environment must be sufficient even with bootstrap enabled. */
+export async function testSuppliedTools() {
+	const source = await tg.directory({
+		"meson.build": tg.file(
+			"project('hello', 'c')\nexecutable('hello', 'main.c', install: true)\n",
+		),
+		"main.c": tg.file("int main(void) { return 0; }\n"),
+	});
+	const output = await build({
+		bootstrap: true,
+		source,
+		env: env({ host: std.triple.host() }),
+		phases: { install: { post: 'test -x "$TANGRAM_OUTPUT/bin/hello"' } },
+	});
+	await std.build`${output}/bin/hello`;
+}
+
 export async function test() {
+	await testSuppliedTools();
 	const spec = std.assert.defaultSpec(metadata);
 	await std.assert.pkg(self, spec);
 	await testBuild();
