@@ -101,6 +101,9 @@ export async function cmake(...args: tg.Args<Arg>) {
 export default cmake;
 
 export type BuildArg = std.args.Execution & {
+	/** Link bin/run to this executable in the bin directory. */
+	run?: string;
+
 	/** Path to use for the build directory. Default: "build". */
 	buildDir?: string;
 
@@ -217,6 +220,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 		pkgConfig = true,
 		pipe = true,
 		prefixPath = tg`${tg.output}`,
+		run,
 		sdk: sdkArg,
 		source,
 		stripExecutables = true,
@@ -360,13 +364,14 @@ export async function build(...args: tg.Args<BuildArg>) {
 			...(order !== undefined ? { order } : {}),
 		})
 		.then(tg.Directory.expect);
-	return unwrapped
-		? std.directory.unwrapped(
+	const directory = unwrapped
+		? await std.directory.unwrapped(
 				output,
 				target,
 				typeof unwrapped === "object" ? unwrapped : undefined,
 			)
 		: output;
+	return std.directory.withRun(directory, run);
 }
 
 export async function testUnwrapped(

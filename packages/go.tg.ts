@@ -80,6 +80,9 @@ export async function self(
 export default self;
 
 export type Arg = std.args.Execution & {
+	/** Link bin/run to this executable in the bin directory. */
+	run?: string;
+
 	dependencies?: std.args.DependencyArgs;
 	phases?: std.phases.Arg;
 	/** The machine performing the compilation. */
@@ -383,9 +386,10 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	}
 
 	// Return the output.
-	return tg.directory(source, {
-		["bin"]: binDir,
-	});
+	return std.directory.withRun(
+		tg.directory(source, { bin: binDir }),
+		resolved.run,
+	);
 }
 
 export type VendorArgs = std.args.Execution & {

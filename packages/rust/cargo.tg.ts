@@ -19,6 +19,9 @@ export type Arg = ToolchainArg &
 	std.args.Execution &
 	Pick<std.phases.RunArg, "checksum" | "debug" | "memory" | "processName"> &
 	warm.Arg & {
+		/** Link bin/run to this executable in the bin directory. */
+		run?: string;
+
 		/** A directory supplies a snapshot. A path selects a live workspace. */
 		source?: tg.Directory | string;
 		build?: string;
@@ -79,13 +82,14 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		})
 		.then(tg.Directory.expect);
 
-	const result = snapshot ? await snapshot.finish(output) : output;
-	if (!unwrapped) return result;
-	return std.directory.unwrapped(
-		result,
-		target,
-		typeof unwrapped === "object" ? unwrapped : undefined,
-	);
+	let result = snapshot ? await snapshot.finish(output) : output;
+	if (unwrapped)
+		result = await std.directory.unwrapped(
+			result,
+			target,
+			typeof unwrapped === "object" ? unwrapped : undefined,
+		);
+	return std.directory.withRun(result, options.run);
 }
 
 /** Resolve paths once, relative to the live workspace or the caller's working directory. */

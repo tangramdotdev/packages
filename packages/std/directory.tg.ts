@@ -1,5 +1,34 @@
 import * as std from "./tangram.ts";
 
+/** Add a relative link to the selected executable after packaging the output. */
+export async function withRun(
+	directory: tg.Unresolved<tg.Directory>,
+	run?: string,
+): Promise<tg.Directory> {
+	const output = await tg.resolve(directory);
+	if (run === undefined) return output;
+	tg.assert(
+		run &&
+			run !== "." &&
+			run !== ".." &&
+			!run.includes("/") &&
+			!run.includes("\0"),
+		"expected the name of an executable in the bin directory",
+	);
+	const executable = await output.tryGet(`bin/${run}`);
+	tg.assert(
+		executable instanceof tg.File && (await executable.executable),
+		`expected an executable at bin/${run}`,
+	);
+	if (run === "run") return output;
+	const bin = await output.get("bin").then(tg.Directory.expect);
+	tg.assert(
+		!("run" in (await bin.entries)),
+		"the package already provides bin/run",
+	);
+	return tg.directory(output, { "bin/run": tg.symlink(run) });
+}
+
 /** Apply `std.unwrap` to the executables in bin, sbin, and libexec. Leave other files unchanged. */
 export async function unwrapped(
 	directory: tg.Directory,
@@ -192,4 +221,41 @@ export async function testKeepSubdirectories() {
 	tg.assert((await filtered.tryGet("c")) instanceof tg.Directory, "kept c");
 	tg.assert((await filtered.tryGet("b")) === null, "dropped b");
 	tg.assert((await filtered.tryGet("d")) === null, "dropped d");
+}
+
+export async function testWithRun() {
+	const file = tg.file("#!/bin/sh\nexit 0\n", { executable: true });
+	const original = await tg.directory({
+		bin: { program: file, alias: tg.symlink("program"), data: tg.file("data") },
+	});
+	tg.assert((await withRun(original)).id === original.id);
+	const output = await withRun(original, "alias");
+	const bin = await output.get("bin").then(tg.Directory.expect);
+	const link = (await bin.entries).run;
+	tg.assert(link instanceof tg.Symlink && (await link.path) === "alias");
+	tg.assert(
+		(await output.get("bin/run")).id === (await original.get("bin/program")).id,
+	);
+	tg.assert((await withRun(output, "run")).id === output.id);
+
+	for (const name of [
+		"",
+		".",
+		"..",
+		"../bin/program",
+		"/program",
+		"missing",
+		"data",
+	]) {
+		const rejected = await withRun(original, name).then(
+			() => false,
+			() => true,
+		);
+		tg.assert(rejected, `expected the builder to reject ${name}`);
+	}
+	const rejected = await withRun(output, "program").then(
+		() => false,
+		() => true,
+	);
+	tg.assert(rejected, "expected the builder to preserve the existing bin/run");
 }

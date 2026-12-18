@@ -265,13 +265,14 @@ export async function build(...args: tg.Args<BuildArg>) {
 			...(processName !== undefined ? { processName } : {}),
 		})
 		.then(tg.Directory.expect);
-	return unwrapped
-		? std.directory.unwrapped(
+	const directory = unwrapped
+		? await std.directory.unwrapped(
 				output,
 				target,
 				typeof unwrapped === "object" ? unwrapped : undefined,
 			)
 		: output;
+	return std.directory.withRun(directory, resolved.run);
 }
 
 /** A supplied environment must be sufficient even with bootstrap enabled. */

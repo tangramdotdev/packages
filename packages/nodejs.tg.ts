@@ -136,6 +136,9 @@ type PackageJson = {
 export default self;
 
 export type Arg = std.args.Execution & {
+	/** Link bin/run to this executable in the bin directory. */
+	run?: string;
+
 	dependencies?: std.args.DependencyArgs;
 	/** The machine performing the compilation. */
 	build?: string;
@@ -322,17 +325,21 @@ exec node "$root/build"/${entry} "$@"
 				{ executable: true },
 			);
 		}
-		return tg.directory(dependencies, { bin, build: built });
+		return std.directory.withRun(
+			tg.directory(dependencies, { bin, build: built }),
+			resolved.run,
+		);
 	}
 	if (packageJson.bin && node) {
 		const bin = wrapBin(node, built, packageJson.bin, dependencies);
-		return tg.directory(bin, {
-			build: built,
-		});
+		return std.directory.withRun(
+			tg.directory(bin, { build: built }),
+			resolved.run,
+		);
 	}
 	// Otherwise, return the result of building the package.
 	else {
-		return built;
+		return std.directory.withRun(built, resolved.run);
 	}
 }
 

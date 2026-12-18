@@ -1,6 +1,9 @@
 import * as std from "./tangram.ts";
 
 export type Arg = std.args.Execution & {
+	/** Link bin/run to this executable in the bin directory. */
+	run?: string;
+
 	/** The machine performing the compilation. */
 	build?: string | null;
 
@@ -255,13 +258,14 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		processName: processName ?? null,
 	});
 	const output = await result.then(tg.Directory.expect);
-	return unwrapped
-		? std.directory.unwrapped(
+	const directory = unwrapped
+		? await std.directory.unwrapped(
 				output,
 				host,
 				typeof unwrapped === "object" ? unwrapped : undefined,
 			)
 		: output;
+	return std.directory.withRun(directory, resolved.run);
 }
 
 export async function testUnwrapped() {
@@ -283,8 +287,11 @@ printf 'prefix = %s\\nall:\\n\\t./program\\ninstall:\\n\\tmkdir -p $(prefix)/bin
 			'#include <stdio.h>\nint main(void) { puts("unwrapped autotools"); return 0; }\n',
 		),
 	});
-	const output = await build({ source, unwrapped: { glibcVersion: "2.39" } });
-	const executable = await output.get("bin/program").then(tg.File.expect);
+	const output = await build(
+		{ source, unwrapped: { glibcVersion: "2.39" } },
+		{ run: "program" },
+	);
+	const executable = await output.get("bin/run").then(tg.File.expect);
 	tg.assert((await std.wrap.Manifest.read(executable)) === undefined);
 	tg.assert(Object.keys(await executable.dependencies).length === 0);
 	const wrapped = std.wrap(executable);

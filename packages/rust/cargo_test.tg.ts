@@ -959,8 +959,11 @@ export async function testInTreeSiblingFile() {
 		),
 		"greeting.txt": tg.file("Hello from the workspace root!\n"),
 	});
-	const output = await build({ buildInTree: true, proxy: true, source });
-	const stdout = await $`${output}/bin/cli > ${tg.output}`.then(tg.File.expect);
+	const output = await build(
+		{ buildInTree: true, proxy: true, source },
+		{ run: "cli" },
+	);
+	const stdout = await $`${output}/bin/run > ${tg.output}`.then(tg.File.expect);
 	const text = (await stdout.text).trim();
 	tg.assert(
 		text === "Hello from the workspace root!",

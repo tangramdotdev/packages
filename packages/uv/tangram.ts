@@ -76,6 +76,9 @@ const releases: { [key: string]: { checksum: tg.Checksum; triple: string } } = {
 };
 
 export type Arg = std.args.Execution & {
+	/** Link bin/run to this executable in the bin directory. */
+	run?: string;
+
 	dependencies?: std.args.DependencyArgs;
 	/** The dependency groups that provide the build backends of the project and of any source distributions. They are made available to builds but are not installed. Default: `["build"]` if the project defines that group. */
 	buildGroups?: Array<string>;
@@ -355,7 +358,7 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		);
 	}
 
-	return output;
+	return std.directory.withRun(output, resolved.run);
 }
 
 /** Return the `packaging` library, which implements the standard marker and wheel tag rules, as a wheel that Python can import directly. */

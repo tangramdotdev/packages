@@ -66,6 +66,9 @@ export function env(arg?: Arg) {
 }
 
 export type BuildArgs = std.args.Execution & {
+	/** Link bin/run to this executable in the bin directory. */
+	run?: string;
+
 	env?: std.env.Arg;
 	/** The source directory to build. */
 	source: tg.Directory;
@@ -83,13 +86,32 @@ export type BuildArgs = std.args.Execution & {
 	exclude?: Array<string>;
 
 	/** Additional artifacts to include in site-packages. */
-	sitePackages?: Record<string, tg.Unresolved<tg.Artifact>>;
+	sitePackages?: Record<string, tg.Artifact>;
 
 	// TODO: groups, preferWheel vs sdist
 };
 
 /** Build a poetry project. */
-export async function build(args: BuildArgs) {
+export async function build(...args: tg.Args<BuildArgs>) {
+	const options = await tg.Args.apply<
+		BuildArgs,
+		tg.ValueOrMaybeMutationMap<BuildArgs>,
+		BuildArgs
+	>({
+		args,
+		map: (arg) => arg,
+		reduce: {
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+			exclude: "append",
+			sitePackages: "merge",
+			source: "set",
+		},
+	});
+	tg.assert(options.source, "provide a source directory");
+	return std.directory.withRun(buildProject(options), options.run);
+}
+
+async function buildProject(args: BuildArgs) {
 	const host = args.host ?? std.triple.host();
 	const buildTriple = args.build ?? host;
 
