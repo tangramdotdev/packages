@@ -99,7 +99,7 @@ export namespace download {
 		const archive = await download(rest)
 			.then(tg.Blob.expect)
 			.then((blob) => tg.file(blob));
-		return await build`mkdir -p ${tg.output} && tar -xf ${archive} -C ${tg.output}`.then(
+		return await build`mkdir -p ${tg.output} && tar --no-same-owner -xf ${archive} -C ${tg.output}`.then(
 			tg.Directory.expect,
 		);
 	}
