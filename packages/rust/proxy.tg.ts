@@ -7,7 +7,8 @@ import openssl from "openssl" with { source: "../openssl.tg.ts" };
 import pkgconf from "pkgconf" with { source: "../pkgconf.tg.ts" };
 import xz from "xz" with { source: "../xz.tg.ts" };
 
-import { cargo, env as rustEnv, rustTriple, VERSION } from "./tangram.ts";
+import { cargo, VERSION } from "./tangram.ts";
+import { rustTriple, tools as rustTools } from "./tools.tg.ts";
 
 import cargoToml from "./tgrustc/Cargo.toml" with { type: "file" };
 import cargoLock from "./tgrustc/Cargo.lock" with { type: "file" };
@@ -100,7 +101,7 @@ export async function filterRunnerWorkspace(
 
 /** Provide the development environment for the remote-cache fixture. */
 export function runProcMacroDeps() {
-	return std.env(rustEnv(), { TGRUSTC_PASSTHROUGH: "1" });
+	return std.env(rustTools(), { TGRUSTC_PASSTHROUGH: "1" });
 }
 
 /** Phase-4: workspace with proc-macro crate + crates.io deps. */
@@ -232,7 +233,7 @@ EOF
 		cargo build --offline
 		target/debug/probe > "${tg.output}"
 	`
-		.env(rustEnv())
+		.env(rustTools())
 		.then(tg.File.expect);
 	tg.assert((await host.text).trim() === "hi from tgrustc");
 
@@ -696,7 +697,7 @@ async function hostBuilds(arg: HostBuildsArg) {
 	} = arg;
 	const invocation = async (env: std.env.Arg | undefined) => {
 		const declared = await std.env.compose(env ?? null);
-		return std.env(rustEnv(), declared, {
+		return std.env(rustTools(), declared, {
 			TGRUSTC_BUILD_ENV: Object.keys(declared).join(" "),
 			TGRUSTC_TRACKED_ENV: trackedEnv?.join(" ") ?? "",
 		});

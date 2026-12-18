@@ -14,6 +14,7 @@ export const metadata = {
 	license: "Apache-2.0 OR MIT",
 	name: "uv",
 	repository: "https://github.com/astral-sh/uv",
+	run: "uv",
 	version: "0.13.9",
 	tag: "uv/0.13.9",
 	provides: {
@@ -167,7 +168,7 @@ export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
 	return { ...rest, env, host, source };
 }
 
-export async function toolchain(arg: Arg = {}) {
+async function buildTools(arg: Arg = {}) {
 	const host = arg.host ?? std.triple.host();
 	const sdk = await std.sdk.mergeArg(arg.subtreeSdk, arg.sdk);
 	return std.env.compose(
@@ -178,10 +179,6 @@ export async function toolchain(arg: Arg = {}) {
 			...std.args.optional("pythonVersion", arg.pythonVersion),
 		}),
 	);
-}
-
-export function env(arg?: Arg) {
-	return std.env(toolchain(arg));
 }
 
 /** Install a uv project and its locked dependencies. uv selects the packages, every distribution is downloaded with the digest recorded in `uv.lock`, and uv runs without network access. */
@@ -213,7 +210,7 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		pythonVersion_ ??
 		(await selectPythonVersion(source, await lockfile.parse(file)));
 	const env = await std.env.compose(
-		bootstrap ? null : toolchain({ ...resolved, pythonVersion }),
+		bootstrap ? null : buildTools({ ...resolved, pythonVersion }),
 		{
 			UV_COMPILE_BYTECODE: "0",
 			UV_LINK_MODE: "copy",

@@ -1,6 +1,14 @@
 # Building packages and using their tools
 
-Use a builder's environment to run commands interactively. Use its build function to install the project's output. For example, a Rust project beside a checkout named `packages` can export both from `build.tg.ts`.
+A package’s default export returns a directory containing its product. The same function is available as `self` so the package can call it from its tests and other exports. Use a default import for a dependency or call `self` on a namespace import.
+
+Builders also export `build` to turn source into a product. For example, `rust.self()` supplies the Rust toolchain, `rust.build` is an alias for `rust.cargo.build`, and `rust.rustc.build` compiles a crate directly. The default export of `autobuild` requires source and selects a builder for it.
+
+## Developing a project
+
+Export a `shell` when developers need tools to work on the project interactively. Supply each build step with just the tools it uses so that changing a development tool leaves unrelated builds cached. In `std`, the default and `self` are aliases for `std.sdk`, and `std.shell` is an alias for `std.env`.
+
+A Rust project beside a checkout named `packages` can use this `build.tg.ts`.
 
 ```ts
 import * as rust from "rust" with { source: "../packages/packages/rust" };
@@ -9,23 +17,34 @@ import source from "." with { type: "directory" };
 
 const options = { channel: "stable" };
 
-export const env = () => rust.env(options);
-export const dev = () => std.env(env(), { TGRUSTC_PASSTHROUGH: "1" });
-export const build = () => rust.cargo.build({ ...options, source });
-export const local = () =>
-    rust.cargo.build({ ...options, source: ".", targetDir: true, profile: "dev" });
+export const shell = (...args: tg.Args<rust.ToolchainArg>) =>
+    std.shell(std.sdk(), rust.self(options, ...args));
+
+export const self = (...args: tg.Args<rust.cargo.Arg>) =>
+    rust.build({ ...options, source }, ...args);
+export default self;
+
+export const local = (...args: tg.Args<rust.cargo.Arg>) =>
+    self({ source: ".", targetDir: true, profile: "dev" }, ...args);
 ```
 
 ```sh
-tg run --build ./build.tg.ts#env -- cargo test
-tg run --build ./build.tg.ts#dev -- cargo build
-tg build ./build.tg.ts#build
+tg run --build ./build.tg.ts#shell -- cargo test
+tg build ./build.tg.ts
 tg run ./build.tg.ts#local
 ```
 
-The first two commands build the environment and then run Cargo on the host. Cargo chooses its normal target directory. The other two return a `tg.Directory` with the selected executables in `bin` and exported static and dynamic libraries in `lib`. For a live source, invoke the entry with `tg run` from the workspace root. An inner command cannot escape an outer sandbox.
+The first command runs Cargo on the host in the development environment. The other two return a `tg.Directory` with the selected executables in `bin` and exported static and dynamic libraries in `lib`. For a live source, invoke the entry with `tg run` from the workspace root. An inner command cannot escape an outer sandbox.
 
-`rust.toolchain(options)` is a composable environment input. `rust.env(options)` makes it runnable with `std.env`. Cargo uses that same environment. The toolchain's `host` runs the compiler and `target` runs the result. At a package boundary these are `build` and `host`.
+The toolchain’s `host` runs the compiler and `target` runs the result. At a package boundary these are `build` and `host`.
+
+## Selecting an executable
+
+A package can name an executable in its metadata without changing the output directory. The Rust package sets `run: "cargo"` in `metadata` to identify `bin/cargo`.
+
+For a relative symlink in the output, pass a basename to a builder. For example, `rust.build({ source, run: "myExec" })` creates `bin/run` pointing to `myExec` in the same directory. The builder checks that the target is executable and preserves an existing `bin/run` by rejecting a conflicting request. Omitting `run` leaves the directory unchanged.
+
+## Configuring Cargo
 
 Set `channel` to `"stable"` (the package’s pinned release), `"beta"`, `"nightly"`, or a dated channel such as `"nightly-2026-10-12"`. An explicit channel takes precedence over `rust-toolchain.toml`. Cargo uses the pinned stable release when the file is absent or names a numeric version such as `1.95.0`. Passing that numeric version directly as a channel raises an error. Bootstrap leaves toolchain selection to the caller.
 
@@ -77,7 +96,7 @@ Use `warmTargetDir` alone to consume a snapshot without retaining a new one. The
 
 ```ts
 cargo.build({ source, bootstrap: true, sandbox: false });
-cargo.build({ source, bootstrap: true, env: rust.env(options) });
+cargo.build({ source, bootstrap: true, env: std.env(std.sdk(), rust.self(options)) });
 ```
 
 The first build uses host Cargo. The second uses a caller-supplied proxied environment in the sandbox. Supplying this environment retains its linker behavior. A plain host compiler normally produces native output.
@@ -86,12 +105,12 @@ Enabled dependencies default to managed builds, or to `"host"` discovery under b
 
 ```ts
 const host = { bootstrap: true, sandbox: false };
-ripgrep.build(host);
-ripgrep.build({ ...host, env: pcre2Directory });
-ripgrep.build({ ...host, dependencies: { pcre2: true } });
-ripgrep.build({ dependencies: { pcre2: "host" }, env: pcre2Directory });
+ripgrep.self(host);
+ripgrep.self({ ...host, env: pcre2Directory });
+ripgrep.self({ ...host, dependencies: { pcre2: true } });
+ripgrep.self({ dependencies: { pcre2: "host" }, env: pcre2Directory });
 ```
 
-Autotools, CMake, Meson, Go, Node, Python, uv and Ruby follow the same tool selection rule. For plain scripts, an explicit interpreter artifact can be bound into the output. Host launchers need the interpreter on `PATH` at runtime. `autobuild.build({ source, ...options })` delegates to the detected builder. `autobuild.env({ source })` is the interactive entry.
+Autotools, CMake, Meson, Go, Node, Python, uv and Ruby follow the same tool selection rule. For plain scripts, an explicit interpreter artifact can be bound into the output. Host launchers need the interpreter on `PATH` at runtime. `autobuild.build({ source, ...options })` delegates to the detected builder. `autobuild.shell({ source })` is the interactive entry.
 
 For custom work, use `phases` hooks on builders that expose them, for example `phases: { prepare: { post: "export MY_FLAG=1" } }`. Cargo uses `std.phases` for preparation, compilation and installation. Tangram's server-free release path imports the same portable build script from the sibling packages checkout and runs it with host Bun and shell tools. It stages files on disk. `cargo.build` itself always needs the Tangram store.

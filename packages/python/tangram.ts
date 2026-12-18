@@ -45,6 +45,7 @@ export const metadata = {
 	name: "python",
 	license: "Python Software Foundation License",
 	repository: "https://github.com/python/cpython",
+	run: "python3",
 	version: "3.15.3",
 	tag: `python/3.15.3`,
 };
@@ -56,12 +57,17 @@ export function versionString(version?: string) {
 	return `${maj}.${min}`;
 }
 
+export type SourceArg = std.args.Execution & {
+	env?: std.env.Arg | null;
+	pythonVersion?: keyof typeof versions;
+};
+
 /** Return the source code for the specified Python version. */
 export async function source(
-	pythonVersion?: keyof typeof versions,
-	options: std.args.Execution & { env?: std.env.Arg | null } = {},
+	...args: tg.Args<SourceArg>
 ): Promise<tg.Directory> {
-	const versionKey = pythonVersion ?? defaultVersion;
+	const options = await std.packages.applyArgs<SourceArg>(...args);
+	const versionKey = options.pythonVersion ?? defaultVersion;
 	const { version, checksum } = versions[versionKey];
 	const extension = ".tar.xz";
 	const base = `https://www.python.org/ftp/python/${version}`;
@@ -112,9 +118,11 @@ export async function self(...args: tg.Args<Arg>) {
 		tg.ValueOrMaybeMutationMap<Arg>,
 		Arg
 	>({
-		args: args as tg.Args<Arg>,
-		map: async (arg) => arg,
-		reduce: {},
+		args,
+		map: (arg) => arg,
+		reduce: {
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+		},
 	});
 	const {
 		enableOptimizations: enableOptimizations_,
@@ -164,7 +172,7 @@ export async function self(...args: tg.Args<Arg>) {
 
 	const arg = await std.autotools.arg(
 		{
-			source: customOptions.source ?? (await source(versionKey, customOptions)),
+			source: customOptions.source ?? (await source(customOptions)),
 			// Build in a copy of the source when optimizing, because the tests that the profiling run executes remove files beside the modules in the source's `Lib` directory.
 			buildInTree: enableOptimizations,
 			deps,
@@ -417,19 +425,27 @@ export type BuildArg = std.args.Execution & {
 	version?: string;
 };
 
-export function env(arg?: Arg) {
-	return std.env(self(arg ?? {}));
-}
-
 /** Look up a supplied interpreter before falling back to the host at launch time. */
-export async function interpreter(
-	arg: std.args.Execution & {
-		env?: std.env.Arg | null;
-		build?: string;
-		host?: string;
-		python?: Arg;
-	},
-) {
+export type InterpreterArg = std.args.Execution & {
+	env?: std.env.Arg | null;
+	build?: string;
+	host?: string;
+	python?: Arg;
+};
+
+export async function interpreter(...args: tg.Args<InterpreterArg>) {
+	const arg = await tg.Args.apply<
+		InterpreterArg,
+		tg.ValueOrMaybeMutationMap<InterpreterArg>,
+		InterpreterArg
+	>({
+		args,
+		map: (arg) => arg,
+		reduce: {
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+			python: "merge",
+		},
+	});
 	if (arg.bootstrap)
 		return std.env.whichArtifact({
 			env: std.env.compose(arg.env ?? null),
@@ -454,6 +470,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 		reduce: {
 			source: "set",
 			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+			python: "merge",
 		},
 	});
 	return std.directory.withRun(buildProject(options), options.run);
@@ -844,7 +861,7 @@ export async function testBootstrapScripts() {
 		),
 		"example/__init__.py": tg.file('def main():\n    print("hello")\n'),
 	});
-	const tools = await env();
+	const tools = await self();
 	const host = await build({ source, bootstrap: true });
 	const supplied = await build({ source, bootstrap: true, env: tools });
 	tg.assert(!(await host.tryGet("bin/python3")));

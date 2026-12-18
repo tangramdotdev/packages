@@ -14,25 +14,24 @@ export type Arg = std.args.Execution & {
 	source: tg.Directory;
 };
 
-export type EnvArg = { build: string; host: string };
+export type ShellArg = { build?: string; host?: string };
+
+export async function arg(...args: tg.Args<Arg>) {
+	const options = await std.packages.applyArgs<Arg>(...args);
+	tg.assert(options.source, "provide a source directory");
+	return options;
+}
 
 /** Use the selected interpreter or resolve it from the host when the script runs. */
 export async function wrapScripts(
-	arg: tg.Unresolved<Arg>,
 	extension: string,
 	name: string,
-	defaults: (arg: EnvArg) => tg.Unresolved<std.env.Arg>,
+	interpreter: (arg: { host: string }) => tg.Unresolved<tg.Directory>,
+	...args: tg.Args<Arg>
 ) {
-	const {
-		bootstrap,
-		build,
-		env,
-		host = std.triple.host(),
-		run,
-		source,
-	} = await tg.resolve(arg);
+	const { bootstrap, build, env, run, source } = await arg(...args);
 	const tools = await std.env.compose(
-		bootstrap ? null : defaults({ build: build ?? host, host }),
+		bootstrap ? null : interpreter({ host: build }),
 		env ?? null,
 	);
 	const runtime = await std.env.whichArtifact({ env: tools, name });

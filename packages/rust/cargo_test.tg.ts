@@ -4,8 +4,12 @@ import * as std from "std" with { source: "../std" };
 import { $ } from "std" with { source: "../std" };
 import { arg, build } from "./cargo.tg.ts";
 import { projectChannel } from "./compiler.tg.ts";
-import { env as developmentEnv, rustTriple } from "./tangram.ts";
+import { rustTriple, tools, type ToolchainArg } from "./tools.tg.ts";
 import tests from "./tests" with { type: "directory" };
+
+function developmentEnv(...args: tg.Args<ToolchainArg>) {
+	return std.shell(tools(...args));
+}
 
 export async function test() {
 	await Promise.all([

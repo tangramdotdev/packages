@@ -8,7 +8,11 @@ import {
 } from "./build_script.tg.ts";
 import { projectChannel } from "./compiler.tg.ts";
 import * as proxy from "./proxy.tg.ts";
-import { rustTriple, toolchain, type ToolchainArg } from "./tangram.ts";
+import {
+	rustTriple,
+	tools as rustTools,
+	type ToolchainArg,
+} from "./tools.tg.ts";
 import * as vendor from "./vendor.tg.ts";
 import * as warm from "./warm.tg.ts";
 
@@ -104,6 +108,7 @@ export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
 			sdk: std.sdk.mergeArg,
 			subtreeEnv: (a, b) => std.env.compose(a ?? null, b ?? null),
 			subtreeSdk: std.sdk.mergeArg,
+			targets: "append",
 			trackedEnv: "append",
 		},
 	});
@@ -172,7 +177,7 @@ async function managedTools(arg: ResolvedArg, host: string, target: string) {
 	}
 	const channel = arg.channel ?? (await projectChannel(arg.source));
 	const sdk = await std.sdk.mergeArg(arg.subtreeSdk, arg.sdk);
-	const rust = toolchain({
+	const rust = rustTools({
 		...arg,
 		host,
 		target,

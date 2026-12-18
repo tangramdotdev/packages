@@ -43,6 +43,22 @@ export type LLVMArg = {
 	source?: tg.Directory;
 };
 
+function applyArgs(...args: tg.Args<LibclangArg>) {
+	return tg.Args.apply<
+		LibclangArg,
+		tg.ValueOrMaybeMutationMap<LibclangArg>,
+		LibclangArg
+	>({
+		args,
+		map: (arg) => arg,
+		reduce: {
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+			sdk: std.sdk.mergeArg,
+			targets: "append",
+		},
+	});
+}
+
 /** Produce a complete clang+lld distribution using a 2-stage bootstrapping build. */
 export async function self(...args: tg.Args<LLVMArg>) {
 	const {
@@ -52,7 +68,7 @@ export async function self(...args: tg.Args<LLVMArg>) {
 		lto = true,
 		sdk,
 		source: source_,
-	} = await std.packages.applyArgs<LLVMArg>(...args);
+	} = await applyArgs(...args);
 	const host = std.sdk.canonicalTriple(host_ ?? std.triple.host());
 	const build = build_ ?? host;
 
@@ -206,7 +222,7 @@ export async function libclang(...args: tg.Args<LibclangArg>) {
 		sdk,
 		source: source_,
 		targets,
-	} = await std.packages.applyArgs<LibclangArg>(...args);
+	} = await applyArgs(...args);
 	const host = host_ ?? std.triple.host();
 	const build = build_ ?? host;
 
@@ -280,7 +296,7 @@ export async function lld(...args: tg.Args<LLVMArg>) {
 		lto = true,
 		sdk,
 		source: source_,
-	} = await std.packages.applyArgs<LLVMArg>(...args);
+	} = await applyArgs(...args);
 	const host = host_ ?? std.triple.host();
 	const build = build_ ?? host;
 

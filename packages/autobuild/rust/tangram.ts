@@ -1,4 +1,4 @@
-import type { Arg, EnvArg } from "../common";
+import { arg, type Arg, type ShellArg } from "../common";
 import * as std from "std" with { source: "../../std" };
 import cmake from "cmake" with { source: "../../cmake" };
 import openssl from "openssl" with { source: "../../openssl.tg.ts" };
@@ -10,27 +10,29 @@ export const metadata = {
 	tag: "autobuild-rust/0.0.0",
 };
 
-export async function cargo(arg: tg.Unresolved<Arg>) {
-	return rust.cargo.build(await withDependencies(arg));
+export async function cargo(...args: tg.Args<Arg>) {
+	return rust.build(await withDependencies(...args));
 }
 export default cargo;
 
-export async function plain(arg: tg.Unresolved<Arg>) {
-	return rust.build.build(await withDependencies(arg));
+export async function plain(...args: tg.Args<Arg>) {
+	return rust.rustc.build(await withDependencies(...args));
 }
 
-export function env({ build, host }: EnvArg) {
-	return std.env(
-		rust.toolchain({ host: build, target: host }),
+export async function shell(...args: tg.Args<ShellArg>) {
+	const { build, host } = await std.packages.applyArgs<ShellArg>(...args);
+	return std.shell(
+		std.sdk({ host: build }),
+		build === host ? null : std.sdk({ host: build, target: host }),
+		rust.self({ host: build, target: host }),
 		dependencies({ build, host }),
 	);
 }
 
-async function withDependencies(arg: tg.Unresolved<Arg>) {
-	const resolved = await tg.resolve(arg);
+async function withDependencies(...args: tg.Args<Arg>) {
+	const resolved = await arg(...args);
 	if (resolved.bootstrap) return resolved;
-	const host = resolved.host ?? std.triple.host();
-	const build = resolved.build ?? host;
+	const { build, host } = resolved;
 	return {
 		...resolved,
 		env: await std.env.compose(
@@ -40,7 +42,7 @@ async function withDependencies(arg: tg.Unresolved<Arg>) {
 	};
 }
 
-function dependencies({ build, host }: EnvArg) {
+function dependencies({ build, host }: Required<ShellArg>) {
 	return std.env.compose(cmake({ host: build }), openssl({ build, host }));
 }
 

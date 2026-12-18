@@ -33,40 +33,54 @@ const builders = {
 	"cc-autotools": autotools,
 	cmake,
 	go,
-	"js-node": { build: js.node, env: js.env },
-	"js-plain": { build: js.plain, env: js.env },
+	"js-node": { build: js.node, shell: js.shell },
+	"js-plain": { build: js.plain, shell: js.shell },
 	python,
-	"python-plain": { build: python.plain, env: python.env },
+	"python-plain": { build: python.plain, shell: python.shell },
 	"python-pyproject": python,
-	"python-uv": { build: python.uvProject, env: python.uvEnv },
-	"ruby-plain": { build: ruby.plain, env: ruby.env },
-	"rust-cargo": { build: rust.cargo, env: rust.env },
-	"rust-plain": { build: rust.plain, env: rust.env },
+	"python-uv": { build: python.uvProject, shell: python.uvShell },
+	"ruby-plain": { build: ruby.plain, shell: ruby.shell },
+	"rust-cargo": { build: rust.cargo, shell: rust.shell },
+	"rust-plain": { build: rust.plain, shell: rust.shell },
 };
 
 export type Kind = keyof typeof builders;
 export type Arg = BuildArg & { kind?: Kind };
 
-export async function build(unresolvedArg: tg.Unresolved<Arg>) {
-	const { kind, ...arg } = await tg.resolve(unresolvedArg);
+export async function build(...args: tg.Args<Arg>) {
+	const { kind, ...arg } = await tg.Args.apply<
+		Arg,
+		tg.ValueOrMaybeMutationMap<Arg>,
+		Arg
+	>({
+		args,
+		map: (arg) => arg,
+		reduce: {
+			source: "set",
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+		},
+	});
+	tg.assert(arg.source, "provide a source directory");
 	const builder = builders[kind ?? (await detectKind(arg.source))];
 	return builder.build(arg);
 }
 
 export default build;
 
-export type EnvArg = {
+export type ShellArg = {
 	build?: string | null;
 	host?: string | null;
 	kind?: Kind;
 	source: tg.Directory;
 };
 
-export async function env(unresolvedArg: tg.Unresolved<EnvArg>) {
-	const { build, host, kind, source } = await tg.resolve(unresolvedArg);
+export async function shell(...args: tg.Args<ShellArg>) {
+	const { build, host, kind, source } = await std.packages.applyArgs<ShellArg>(
+		...args,
+	);
+	tg.assert(source, "provide a source directory");
 	const builder = builders[kind ?? (await detectKind(source))];
-	const target = host ?? std.triple.host();
-	return builder.env({ build: build ?? target, host: target });
+	return builder.shell({ build, host });
 }
 
 export async function detectKind(source: tg.Directory): Promise<Kind> {
@@ -127,9 +141,10 @@ export async function testKind(kind: Kind) {
 	const [source, file, expected = "Hello, world!"] = fixtures[kind];
 	const detected = await detectKind(source);
 	tg.assert(detected === kind, `expected ${kind}, got ${detected}`);
-	const output = await build({ source, run: file.replace(/^bin\//, "") }).then(
-		tg.Directory.expect,
-	);
+	const output = await build(
+		{ source },
+		{ run: file.replace(/^bin\//, "") },
+	).then(tg.Directory.expect);
 	tg.assert((await output.get(file)).id === (await output.get("bin/run")).id);
 	const stdout = await $`${output}/bin/run > ${tg.output}`.then(tg.File.expect);
 	const text = (await stdout.text).trim();
@@ -152,7 +167,7 @@ export async function testBootstrap() {
 		tg.assert(
 			(await script.text).startsWith(`#!/usr/bin/env ${interpreter}\n`),
 		);
-		const tools = await env({ source });
+		const tools = await shell({ source });
 		const supplied = await build({ source, bootstrap: true, env: tools });
 		const result = await std.build`${host}/${file} > ${tg.output}
 			${supplied}/${file} >> ${tg.output}`

@@ -71,7 +71,7 @@ export function arg(...args: tg.Args<BuildArg>): Promise<ResolvedArg> {
 	return std.cc.buildArg(...args);
 }
 
-export function toolchain(arg: std.cc.EnvArg) {
+function buildTools(arg: std.cc.EnvArg) {
 	const host = arg.build ?? arg.host;
 	return std.env.compose(
 		std.cc.env(arg),
@@ -80,8 +80,13 @@ export function toolchain(arg: std.cc.EnvArg) {
 	);
 }
 
-export function env(arg: std.cc.EnvArg) {
-	return std.env(toolchain(arg));
+export type ShellArg = Omit<Parameters<typeof buildTools>[0], "host"> & {
+	host?: string;
+};
+
+export async function shell(...args: tg.Args<ShellArg>) {
+	const arg = await std.packages.applyArgs<ShellArg>(...args);
+	return std.shell(buildTools(arg));
 }
 
 /** Construct a meson package build target. */
@@ -103,7 +108,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 		source,
 	} = resolved;
 	const env = await std.env.compose(
-		resolved.bootstrap ? null : toolchain({ ...resolved, env: null }),
+		resolved.bootstrap ? null : buildTools({ ...resolved, env: null }),
 		userEnv ?? null,
 	);
 
@@ -170,7 +175,7 @@ export async function testSuppliedTools() {
 	const output = await build({
 		bootstrap: true,
 		source,
-		env: env({ host: std.triple.host() }),
+		env: shell({ host: std.triple.host() }),
 		phases: { install: { post: 'test -x "$TANGRAM_OUTPUT/bin/hello"' } },
 	});
 	await std.build`${output}/bin/hello`;

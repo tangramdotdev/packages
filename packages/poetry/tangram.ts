@@ -61,10 +61,6 @@ export async function self(...args: tg.Args<Arg>) {
 
 export default self;
 
-export function env(arg?: Arg) {
-	return std.env(self(arg ?? {}));
-}
-
 export type BuildArgs = std.args.Execution & {
 	env?: std.env.Arg;
 	run?: string;

@@ -64,10 +64,6 @@ export function deps() {
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export function env(arg?: Arg) {
-	return std.env(self(arg ?? {}));
-}
-
 export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.autotools.arg({ source: source() }, ...args);
 	const { build, host } = arg;
@@ -176,7 +172,16 @@ export type DownloadGemArg = {
 };
 
 /** Download and extract a .gem file from rubygems.org. */
-export function downloadGem(arg: DownloadGemArg) {
+export async function downloadGem(...args: tg.Args<DownloadGemArg>) {
+	const arg = await tg.Args.apply<
+		DownloadGemArg,
+		tg.ValueOrMaybeMutationMap<DownloadGemArg>,
+		DownloadGemArg
+	>({
+		args,
+		map: (arg) => arg,
+		reduce: { checksum: "set", name: "set", version: "set" },
+	});
 	const gemFile = std
 		.download({
 			url: `https://rubygems.org/downloads/${arg.name}-${arg.version}.gem`,
@@ -273,7 +278,7 @@ function bundledGems(): PromiseLike<tg.Directory> {
 			},
 		];
 
-	return tg.directory(...args.map(downloadGem));
+	return tg.directory(...args.map((arg) => downloadGem(arg)));
 }
 
 export async function test() {
@@ -299,7 +304,7 @@ export async function test() {
 	await std.assert.pkg(self, spec);
 
 	const output = await $`ruby -e 'puts "Hello, tangram!"' > ${tg.output}`
-		.env(env())
+		.env(self())
 		.then(tg.File.expect)
 		.then((f) => f.text)
 		.then((t) => t.trim());

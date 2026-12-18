@@ -22,6 +22,7 @@ metadata: std.assert_.Metadata = {
     "license": "GPL-3.0-or-later OR BSD-2-Clause",
     "name": "less",
     "repository": "https://github.com/gwsw/less",
+    "run": "less",
     "version": "710",
     "tag": "less/710",
     "provides": {
@@ -59,7 +60,10 @@ async def self(*args: tg.Value.Type) -> tg.Directory:
             "configure": {"args": ["--with-regex=pcre2"]},
         },
     }
-    return await std.autotools.build.build(arg, *args)
+    options = await std.autotools.arg.build(arg, *args)
+    if options.get("sandbox") is False:
+        return await std.autotools.build.run(options)
+    return await std.autotools.build.build(options)
 
 
 default = self

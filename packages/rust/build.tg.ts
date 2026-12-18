@@ -1,7 +1,11 @@
 import * as std from "std" with { source: "../std" };
 import { $ } from "std" with { source: "../std" };
 import tests from "./tests" with { type: "directory" };
-import { rustTriple, toolchain, type ToolchainArg } from "./tangram.ts";
+import {
+	rustTriple,
+	tools as rustTools,
+	type ToolchainArg,
+} from "./tools.tg.ts";
 
 export type Arg = { build?: string } & ToolchainArg &
 	std.args.Execution & {
@@ -165,7 +169,7 @@ export async function build(...args: tg.Args<Arg>) {
 
 	const rust = bootstrap
 		? null
-		: std.env.arg(toolchain({ ...options, host, target: rustTarget }));
+		: std.env.arg(rustTools({ ...options, host, target: rustTarget }));
 	const result = await std.phases
 		.run({
 			...std.args.optional("bootstrap", bootstrap),
@@ -279,7 +283,7 @@ echo linked > "$TANGRAM_OUTPUT/linked"
 	const supplied = await build({
 		bootstrap: true,
 		env: std.env.arg(
-			toolchain({ proxy: false, target }),
+			rustTools({ proxy: false, target }),
 			tg.directory({ [`bin/${target}-cc`]: linker }),
 		),
 		source,

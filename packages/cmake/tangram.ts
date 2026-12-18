@@ -19,6 +19,7 @@ export const metadata = {
 	license: "BSD-3-Clause",
 	name: "cmake",
 	repository: "https://gitlab.kitware.com/cmake/cmake",
+	run: "cmake",
 	version: "4.5.1",
 	tag: "cmake/4.5.1",
 	provides: {
@@ -141,8 +142,8 @@ export function arg(...args: tg.Args<BuildArg>): Promise<ResolvedArg> {
 }
 
 /** Compose CMake and its generator with the compiler for the selected target. */
-export function toolchain(
-	arg: std.cc.EnvArg & { generator?: BuildArg["generator"] },
+function buildTools(
+	arg: std.cc.EnvArg & Pick<Options, "generator">,
 ) {
 	const host = arg.build ?? arg.host;
 	const generator =
@@ -157,8 +158,13 @@ export function toolchain(
 	);
 }
 
-export function env(arg: Parameters<typeof toolchain>[0]) {
-	return std.env(toolchain(arg));
+export type ShellArg = Omit<Parameters<typeof buildTools>[0], "host"> & {
+	host?: string;
+};
+
+export async function shell(...args: tg.Args<ShellArg>) {
+	const arg = await std.packages.applyArgs<ShellArg>(...args);
+	return std.shell(buildTools(arg));
 }
 
 /** Construct a cmake package build target. */
@@ -191,7 +197,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 	const env = await std.env.compose(
 		resolved.bootstrap
 			? null
-			: toolchain({ ...resolved, host: target, env: null }),
+			: buildTools({ ...resolved, host: target, env: null }),
 		userEnv ?? null,
 	);
 
@@ -286,7 +292,7 @@ export async function testSuppliedTools() {
 	const output = await build({
 		bootstrap: true,
 		source,
-		env: env({ host: std.triple.host() }),
+		env: shell({ host: std.triple.host() }),
 		phases: { install: { post: 'test -x "$TANGRAM_OUTPUT/bin/hello"' } },
 	});
 	await std.build`${output}/bin/hello`;
