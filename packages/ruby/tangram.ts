@@ -122,11 +122,26 @@ export async function self(...args: tg.Args<Arg>) {
 		GEM_HOME: gemPath,
 	});
 
+	// Preserve the libraries that Ruby loads through native extensions at runtime.
+	const libraryPaths: std.wrap.LibraryPath[] = [];
+	for (const artifact of [
+		artifacts.libffi,
+		artifacts.libyaml,
+		artifacts.openssl,
+		artifacts.zlib,
+	]) {
+		const path = await artifact?.tryGet("lib");
+		if (path instanceof tg.Directory) {
+			libraryPaths.push({ path, preserve: true });
+		}
+	}
+
 	// Wrap Ruby itself.
 	const unwrapped = ruby.get("bin/ruby").then(tg.File.expect);
 	const rubyBin = std.wrap({
 		executable: unwrapped,
 		env,
+		libraryPaths,
 	});
 
 	// Wrap the other binaries provided by ruby.
@@ -304,7 +319,11 @@ export async function test() {
 	};
 	await std.assert.pkg(self, spec);
 
-	const output = await $`ruby -e 'puts "Hello, tangram!"' > ${tg.output}`
+	const output = await $`
+		rdoc --version > /dev/null 2>rdoc.err
+		test ! -s rdoc.err || { cat rdoc.err >&2; exit 1; }
+		ruby -rpsych -ryaml -ropenssl -rzlib -rfiddle -e 'puts "Hello, tangram!"' > ${tg.output}
+	`
 		.env(self())
 		.then(tg.File.expect)
 		.then((f) => f.text)
