@@ -1,6 +1,5 @@
 import * as std from "std" with { source: "../std" };
 import { $ } from "std" with { source: "../std" };
-import zlib from "zlib-ng" with { source: "../zlib-ng.tg.ts" };
 
 export * as benchmark from "./benchmark.tg.ts";
 
@@ -71,354 +70,53 @@ export const metadata = {
 	tag: "rust/0.0.0",
 };
 
-const PROFILE = "minimal" as const;
-export const VERSION = "1.100.1" as const;
+import { distribution, VERSION } from "./compiler.tg.ts";
+export { VERSION };
 
 export type ToolchainArg = {
-	/** Toolchain channel: "stable" (default), "nightly", or "nightly-YYYY-MM-DD" for pinned nightly. */
-	channel?: "stable" | "nightly" | string;
+	/** Select stable (the default), beta, nightly, or a dated channel such as nightly-2026-10-12. */
+	channel?: string;
 	host?: string;
 	target?: string;
 	targets?: Array<string>;
-};
 
-export type EnvArg = ToolchainArg & {
 	/** Compile every crate and run every build script through the rustc proxy. Default: true. */
 	proxy?: boolean;
 	sdk?: std.sdk.Arg;
 };
 
-export async function self(arg?: tg.Unresolved<EnvArg>) {
+export async function self(arg?: tg.Unresolved<ToolchainArg>) {
 	return (await cargo_.development(await tg.resolve(arg ?? {}))).rust;
 }
 
 /** Run a command in the Rust development environment or compose it into a build. */
-export async function env(arg?: tg.Unresolved<EnvArg>) {
-	const { rust, sdks } = await cargo_.development(await tg.resolve(arg ?? {}));
-	return std.env(...sdks, rust);
+export function env(arg?: tg.Unresolved<ToolchainArg>) {
+	return std.env(toolchain(arg));
 }
 
-/** Install the compiler separately so that Cargo can build its own proxy. */
-export async function toolchain(
-	unresolvedArg?: tg.Unresolved<ToolchainArg>,
-	development = false,
-) {
-	const arg = await tg.resolve(unresolvedArg ?? null);
-	// Determine the list of target triples to support other than the inferred host.
-	const detectedHost = std.triple.host();
-	const host = rustTriple(arg?.host ?? detectedHost);
-	const channel = arg?.channel ?? "stable";
-	const targets = [];
-	if (arg?.target && arg.target !== host) {
-		targets.push(arg.target);
-	}
-	if (arg?.targets) {
-		for (const target of arg?.targets) {
-			if (target !== host) {
-				targets.push(target);
-			}
-		}
-	}
-
-	// Download the Rust manifest for the selected channel.
-	let manifestUrl: string;
-	let manifestChecksum: tg.Checksum;
-	if (channel === "stable" || channel === undefined) {
-		manifestUrl = `https://static.rust-lang.org/dist/channel-rust-${VERSION}.toml`;
-		manifestChecksum =
-			"sha256:5b7037aed7436905b9c8ebc5af92554df9e045408a294a8f08f216ff7687d273";
-	} else if (channel === "nightly") {
-		manifestUrl = "https://static.rust-lang.org/dist/channel-rust-nightly.toml";
-		manifestChecksum = "sha256:any";
-	} else if (channel.startsWith("nightly-")) {
-		// Pinned nightly: "nightly-YYYY-MM-DD".
-		const date = channel.slice("nightly-".length);
-		manifestUrl = `https://static.rust-lang.org/dist/${date}/channel-rust-nightly.toml`;
-		manifestChecksum = "sha256:any";
-	} else {
-		throw new Error(`Unsupported toolchain channel: ${channel}`);
-	}
-
-	const manifestBlob = await std.download({
-		url: manifestUrl,
-		checksum: manifestChecksum,
-	});
-	const manifestFile = await tg.file(manifestBlob as tg.Blob);
-
-	// Parse the manifest.
-	const manifest = (await tg.encoding.toml.decode(
-		await manifestFile.text,
-	)) as RustupManifestV2;
-
-	// Get all the available packages for the selected profile and target.
-	const packageNames = manifest.profiles[PROFILE];
-	tg.assert(Array.isArray(packageNames));
-	if (development) {
-		for (const tool of ["clippy", "rustfmt"]) {
-			const name = manifest.renames[tool]?.to ?? tool;
-			tg.assert(
-				manifest.pkg[name]?.target[host]?.available,
-				`the ${channel} toolchain does not provide ${tool} for ${host}`,
-			);
-			packageNames.push(name);
-		}
-	}
-	const packages = packageNames.flatMap((packageName) => {
-		const data = manifest.pkg[packageName];
-		const pkg = data?.target[host];
-		if (pkg?.available === true) {
-			return [[packageName, pkg]] as const;
-		} else {
-			return [];
-		}
-	});
-
-	// Add any additionally requested rust-std targets.
-	for (const target of targets) {
-		const name = "rust-std";
-		const data = manifest.pkg[name];
-		const pkg = data?.target[target];
-		if (pkg?.available === true) {
-			packages.push([`${name}-${target}`, pkg]);
-		}
-	}
-
-	// Download each package, and add each one as a subdirectory. The subdirectory will be named with the package's name.
-	let packagesArtifact = await tg.directory();
-	for (const [name, pkg] of packages) {
-		const artifact = await std.download.extractArchive({
-			checksum: `sha256:${pkg.xz_hash}`,
-			url: pkg.xz_url,
-		});
-		packagesArtifact = await tg.directory(packagesArtifact, {
-			[name]: artifact,
-		});
-	}
-
-	// The rust-std installers only copy files. The host SDK provides the tools for installation and the rust-objcopy proxy.
-	const env = await std.env.arg(tg.build(std.sdk, { host }));
-
-	// Install each package.
-	let rustInstall = await std.build`
-			for package in ${packagesArtifact}/*/* ; do
-				echo "Installing $package"
-				bash "$package/install.sh" --prefix="${tg.output}"
-				chmod -R +w "${tg.output}"
-			done
-		`
-		.env(env)
-		.then(tg.Directory.expect);
-
-	// Make LLVM's zlib dependency available to programs that load it from the sysroot.
-	const zlibArtifact = await zlib({ host });
-	const zlibName =
-		std.triple.os(host) === "darwin" ? "libz.1.dylib" : "libz.so.1";
-	rustInstall = await tg.directory(rustInstall, {
-		[`lib/${zlibName}`]: tg.symlink({
-			artifact: zlibArtifact,
-			path: `lib/${zlibName}`,
-		}),
-	});
-
-	// Proxy rust-objcopy with a library path that includes LLVM's zlib dependency.
-	rustInstall = await proxyRustObjcopy({
-		build: host,
-		buildToolchain: env,
-		host,
-		rustInstall,
-	});
-
-	// Wrap the Rust binaries.
-	const executables = [
-		"bin/rustc",
-		"bin/cargo",
-		"bin/rustdoc",
-		"bin/rust-gdb",
-		"bin/rust-gdbgui",
-		"bin/rust-lldb",
-	];
-
-	const subcommands = ["bin/cargo-clippy", "bin/cargo-fmt"];
-	const gnuLinux =
-		std.triple.os(host) === "linux" && std.triple.environment(host) !== "musl";
-	if (development) {
-		executables.push("bin/clippy-driver", "bin/rustfmt");
-		if (!gnuLinux) executables.push(...subcommands);
-	}
-
-	const darwin = std.triple.os(host) === "darwin";
-	const shell = darwin
-		? std.wrap.defaultShell({ includeUtils: false })
-		: undefined;
-	let artifact = tg.directory();
-
-	for (const executable of executables) {
-		// On macOS, the loader can report a hard link to the compiler driver in another installation. Supply the sysroot unless the caller selects one.
-		if (shell && (executable === "bin/rustc" || executable === "bin/rustdoc")) {
-			const wrapped = std.wrap(shell, {
-				args: [
-					"-c",
-					tg`
-export DYLD_LIBRARY_PATH="${rustInstall}/lib\${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-for arg in "$@"; do
-	case "$arg" in
-		--sysroot|--sysroot=*) exec "$0" "$@" ;;
-	esac
-done
-exec "$0" --sysroot "${rustInstall}" "$@"
-`,
-					tg`${rustInstall}/${executable}`,
-				],
-			});
-			artifact = tg.directory(artifact, { [executable]: wrapped });
-			continue;
-		}
-
-		const unwrapped = rustInstall.get(executable).then(tg.File.expect);
-		const wrapped = std.wrap(unwrapped, {
-			libraryPaths: [{ path: tg`${rustInstall}/lib`, preserve: true }],
-		});
-		artifact = tg.directory(artifact, {
-			[executable]: wrapped,
-		});
-	}
-
-	// The Cargo subcommands look for their drivers beside /proc/self/exe, which points to the loader on Linux.
-	if (development && gnuLinux) {
-		const { ldso, libDir } = await std.sdk.toolchainComponents({
-			env,
-			host,
-			target: host,
-		});
-		tg.assert(ldso);
-		const drivers = tg.directory(artifact, { "bin/ld.so": ldso });
-		const interpreter = {
-			kind: "normal" as const,
-			executable: tg.symlink(tg`${drivers}/bin/ld.so`),
-			args: [
-				"--inhibit-cache",
-				"--library-path",
-				tg`${libDir}:${rustInstall}/lib`,
-			],
-		};
-		for (const executable of subcommands) {
-			const unwrapped = rustInstall.get(executable).then(tg.File.expect);
-			artifact = tg.directory(artifact, {
-				[executable]: std.wrap(unwrapped, { interpreter }),
-			});
-		}
-	}
-
-	return artifact;
+/** Compose the configured compiler, Cargo, and their native and target SDKs. */
+export async function toolchain(arg?: tg.Unresolved<ToolchainArg>) {
+	const { rust, sdks } = await cargo_.development(await tg.resolve(arg ?? {}));
+	return std.env.compose(...sdks, rust);
 }
 
 export default self;
 
-type ProxyRustObjcopyArg = {
-	build: string;
-	buildToolchain: std.env.EnvObject;
-	host: string;
-	rustInstall: tg.Directory;
-};
-
-export async function proxyRustObjcopy(
-	arg: ProxyRustObjcopyArg,
-): Promise<tg.Directory> {
-	const { build, buildToolchain, host, rustInstall } = arg;
-
-	// Get the rust-objcopy executable.
-	// NOTE - `host` is assumed to already be a valid rust triple, produced by the caller.
-	const rustObjcopySubpath = `lib/rustlib/${host}/bin/rust-objcopy`;
-	const rustObjcopyExe = await rustInstall
-		.get(rustObjcopySubpath)
-		.then(tg.File.expect);
-
-	// Produce the proxy wrapper, which puts the sysroot's lib directory on the library path because the rpath of rust-objcopy does not reach libLLVM.
-	const wrappedRustObjcopyExe = await std.stripProxy({
-		buildToolchain,
-		build,
-		host,
-		runtimeLibraryPath: tg`${rustInstall}/lib`,
-		stripCommand: rustObjcopyExe,
-	});
-
-	// Replace the original path with the wrapper.
-	return tg.directory(rustInstall, {
-		[rustObjcopySubpath]: wrappedRustObjcopyExe,
-	});
-}
-
-type RustupManifestV2 = {
-	"manifest-version": "2";
-	artifacts: {
-		[artifact: string]: {
-			target: {
-				[target: string]: Array<{
-					"hash-sha256": string;
-					url: string;
-				}>;
-			};
-		};
-	};
-	date: string;
-	pkg: {
-		[pkg: string]: {
-			git_commit_hash: string;
-			target: {
-				[target: string]:
-					| undefined
-					| { available: false }
-					| {
-							available: true;
-							hash: string;
-							url: string;
-							xz_hash: string;
-							xz_url: string;
-					  };
-			};
-			version: string;
-		};
-	};
-	profiles: {
-		[profile: string]: Array<string>;
-	};
-	renames: {
-		[alias: string]: {
-			to: string;
-		};
-	};
-};
-
 export function rustTriple(triple: string): string {
-	const components = std.triple.components(std.triple.normalize(triple));
-	if (components.os === "darwin") {
-		return std.triple.create({
-			...components,
-			vendor: "apple",
-		});
-	} else if (components.os === "linux") {
-		return std.triple.create({
-			...components,
-			environment: components.environment ?? "gnu",
-		});
-	} else {
-		throw new Error(`Unsupported OS: ${components.os}`);
-	}
+	return std.sdk.canonicalTriple(triple);
 }
 
 export async function test() {
-	const tests = [];
-
-	tests.push(testHostToolchain());
-	tests.push(testDevelopmentRustc());
-	tests.push(testLlvm());
-	tests.push(testRustObjcopy());
-	tests.push(testCargo());
-	tests.push(testCargoProxy());
-	tests.push(testNativeBuild());
-
-	const results = await Promise.all(tests);
-	tg.assert(results.every((r) => r));
+	await Promise.all([
+		testToolchainSelection(),
+		testHostToolchain(),
+		testDevelopmentRustc(),
+		testLlvm(),
+		testRustObjcopy(),
+		testCargo(),
+		testCargoProxy(),
+		testNativeBuild(),
+	]);
 
 	return true;
 }
@@ -522,4 +220,39 @@ export async function testCargoProxy() {
 
 export async function testNativeBuild() {
 	return await build_.test();
+}
+
+export function testChannels() {
+	tg.assert(
+		distribution("stable").url.endsWith(`channel-rust-${VERSION}.toml`),
+	);
+	for (const channel of ["beta", "nightly"]) {
+		tg.assert(
+			distribution(channel).url.endsWith(`/channel-rust-${channel}.toml`),
+		);
+	}
+	for (const channel of ["stable", "beta", "nightly"]) {
+		const pin = distribution(`${channel}-2026-10-12`);
+		tg.assert(pin.url.endsWith(`/2026-10-12/channel-rust-${channel}.toml`));
+	}
+	for (const channel of ["1.95.0", "nightly-latest", "unknown"]) {
+		let rejected = false;
+		try {
+			distribution(channel);
+		} catch (error) {
+			rejected = String(error).includes("unsupported Rust channel");
+		}
+		tg.assert(rejected);
+	}
+	return true;
+}
+
+export async function testToolchainSelection() {
+	testChannels();
+	await std.build`
+		rustc --version | grep "rustc ${VERSION} "
+		cargo --version
+		CARGO_HOME="$PWD/cargo-home" cargo clippy --version
+		cc --version
+	`.env(toolchain({ channel: "stable" }));
 }
