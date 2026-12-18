@@ -169,6 +169,7 @@ export type BuildArg = std.args.Execution & {
 
 	/** The filepath to use as the installation prefix. Usually the default is what you want here. */
 	prefixPath?: tg.Template.Arg;
+	run?: string;
 
 	/** Arguments to use for the SDK. */
 	sdk?: std.sdk.Arg;
@@ -217,6 +218,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 		pkgConfig = true,
 		pipe = true,
 		prefixPath = tg`${tg.output}`,
+		run,
 		sdk: sdkArg,
 		source,
 		stripExecutables = true,
@@ -360,13 +362,14 @@ export async function build(...args: tg.Args<BuildArg>) {
 			...(order !== undefined ? { order } : {}),
 		})
 		.then(tg.Directory.expect);
-	return unwrapped
-		? std.directory.unwrapped(
+	const directory = unwrapped
+		? await std.directory.unwrapped(
 				output,
 				target,
 				typeof unwrapped === "object" ? unwrapped : undefined,
 			)
 		: output;
+	return std.directory.withRun(directory, run);
 }
 
 export async function testUnwrapped(

@@ -10,6 +10,7 @@ export type Arg = std.args.Execution & {
 	build?: string;
 	env?: std.env.Arg;
 	host?: string;
+	run?: string;
 	source: tg.Directory;
 };
 
@@ -27,6 +28,7 @@ export async function wrapScripts(
 		build,
 		env,
 		host = std.triple.host(),
+		run,
 		source,
 	} = await tg.resolve(arg);
 	const tools = await std.env.compose(
@@ -48,5 +50,20 @@ export async function wrapScripts(
 				);
 		output = await tg.directory(output, { [path]: script });
 	}
-	return output;
+	if (
+		run !== undefined &&
+		run.endsWith(extension) &&
+		!run.includes("/") &&
+		(await source.entries)[run] instanceof tg.File
+	) {
+		const bin = await output.tryGet("bin");
+		tg.assert(
+			!bin || (bin instanceof tg.Directory && !(run in (await bin.entries))),
+			"the script conflicts with an existing bin entry",
+		);
+		output = await tg.directory(output, {
+			[`bin/${run}`]: tg.symlink(`../${run}`),
+		});
+	}
+	return std.directory.withRun(output, run);
 }

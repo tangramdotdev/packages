@@ -66,6 +66,7 @@ export const metadata = {
 	license: "MIT",
 	name: "rust",
 	repository: "https://github.com/rust-lang/rust",
+	run: "cargo",
 	version: "0.0.0",
 	tag: "rust/0.0.0",
 };

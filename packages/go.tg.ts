@@ -82,6 +82,7 @@ export default self;
 export type Arg = std.args.Execution & {
 	dependencies?: std.args.DependencyArgs;
 	phases?: std.phases.Arg;
+	run?: string;
 	/** The machine performing the compilation. */
 	build?: string | null;
 
@@ -383,9 +384,10 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	}
 
 	// Return the output.
-	return tg.directory(source, {
-		["bin"]: binDir,
-	});
+	return std.directory.withRun(
+		tg.directory(source, { bin: binDir }),
+		resolved.run,
+	);
 }
 
 export type VendorArgs = std.args.Execution & {

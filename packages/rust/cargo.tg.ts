@@ -35,6 +35,7 @@ export type Arg = ToolchainArg &
 		trackedEnv?: string[];
 		deps?: std.deps.ConfigArg;
 		dependencies?: std.args.DependencyArgs;
+		run?: string;
 		subtreeEnv?: std.env.Arg;
 		subtreeSdk?: std.sdk.Arg;
 		pkgConfig?: boolean;
@@ -79,13 +80,14 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		})
 		.then(tg.Directory.expect);
 
-	const result = snapshot ? await snapshot.finish(output) : output;
-	if (!unwrapped) return result;
-	return std.directory.unwrapped(
-		result,
-		target,
-		typeof unwrapped === "object" ? unwrapped : undefined,
-	);
+	let result = snapshot ? await snapshot.finish(output) : output;
+	if (unwrapped)
+		result = await std.directory.unwrapped(
+			result,
+			target,
+			typeof unwrapped === "object" ? unwrapped : undefined,
+		);
+	return std.directory.withRun(result, options.run);
 }
 
 /** Resolve paths once, relative to the live workspace or the caller's working directory. */

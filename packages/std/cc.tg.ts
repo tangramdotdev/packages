@@ -183,6 +183,7 @@ export type BuildArg = Omit<std.args.BasePackageArg, "source" | "phases"> &
 		pkgConfig?: boolean;
 		/** Install into the output directory unless a prefix is provided. */
 		prefixPath?: tg.Template.Arg;
+		run?: string;
 		source?: tg.Directory | tg.Template | null;
 	};
 

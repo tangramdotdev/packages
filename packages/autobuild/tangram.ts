@@ -89,7 +89,8 @@ export async function detectKind(source: tg.Directory): Promise<Kind> {
 	if (hasFile("pyproject.toml") && hasFile("uv.lock")) return "python-uv";
 	if (hasFile("pyproject.toml")) return "python-pyproject";
 	if (hasFile("setup.py") || hasFile("setup.cfg")) return "python";
-	if (hasFile("go.mod") || entries["vendor"] instanceof tg.Directory) return "go";
+	if (hasFile("go.mod") || entries["vendor"] instanceof tg.Directory)
+		return "go";
 
 	if (hasFileWithExtension(".py")) return "python-plain";
 	if (hasFileWithExtension(".rb")) return "ruby-plain";
@@ -126,10 +127,16 @@ export async function testKind(kind: Kind) {
 	const [source, file, expected = "Hello, world!"] = fixtures[kind];
 	const detected = await detectKind(source);
 	tg.assert(detected === kind, `expected ${kind}, got ${detected}`);
-	const output = await build({ source }).then(tg.Directory.expect);
-	const stdout = await $`${output}/${file} > ${tg.output}`.then(tg.File.expect);
+	const output = await build({ source, run: file.replace(/^bin\//, "") }).then(
+		tg.Directory.expect,
+	);
+	tg.assert((await output.get(file)).id === (await output.get("bin/run")).id);
+	const stdout = await $`${output}/bin/run > ${tg.output}`.then(tg.File.expect);
 	const text = (await stdout.text).trim();
-	tg.assert(text === expected, `expected ${expected} from ${kind}, got ${text}`);
+	tg.assert(
+		text === expected,
+		`expected ${expected} from ${kind}, got ${text}`,
+	);
 	return true;
 }
 

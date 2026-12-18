@@ -32,6 +32,7 @@ export type Arg = { build?: string } & ToolchainArg &
 
 		/** Whether to enable Link Time Optimization */
 		lto?: boolean | "thin" | "fat";
+		run?: string;
 
 		/** Additional flags to pass to rustc */
 		rustcFlags?: Array<string>;
@@ -73,6 +74,7 @@ export async function build(...args: tg.Args<Arg>) {
 		lto,
 		optimizationLevel,
 		rustcFlags,
+		run,
 		rustDependencies,
 		setRuntimeLibraryPath = false,
 		source,
@@ -173,7 +175,7 @@ export async function build(...args: tg.Args<Arg>) {
 		})
 		.then(tg.Directory.expect);
 
-	return result;
+	return std.directory.withRun(result, run);
 }
 
 /** Produce a --extern flag for the given dependency */

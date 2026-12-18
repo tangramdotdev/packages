@@ -405,6 +405,7 @@ export type BuildArg = std.args.Execution & {
 
 	/** An optional pyproject.toml. */
 	pyprojectToml?: tg.File;
+	run?: string;
 
 	/** The source directory. */
 	source: tg.Directory;
@@ -443,6 +444,22 @@ export async function interpreter(
 }
 
 export async function build(...args: tg.Args<BuildArg>) {
+	const options = await tg.Args.apply<
+		BuildArg,
+		tg.ValueOrMaybeMutationMap<BuildArg>,
+		BuildArg
+	>({
+		args,
+		map: (arg) => arg,
+		reduce: {
+			source: "set",
+			env: (a, b) => std.env.compose(a ?? null, b ?? null),
+		},
+	});
+	return std.directory.withRun(buildProject(options), options.run);
+}
+
+async function buildProject(arg: BuildArg) {
 	const {
 		bootstrap,
 		sandbox,
@@ -453,18 +470,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 		pyprojectToml: pyprojectToml_,
 		source,
 		version: versionOverride,
-	} = await tg.Args.apply<
-		BuildArg,
-		tg.ValueOrMaybeMutationMap<BuildArg>,
-		BuildArg
-	>({
-		args,
-		map: async (arg) => arg,
-		reduce: {
-			source: "set",
-			env: (a, b) => std.env.compose(a ?? null, b ?? null),
-		},
-	});
+	} = arg;
 	const host = host_ ?? std.triple.host();
 	const buildTriple = buildTriple_ ?? host;
 

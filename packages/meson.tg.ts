@@ -140,7 +140,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 	const phases = await std.phases.arg(defaultPhases, userPhases);
 
 	// The build runs on the `build` machine.
-	return await std.phases
+	const output = await std.phases
 		.run({
 			...std.args.optional("bootstrap", resolved.bootstrap),
 			...std.args.optional("sandbox", resolved.sandbox),
@@ -156,6 +156,7 @@ export async function build(...args: tg.Args<BuildArg>) {
 				: {}),
 		})
 		.then(tg.Directory.expect);
+	return std.directory.withRun(output, resolved.run);
 }
 
 /** A supplied environment must be sufficient even with bootstrap enabled. */
