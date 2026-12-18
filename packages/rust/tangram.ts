@@ -76,7 +76,6 @@ import { distribution, VERSION } from "./compiler.tg.ts";
 import { configure, rustTriple, tools, type ToolchainArg } from "./tools.tg.ts";
 export { rustTriple, type ToolchainArg, VERSION };
 
-/** Package the configured Rust compiler and Cargo. */
 export async function self(...args: tg.Args<ToolchainArg>) {
 	return (await configure(...args)).rust;
 }

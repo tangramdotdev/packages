@@ -21,7 +21,6 @@ export function rustTriple(triple: string): string {
 	return std.sdk.canonicalTriple(triple);
 }
 
-/** Supply the SDKs to build scripts and native dependencies alongside Rust. */
 export async function tools(...args: tg.Args<ToolchainArg>) {
 	const { rust, sdks } = await configure(...args);
 	return std.env.compose(...sdks, rust);

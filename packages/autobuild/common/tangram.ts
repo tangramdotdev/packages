@@ -16,7 +16,6 @@ export type Arg = std.args.Execution & {
 
 export type ShellArg = { build?: string; host?: string };
 
-/** Resolve the source and environment before preparing a project. */
 export async function arg(...args: tg.Args<Arg>) {
 	const options = await std.packages.applyArgs<Arg>(...args);
 	tg.assert(options.source, "provide a source directory");
