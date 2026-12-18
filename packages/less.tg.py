@@ -60,8 +60,10 @@ async def self(*args: tg.Value.Type) -> tg.Directory:
             "configure": {"args": ["--with-regex=pcre2"]},
         },
     }
-    # Let Autotools choose the sandbox for its phases after applying the caller's options.
-    return await std.autotools.build.run(arg, *args)
+    options = await std.autotools.arg.build(arg, *args)
+    if options.get("sandbox") is False:
+        return await std.autotools.build.run(options)
+    return await std.autotools.build.build(options)
 
 
 default = self
