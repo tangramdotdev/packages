@@ -129,13 +129,17 @@ fn file_path_is_relative_to_the_source() {
 	assert_eq!(file_path(Path::new("app/a.txt"), &root), None);
 }
 
-#[test]
-fn placed_files_with_the_same_contents_are_distinct() {
-	let file = || tg::File::with_contents("contents").into();
-	let id = |path: &str| place(Path::new(path), file()).unwrap().id();
-	assert_eq!(id("shared/a.txt"), id("shared/a.txt"));
-	assert_ne!(id("shared/a.txt"), id("shared/b.txt"));
-	assert_ne!(id("shared/a.txt"), id("other/a.txt"));
+#[tokio::test]
+async fn placed_files_with_the_same_contents_are_distinct() {
+	tg::init().unwrap();
+	let id = async |path: &str| {
+		let file = tg::File::with_contents("contents");
+		place(Path::new(path), file.into()).await.unwrap().id()
+	};
+	let first = id("shared/a.txt").await;
+	assert_eq!(first, id("shared/a.txt").await);
+	assert_ne!(first, id("shared/b.txt").await);
+	assert_ne!(first, id("other/a.txt").await);
 }
 
 #[test]

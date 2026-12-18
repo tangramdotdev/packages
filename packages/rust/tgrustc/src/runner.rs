@@ -30,20 +30,20 @@ pub async fn run() -> tg::Result<()> {
 	let script_binary = std::env::args()
 		.nth(2)
 		.ok_or_else(|| tg::error!("expected build script binary path after 'runner'"))?;
-	let extra_args: Vec<String> = std::env::args().skip(3).collect();
+	let extra_args = std::env::args().skip(3);
 
 	let crate_name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "unknown".into());
 
 	// Run the build script directly if it cannot run in a sandbox.
 	if passthrough(&crate_name) {
 		let error = std::process::Command::new(&script_binary)
-			.args(&extra_args)
+			.args(extra_args)
 			.exec();
 		return Err(tg::error!("failed to exec the build script: {error}"));
 	}
 
-	let output = outer::checkin(Path::new(&script_binary)).await?;
-	let mut script_artifact = tg::Artifact::with_referent(output.artifact)
+	let mut script_artifact = outer::checkin(Path::new(&script_binary))
+		.await?
 		.try_unwrap_file()
 		.map_err(|_| tg::error!("expected a build script file"))?;
 	// Checkin preserves permissions. Keep supporting inputs without an executable bit.
@@ -54,9 +54,7 @@ pub async fn run() -> tg::Result<()> {
 			.executable(true)
 			.build()?;
 	}
-	let script_artifact = tg::Artifact::from(script_artifact);
-	let script_template =
-		tg::Template::with_components([tg::template::Component::Artifact(script_artifact)]);
+	let script_template = tg::Template::builder().artifact(script_artifact).build();
 
 	let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
 		.map_err(|_| tg::error!("CARGO_MANIFEST_DIR is not set"))?;
@@ -66,42 +64,24 @@ pub async fn run() -> tg::Result<()> {
 		.map_err(|error| tg::error!(!error, "expected the crate to be in its source"))?
 		.to_string_lossy()
 		.into_owned();
-	let source_template =
-		tg::Template::with_components([tg::template::Component::Artifact(source_artifact)]);
+	let source_template = tg::Template::builder().artifact(source_artifact).build();
 
-	let executable = outer::driver().await?;
-
-	let (mut env, files) = build_env(source_template, &manifest_subpath).await?;
-
-	// Leave out the variables that the run gets back only if its output reports that it reads them.
-	let excluded = exclude_env(&mut env)?;
-
-	let mut spawn_args: tg::value::Array = Vec::with_capacity(1 + extra_args.len());
-	spawn_args.push(tg::Value::Template(script_template));
-	for arg in &extra_args {
-		spawn_args.push(arg.clone().into());
-	}
-
-	let process_arg = tg::process::Arg {
-		args: spawn_args,
-		env,
-		executable: Some(executable),
-		host: Some(crate::host().to_owned()),
-		name: Some(format!("build-script {crate_name}")),
-		retry: std::env::var("TGRUSTC_RETRY").is_ok_and(|value| value == "1"),
-		sandbox: Some(tg::process::SandboxArg::Bool(true)),
-		stderr: tg::process::Stdio::Log,
-		stdin: tg::process::Stdio::Null,
-		stdout: tg::process::Stdio::Log,
-		..Default::default()
-	};
-
+	let (executable, (mut env, files)) = future::try_join(
+		outer::driver(),
+		build_env(source_template, &manifest_subpath),
+	)
+	.await?;
+	let excluded = caller::exclude_env(&mut env, None)?;
+	let mut args = vec![tg::Value::Template(script_template)];
+	args.extend(extra_args.map(tg::Value::from));
+	let name = format!("build-script {crate_name}");
+	let process_arg = outer::sandbox(name, executable, args, env);
 	let outer::Spawned {
 		cached,
 		command_id,
 		outcome,
 		process_id,
-	} = outer::spawn_excluding(process_arg, excluded, rerun_env).await?;
+	} = outer::spawn_excluding(process_arg, excluded, rerun_env, None).await?;
 	let elapsed_ms = start.elapsed().as_millis();
 	eprintln!(
 		"runner_complete crate_name={crate_name} cached={cached} elapsed_ms={elapsed_ms} process_id={process_id} command_id={command_id}"
@@ -136,9 +116,7 @@ pub async fn run() -> tg::Result<()> {
 		&consumer_store,
 		&files,
 	);
-	outer::forward_logs(&output_dir, &substitutions).await?;
-
-	Ok(())
+	outer::forward_logs(&output_dir, &substitutions, false).await
 }
 
 // Get the replacements for the paths in the build script's logs. Name each file of the Cargo source by its host path before the store, so that Cargo watches the caller's file.
@@ -172,65 +150,30 @@ fn substitutions(
 		.collect()
 }
 
-// The source a build script runs against, with the host directory that it stands for. A crate inside the Cargo source gets the workspace from `TGRUSTC_RUNNER_WORKSPACE` with its own crate grafted in. A sandboxed build filters that workspace, so editing another crate's Rust code does not change the inputs. Any other crate gets only its own directory, because a package from a registry or a vendor directory cannot rely on files outside of it.
+// Only a nested workspace crate needs files outside its own directory.
 async fn source(manifest_dir: &Path) -> tg::Result<(tg::Artifact, PathBuf)> {
-	let output = outer::checkin(manifest_dir).await?;
-	let crate_artifact = tg::Artifact::with_referent(output.artifact);
-	let Some(workspace) = outer::checkin_env_artifact("TGRUSTC_RUNNER_WORKSPACE").await? else {
-		return Ok((crate_artifact, manifest_dir.to_owned()));
-	};
-	let source_dir = std::env::var_os("TGRUSTC_SOURCE_DIR").ok_or_else(|| {
-		tg::error!("TGRUSTC_SOURCE_DIR must be set with TGRUSTC_RUNNER_WORKSPACE")
-	})?;
-	let source_dir = PathBuf::from(source_dir);
-	let Ok(subpath) = manifest_dir.strip_prefix(&source_dir) else {
-		return Ok((crate_artifact, manifest_dir.to_owned()));
-	};
-	if subpath.as_os_str().is_empty() {
-		return Ok((crate_artifact, manifest_dir.to_owned()));
+	let root = std::env::var_os("TGRUSTC_SOURCE_DIR").map(PathBuf::from);
+	let root = root.as_deref().unwrap_or(manifest_dir);
+	let path = manifest_dir.strip_prefix(root).unwrap_or(Path::new(""));
+	if path.as_os_str().is_empty() {
+		return Ok((outer::checkin(manifest_dir).await?, manifest_dir.to_owned()));
 	}
+
+	// Only a filtered workspace needs the current crate's sources restored.
+	let Some(workspace) = outer::checkin_env_artifact("TGRUSTC_RUNNER_WORKSPACE").await? else {
+		return Ok((outer::checkin(root).await?, root.to_owned()));
+	};
+	let crate_artifact = outer::checkin(manifest_dir).await?;
 	let workspace = workspace
 		.try_unwrap_directory()
-		.map_err(|_| tg::error!("expected TGRUSTC_RUNNER_WORKSPACE to be a directory"))?;
-	let workspace = graft(workspace, subpath, crate_artifact).await?;
+		.map_err(|_| tg::error!("expected the workspace to be a directory"))?
+		.to_builder()
+		.await?
+		.add(path, crate_artifact)
+		.await?
+		.build();
 	workspace.store().await?;
-	Ok((workspace.into(), source_dir))
-}
-
-// Replace the entry at `path` with `artifact`, rebuilding each directory along the path.
-async fn graft(
-	root: tg::Directory,
-	path: &Path,
-	artifact: tg::Artifact,
-) -> tg::Result<tg::Directory> {
-	// Load each directory along the path.
-	let names = path
-		.components()
-		.map(|component| component.as_os_str().to_string_lossy().into_owned())
-		.collect::<Vec<_>>();
-	let mut directories = vec![root];
-	for name in names.iter().take(names.len().saturating_sub(1)) {
-		let parent = directories.last().unwrap();
-		let child = parent
-			.get(name)
-			.await?
-			.try_unwrap_directory()
-			.map_err(|_| tg::error!(%name, "expected a directory in the workspace"))?;
-		directories.push(child);
-	}
-
-	// Rebuild each directory along the path from the bottom up.
-	let mut replacement = artifact;
-	for (directory, name) in directories.into_iter().zip(&names).rev() {
-		let mut entries = directory.entries().await?;
-		entries.insert(name.clone(), replacement);
-		replacement = tg::Directory::with_entries(entries).into();
-	}
-	let root = replacement
-		.try_unwrap_directory()
-		.map_err(|_| tg::error!("expected the grafted workspace to be a directory"))?;
-
-	Ok(root)
+	Ok((workspace.into(), root.to_owned()))
 }
 
 // Read the live environment so shell exports reach the sandbox.
@@ -239,17 +182,14 @@ async fn build_env(
 	manifest_subpath: &str,
 ) -> tg::Result<(tg::value::Map, Vec<(String, PathBuf)>)> {
 	// Skip the variables that the driver sets again from the sandbox's paths.
-	let variables = std::env::vars()
-		.filter(|(name, _)| {
-			!name.starts_with(tg::process::env::PREFIX)
-				&& !matches!(
-					name.as_str(),
-					"OUT_DIR" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
-				)
-				&& !outer::is_denied_host_env(name)
-		})
-		.collect::<Vec<_>>();
-	let values = future::try_join_all(variables.into_iter().map(|(name, raw)| async move {
+	let variables = std::env::vars().filter(|(name, _)| {
+		!outer::is_denied_host_env(name)
+			&& !matches!(
+				name.as_str(),
+				"OUT_DIR" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
+			)
+	});
+	let values = future::try_join_all(variables.map(|(name, raw)| async move {
 		// Check in a path that a dependency's build script exported from outside of the store, such as an include directory in its `OUT_DIR`.
 		let value = if is_exported_path(&name, &raw)? {
 			tg::Value::Template(outer::template_from_path(&raw).await?)
@@ -274,18 +214,15 @@ async fn build_env(
 		outer::prepend_sdk_to_path(&mut env, sdk);
 	}
 
-	// Build scripts that shell out to `rustc --version` (libc, signal-hook,
-	// ahash, ...) need RUSTC/CARGO and PATH pointing at sandbox-resident
-	// binaries; the host's rustup paths cargo plumbs through do not resolve.
+	// Build scripts can invoke rustc and Cargo from the sandbox.
 	if let Some(toolchain) = toolchain_artifact {
-		env.insert(
-			"RUSTC".to_owned(),
-			toolchain_subpath(&toolchain, "/bin/rustc"),
-		);
-		env.insert(
-			"CARGO".to_owned(),
-			toolchain_subpath(&toolchain, "/bin/cargo"),
-		);
+		for (key, path) in [("CARGO", "/bin/cargo"), ("RUSTC", "/bin/rustc")] {
+			let template = tg::Template::builder()
+				.artifact(toolchain.clone())
+				.string(path)
+				.build();
+			env.insert(key.to_owned(), template.into());
+		}
 		outer::prepend_sdk_to_path(&mut env, toolchain);
 	}
 
@@ -331,13 +268,13 @@ pub fn run_driver() -> tg::Result<()> {
 	let script_binary = std::env::args()
 		.nth(1)
 		.ok_or_else(|| tg::error!("expected build script binary path as argument"))?;
-	let extra_args: Vec<String> = std::env::args().skip(2).collect();
+	let extra_args = std::env::args().skip(2);
 
 	// Give the build script the job limit that Cargo would, from this sandbox's CPUs. The outer process removes Cargo's own value so that it does not vary the cache key, and some build scripts, such as those that use the `cmake` crate, build serially without one.
 	let jobs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
 
 	let output = std::process::Command::new(&script_binary)
-		.args(&extra_args)
+		.args(extra_args)
 		.current_dir(&manifest_dir)
 		.env("NUM_JOBS", jobs.to_string())
 		.env("OUT_DIR", &out_dir_path)
@@ -396,17 +333,6 @@ fn replace_rerun_paths(stdout: &str, source_dir: &str) -> String {
 		.collect()
 }
 
-// Leave the variables that the build tracks and the caller's variables of a host build out of a build script's run, and return the values that it held for them.
-fn exclude_env(env: &mut tg::value::Map) -> tg::Result<tg::value::Map> {
-	let mut excluded = caller::exclude_tracked(env, &caller::tracked());
-	let Some(caller) = caller::read() else {
-		return Ok(excluded);
-	};
-	let caller = caller::exclude(env, &caller, |name| std::env::var_os(name))?;
-	excluded.extend(caller);
-	Ok(excluded)
-}
-
 // Read the names of the variables that a build script reports reading with `cargo::rerun-if-env-changed` from the stdout in its output, whether or not it succeeded, or return nothing if the output holds none.
 async fn rerun_env(outcome: &tg::process::Outcome) -> tg::Result<Option<BTreeSet<String>>> {
 	let Some(output) = outcome
@@ -441,11 +367,4 @@ fn is_exported_path(name: &str, raw: &str) -> tg::Result<bool> {
 		return Ok(false);
 	}
 	Ok(!proxy::is_artifact_path(path)?)
-}
-
-fn toolchain_subpath(toolchain: &tg::Artifact, suffix: &str) -> tg::Value {
-	tg::Value::Template(tg::Template::with_components([
-		tg::template::Component::Artifact(toolchain.clone()),
-		tg::template::Component::String(suffix.to_owned()),
-	]))
 }

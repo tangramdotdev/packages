@@ -167,7 +167,7 @@ async function runScenarios(config: BenchmarkConfig): Promise<BenchmarkResult> {
 		captureStderr: true,
 		timings: true,
 		proxy: false,
-		pre: baselineTimingPre,
+		phases: { prepare: { post: baselineTimingPre } },
 	});
 	const baselineTimings = await parseBaselineTimings(baselineResult);
 	const baselineTotalMs = baselineTimings

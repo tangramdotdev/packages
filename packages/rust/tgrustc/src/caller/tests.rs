@@ -27,7 +27,7 @@ fn the_record_holds_a_digest_of_each_value() {
 	let variables = values
 		.iter()
 		.map(|(name, value)| (OsString::from(name), value.clone()));
-	let text = record(variables, &["BUILD".to_owned()]).unwrap();
+	let text = record(variables, &BTreeSet::from(["BUILD".to_owned()])).unwrap();
 	let parsed = parse(&text).unwrap();
 	assert_eq!(
 		parsed.keys().collect::<Vec<_>>(),
@@ -46,7 +46,7 @@ fn the_record_holds_a_digest_of_each_value() {
 	// A record longer than the limit is no record.
 	let long =
 		(0..LIMIT / 70).map(|index| (OsString::from(format!("VARIABLE_{index}")), OsString::new()));
-	assert_eq!(record(long, &[]), None);
+	assert_eq!(record(long, &BTreeSet::new()), None);
 }
 
 #[test]

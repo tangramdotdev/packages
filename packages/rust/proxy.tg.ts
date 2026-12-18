@@ -7,7 +7,7 @@ import openssl from "openssl" with { source: "../openssl.tg.ts" };
 import pkgconf from "pkgconf" with { source: "../pkgconf.tg.ts" };
 import xz from "xz" with { source: "../xz.tg.ts" };
 
-import { cargo, rustTriple, VERSION } from "./tangram.ts";
+import { cargo, env as rustEnv, rustTriple, VERSION } from "./tangram.ts";
 
 import cargoToml from "./tgrustc/Cargo.toml" with { type: "file" };
 import cargoLock from "./tgrustc/Cargo.lock" with { type: "file" };
@@ -41,61 +41,78 @@ export async function proxy(...args: tg.Args<cargo.Arg>) {
 	);
 }
 
-/** Cargo run command that wires tgrustc as RUSTC_WRAPPER over the
- *  hello-proc-macro-deps fixture. Used by test-remote-cache.nu: cargo runs on
- *  the host (target/ on host), only rustc invocations spawn sandbox processes.
- *  Each sandbox process must produce a portable cache key for cross-machine
- *  reuse, which is what the remote-cache test validates.
- *
- *  `TGRUSTC_SANDBOX_TOOLCHAIN` and `TGRUSTC_SANDBOX_SDK` override what the
- *  wrapper places inside the sub-sandbox. The host rustup toolchain is not
- *  sandbox-safe (its rustc has a host-system ELF interpreter); the
- *  wrapped compiler runs in the sandbox. The SDK provides `cc` for rustc's
- *  linker step on final binaries. */
-export async function runProcMacroDeps() {
-	const wrapper = await proxy();
-	const source = await tests
-		.get("hello-proc-macro-deps")
-		.then(tg.Directory.expect);
-	const host = std.triple.host();
-	const rustHost = rustTriple(host);
-	const sandboxToolchain = await compiler({
-		host: rustHost,
-		channel: "stable",
-	});
-	const sdkArgs: Array<std.sdk.ArgObject> = [
-		{ host: rustHost, target: rustHost },
-	];
-	if (std.triple.os(rustHost) === "linux") {
-		sdkArgs.push({ toolchain: "gnu" });
+/** Tell the proxy which inputs came from this build and which came from the caller's shell. */
+export async function buildEnv(
+	arg: cargo.ResolvedArg,
+	tools: std.env.EnvObject,
+) {
+	const settings: std.env.EnvObject = {};
+	if (arg.sandbox) {
+		settings.TGRUSTC_HOST_CARGO = "0";
+		if (
+			arg.source instanceof tg.Directory &&
+			arg.proxy !== false &&
+			arg.passthrough !== true &&
+			(!arg.bootstrap || arg.env)
+		) {
+			settings.TGRUSTC_RUNNER_WORKSPACE = await tg.build(
+				filterRunnerWorkspace,
+				arg.source,
+			);
+		}
+	} else {
+		settings.TGRUSTC_BUILD_ENV = Object.keys(tools).join(" ");
 	}
-	const sandboxSdk = await std.sdk(...sdkArgs);
-	return cargo.run({
-		source,
-		proxy: false,
-		env: {
-			RUSTC_WRAPPER: tg`${wrapper}/bin/tgrustc`,
-			TGRUSTC_SANDBOX_TOOLCHAIN: sandboxToolchain,
-			TGRUSTC_SANDBOX_SDK: sandboxSdk,
-		},
-		pre: 'export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$PWD"',
-		targetDir: true,
-	});
+	if (arg.passthrough !== undefined)
+		settings.TGRUSTC_PASSTHROUGH = arg.passthrough ? "1" : "0";
+	if (arg.trackedEnv?.length) {
+		for (const name of arg.trackedEnv) {
+			tg.assert(
+				/^[^\s=]+$/.test(name),
+				`invalid tracked variable name ${JSON.stringify(name)}`,
+			);
+		}
+		settings.TGRUSTC_TRACKED_ENV = [...new Set(arg.trackedEnv)].sort().join(" ");
+	}
+	return settings;
+}
+
+/** Replace every Rust source file in a source directory with an empty placeholder. A workspace member's build script runs against this tree with its own crate grafted back in, so editing another crate's Rust code does not change the build script's inputs. */
+export async function filterRunnerWorkspace(
+	source: tg.Directory,
+): Promise<tg.Directory> {
+	const placeholder = await tg.file("");
+
+	async function filter(dir: tg.Directory): Promise<tg.Directory> {
+		const entries: Record<string, tg.Unresolved<tg.Artifact>> = {};
+		for await (const [name, artifact] of dir) {
+			if (artifact instanceof tg.Directory && name !== "node_modules")
+				entries[name] = filter(artifact);
+			else if (artifact instanceof tg.File && name.endsWith(".rs"))
+				entries[name] = placeholder;
+			else entries[name] = artifact;
+		}
+		return tg.directory(entries);
+	}
+
+	return filter(source);
+}
+
+/** Provide the development environment for the remote-cache fixture. */
+export function runProcMacroDeps() {
+	return std.env(rustEnv(), { TGRUSTC_PASSTHROUGH: "1" });
 }
 
 /** Phase-4: workspace with proc-macro crate + crates.io deps. */
 export async function testProcMacroDeps() {
-	const wrapper = await proxy();
 	const source = await tests
 		.get("hello-proc-macro-deps")
 		.then(tg.Directory.expect);
 
 	const result = await cargo.build({
 		source,
-		proxy: false,
 		captureStderr: true,
 		env: {
-			RUSTC_WRAPPER: tg`${wrapper}/bin/tgrustc`,
 			CARGO_BUILD_PIPELINING: "false",
 		},
 	});
@@ -112,15 +129,10 @@ export async function testProcMacroDeps() {
 
 /** Phase-3: single crate with build.rs that writes generated.rs into OUT_DIR. */
 export async function testCodegen() {
-	const wrapper = await proxy();
 	const source = await tests.get("hello-codegen").then(tg.Directory.expect);
 
 	const result = await cargo.build({
 		source,
-		proxy: false,
-		env: {
-			RUSTC_WRAPPER: tg`${wrapper}/bin/tgrustc`,
-		},
 	});
 	console.log("testCodegen result", result.id);
 
@@ -153,83 +165,45 @@ export async function testCodegenEnv() {
 	return result;
 }
 
-/** Phase-5: hello-workspace with proxy + passthrough. Workspace members compile via passthrough on host rustc; vendored deps go through tangram sandbox processes. */
-export async function testWorkspaceMode2() {
-	const wrapper = await proxy();
-	const source = await tests.get("hello-workspace").then(tg.Directory.expect);
-
-	const result = await cargo.build({
-		source,
-		proxy: false,
-		captureStderr: true,
-		verbose: true,
-		env: {
-			RUSTC_WRAPPER: tg`${wrapper}/bin/tgrustc`,
-		},
-		pre: tg`export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$TGRUSTC_SOURCE_DIR"`,
-	});
-	console.log("testWorkspaceMode2 result", result.id);
-
-	const stderrLog = await result
-		.tryGet("cargo-stderr.log")
-		.then((a) => (a instanceof tg.File ? a : undefined));
-	if (stderrLog) {
-		const text = await stderrLog.text;
-		console.log("cargo stderr (first 4000 chars):\n", text.slice(0, 4000));
-	}
-
-	const out = await $`cli | tee ${tg.output}`.env(result).then(tg.File.expect);
-	const text = await out.text;
-	tg.assert(
-		text.trim() === "Hello from a workspace!",
-		`unexpected output: ${text}`,
-	);
-	return result;
+/** By default the proxy handles both workspace members and dependencies. */
+export function testWorkspace() {
+	return workspace({}, false);
 }
 
-/** Phase-2: workspace with cli + greeting lib. Exercises --extern and -L. */
-export async function testWorkspace() {
-	const wrapper = await proxy();
-	const source = await tests.get("hello-workspace").then(tg.Directory.expect);
+/** A packaged build can select local workspace compilation. */
+export function testWorkspaceMode2() {
+	return workspace({ passthrough: true }, true);
+}
 
+/** A development environment can select the same mode for all Cargo commands. */
+export function testPassthrough() {
+	return workspace({ env: { TGRUSTC_PASSTHROUGH: "1" } }, true);
+}
+
+async function workspace(options: cargo.Arg, local: boolean) {
 	const result = await cargo.build({
-		source,
-		proxy: false,
+		source: tests.get("hello-workspace").then(tg.Directory.expect),
 		captureStderr: true,
-		verbose: true,
-		env: {
-			RUSTC_WRAPPER: tg`${wrapper}/bin/tgrustc`,
-		},
+		...options,
 	});
-	console.log("testWorkspace result", result.id);
-
-	const stderrLog = await result
-		.tryGet("cargo-stderr.log")
-		.then((a) => (a instanceof tg.File ? a : undefined));
-	if (stderrLog) {
-		const text = await stderrLog.text;
-		console.log("cargo stderr (first 4000 chars):\n", text.slice(0, 4000));
+	const stats = crateStats((await parseStats(result)) ?? []);
+	const crates = new Set(stats.map((s) => s.crate_name));
+	tg.assert(crates.has("bytes"), "the proxy should compile the dependency");
+	for (const member of ["cli", "greeting"]) {
+		tg.assert(
+			crates.has(member) === !local,
+			`unexpected proxy mode for ${member}`,
+		);
 	}
-
 	const out = await $`cli | tee ${tg.output}`.env(result).then(tg.File.expect);
-	const text = await out.text;
-	tg.assert(
-		text.trim() === "Hello from a workspace!",
-		`unexpected output: ${text}`,
-	);
+	tg.assert((await out.text).trim() === "Hello from a workspace!");
 	return result;
 }
 
 /** Phase-1 probe: build a tiny single-bin cargo project with tgrustc as RUSTC_WRAPPER. */
 export async function testProbe() {
-	const wrapper = await proxy();
-
 	const result = await cargo.build({
 		source: probeFixture,
-		proxy: false,
-		env: {
-			RUSTC_WRAPPER: tg`${wrapper}/bin/tgrustc`,
-		},
 	});
 	console.log("testProbe result", result.id);
 
@@ -244,8 +218,6 @@ export async function testProbe() {
 /** A host Cargo configuration can name an unavailable linker. A sandboxed Cargo build can supply its own linker and flags. */
 export async function testLinkerSelection() {
 	const target = rustTriple(std.triple.host());
-	const command = await cargo.run({ source: probeFixture });
-	const { script, shell, variables } = await cargo.hostInvocation(command);
 	const host = await std.build`
 		cp -R ${probeFixture} work
 		chmod -R u+w work
@@ -257,10 +229,10 @@ export async function testLinkerSelection() {
 linker = "/missing/host-cc"
 rustflags = ["-C", "link-arg=-fuse-ld=missing"]
 EOF
-		env ${variables} ${shell} -c "$HOST_CARGO" -- build --offline
-		target/tangram/debug/probe > "${tg.output}"
+		cargo build --offline
+		target/debug/probe > "${tg.output}"
 	`
-		.env(compiler(), { HOST_CARGO: script })
+		.env(rustEnv())
 		.then(tg.File.expect);
 	tg.assert((await host.text).trim() === "hi from tgrustc");
 
@@ -710,7 +682,7 @@ type HostBuildsArg = {
 	trackedEnv?: Array<string>;
 };
 
-/** Build a source twice with the command that `cargo.run` creates, on a host that a sandbox stands for, each time with the given variable assignments, the second time in a new target directory. Write each build's Cargo stderr and the output of its executable to a directory named for the build. Each crate compiles through the proxy. */
+/** Build a source twice with the Cargo environment, on a host that a sandbox stands for, each time with the given variable assignments, the second time in a new target directory. Write each build's Cargo stderr and the output of its executable to a directory named for the build. Each crate compiles through the proxy. */
 async function hostBuilds(arg: HostBuildsArg) {
 	const {
 		caller,
@@ -723,12 +695,11 @@ async function hostBuilds(arg: HostBuildsArg) {
 		trackedEnv,
 	} = arg;
 	const invocation = async (env: std.env.Arg | undefined) => {
-		const command = await cargo.run({
-			...std.args.optional("env", env),
-			source,
-			...std.args.optional("trackedEnv", trackedEnv),
+		const declared = await std.env.compose(env ?? null);
+		return std.env(rustEnv(), declared, {
+			TGRUSTC_BUILD_ENV: Object.keys(declared).join(" "),
+			TGRUSTC_TRACKED_ENV: trackedEnv?.join(" ") ?? "",
 		});
-		return cargo.hostInvocation(command);
 	};
 	const firstCommand = await invocation(env);
 	const secondCommand =
@@ -743,24 +714,17 @@ async function hostBuilds(arg: HostBuildsArg) {
 			log="${tg.output}/$1"
 			mkdir -p "$log"
 			shift
-			if ! env "$@" -- build --offline -v 2> "$log/cargo-stderr.log"; then
+			if ! "$@" cargo build --offline -v 2> "$log/cargo-stderr.log"; then
 				cat "$log/cargo-stderr.log" >&2
 				exit 1
 			fi
-			"\${CARGO_TARGET_DIR:-target/tangram}/debug/${executable}" > "$log/stdout"
+			"\${CARGO_TARGET_DIR:-target}/debug/${executable}" > "$log/stdout"
 		}
 
-		${first} build first ${firstCommand.variables} ${firstCommand.shell} -c "$HOST_CARGO"
-		${second} CARGO_TARGET_DIR="$PWD/target/new" build second ${secondCommand.variables} ${secondCommand.shell} -c "$HOST_CARGO_SECOND"
+		${first} build first ${firstCommand}
+		${second} CARGO_TARGET_DIR="$PWD/target/new" build second ${secondCommand}
 	`
-		.env(
-			compiler(),
-			{
-				HOST_CARGO: firstCommand.script,
-				HOST_CARGO_SECOND: secondCommand.script,
-			},
-			caller ?? {},
-		)
+		.env(caller ?? {})
 		.then(tg.Directory.expect);
 }
 
@@ -881,7 +845,7 @@ export async function testPkgconfig() {
 
 	const result = await cargo.build({
 		source: fixture,
-		pre: "set -x",
+		phases: { prepare: { post: "set -x" } },
 		env: std.env.arg(pkgconf(), externalLibDir),
 		parallelJobs: 1,
 		proxy: true,
@@ -1021,27 +985,6 @@ export default foo;
 	});
 
 	const out = await $`cli | tee ${tg.output}`.env(result).then(tg.File.expect);
-	tg.assert(
-		(await out.text).trim() === "Hello from a workspace!",
-		`unexpected output: ${await out.text}`,
-	);
-	return result;
-}
-
-/** Legacy fixture: passthrough mode + proxy. Old wrapper emitted "passthrough mode" /
- *  "spawned process" trace lines; new wrapper does not, so the trace-text
- *  assertions are dropped and only the binary output is checked. */
-export async function testPassthrough() {
-	const source = await tests.get("hello-workspace").then(tg.Directory.expect);
-	const result = await cargo.build({
-		source,
-		proxy: true,
-		env: { TGRUSTC_PASSTHROUGH_PROJECT_DIR: tg`${source}` },
-	});
-
-	const out = await $`${result}/bin/cli | tee ${tg.output}`.then(
-		tg.File.expect,
-	);
 	tg.assert(
 		(await out.text).trim() === "Hello from a workspace!",
 		`unexpected output: ${await out.text}`,
@@ -1496,7 +1439,7 @@ export async function testCacheHitWithPreScript() {
 			once_cell: true,
 			memchr: true,
 		},
-		buildArgs: [{ useCargoVendor: true, pre }],
+		buildArgs: [{ useCargoVendor: true, phases: { prepare: { post: pre } } }],
 	});
 }
 
@@ -1670,7 +1613,11 @@ export async function testRunnerPathTools() {
 	const result = await cargo.build({
 		source,
 		proxy: true,
-		pre: `export NODE_PATH="$TGRUSTC_SOURCE_DIR/node_modules" && export PATH="$PATH:$NODE_PATH/.bin"`,
+		phases: {
+			prepare: {
+				post: `export NODE_PATH="$TGRUSTC_SOURCE_DIR/node_modules" && export PATH="$PATH:$NODE_PATH/.bin"`,
+			},
+		},
 	});
 	console.log("testRunnerPathTools result", result.id);
 
@@ -1901,23 +1848,18 @@ export async function testStableRunner() {
 	return result;
 }
 
-/** Stable: in a passthrough project that links without Tangram wrappers, the build scripts of vendored dependencies are still compiled through the proxy and run in the runner's sandbox. */
+/** In passthrough mode the workspace and build scripts run locally. */
 export async function testStableLinkerPassthrough() {
 	const result = await cargo.build({
 		source: tests.get("hello-proc-macro-deps").then(tg.Directory.expect),
 		captureStderr: true,
 		channel: "stable",
 		env: { TANGRAM_LINKER_PASSTHROUGH: "1" },
-		pre: tg`export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$TGRUSTC_SOURCE_DIR"`,
+		passthrough: true,
 		proxy: true,
 	});
 	console.log("testStableLinkerPassthrough result", result.id);
-	const runnerStats = await parseStats(result, "runner_complete");
-	tg.assert(
-		runnerStats?.some((s) => s.crate_name === "proc-macro2"),
-		"expected the proc-macro2 build script to run through the runner",
-	);
-
+	tg.assert(!(await parseStats(result, "runner_complete"))?.length);
 	await result.get("bin/app").then(tg.File.expect);
 	return result;
 }
@@ -1927,7 +1869,7 @@ export async function testStableBootstrapEnv() {
 	const result = await cargo.build({
 		source: tests.get("stable-bootstrap-env").then(tg.Directory.expect),
 		channel: "stable",
-		pre: tg`export TGRUSTC_PASSTHROUGH_PROJECT_DIR="$TGRUSTC_SOURCE_DIR"`,
+		passthrough: true,
 		proxy: true,
 	});
 	console.log("testStableBootstrapEnv result", result.id);

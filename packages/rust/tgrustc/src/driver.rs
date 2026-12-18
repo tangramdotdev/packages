@@ -213,8 +213,7 @@ impl Source {
 		if let Some(artifact) = &self.artifact {
 			return Ok(artifact.clone());
 		}
-		let referent = crate::outer::checkin(&self.path).await?.artifact;
-		let artifact = tg::Artifact::with_referent(referent);
+		let artifact = crate::outer::checkin(&self.path).await?;
 		self.artifact = Some(artifact.clone());
 		Ok(artifact)
 	}
@@ -226,8 +225,8 @@ async fn attach_source(
 	source: &tg::Artifact,
 ) -> tg::Result<tg::Referent<tg::artifact::Id>> {
 	// Check in the file.
-	let referent = crate::outer::checkin(path).await?.artifact;
-	let file = tg::Artifact::with_referent(referent)
+	let file = crate::outer::checkin(path)
+		.await?
 		.try_unwrap_file()
 		.map_err(|_| tg::error!(path = %path.display(), "expected a file"))?;
 
@@ -284,7 +283,7 @@ fn report_metadata(
 		artifact
 	} else {
 		tg::init()?;
-		runtime.block_on(crate::outer::checkin(path))?.artifact
+		runtime.block_on(crate::outer::checkin_referent(path))?
 	};
 	let report = early::Report {
 		artifact,

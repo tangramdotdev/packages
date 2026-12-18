@@ -15,16 +15,17 @@ mod tests;
 // The length in bytes of the longest record of a caller's environment that the proxy prints. Linux fails every `exec` whose environment holds a string longer than 131072 bytes.
 const LIMIT: usize = 65_536;
 
-// Print the record of the caller's environment that a host build's script exports in `TGRUSTC_CALLER_ENV` before it sets any variable, in the directory where Cargo runs. The record holds the name and a digest of the value of each variable of this process other than the named variables, which the build sets, the variables that Cargo's configuration sets, and the record of an enclosing build. Print nothing and fail if the record is longer than `LIMIT`.
-pub fn print(names: &[String]) -> tg::Result<()> {
-	// Leave out the variables in the `[env]` tables of Cargo's configuration, because Cargo can give a compilation one of them with the caller's value.
+// Record the host shell before Cargo changes it. The toolchain, build, and Cargo
+// configuration declare inputs that the compiler must always see.
+pub fn print() -> tg::Result<()> {
 	let directory = std::env::current_dir()
 		.map_err(|source| tg::error!(!source, "failed to get the current directory"))?;
 	let home = cargo_home(&directory);
-	let mut names = names.to_vec();
-	names.extend(config_env_names(&directory, home.as_deref()));
+	let mut names = config_env_names(&directory, home.as_deref());
+	if let Ok(declared) = std::env::var("TGRUSTC_BUILD_ENV") {
+		names.extend(declared.split_whitespace().map(str::to_owned));
+	}
 
-	// Print the record.
 	let record = record(std::env::vars_os(), &names)
 		.ok_or_else(|| tg::error!("the record of the caller's environment is too long"))?;
 	std::io::stdout()
@@ -38,14 +39,27 @@ pub fn print(names: &[String]) -> tg::Result<()> {
 	Ok(())
 }
 
-// Read the record of the environment that the caller of a host build had before the build's script set any variable of its own. A sandboxed build has no caller, and neither does a host build whose script exported no record or a record that does not parse, so that its compilations keep every variable.
-pub fn read() -> Option<BTreeMap<String, tg::Checksum>> {
-	let record = std::env::var("TGRUSTC_CALLER_ENV").ok()?;
-	parse(&record)
+// Leave tracked and inherited variables out of the first spawn. Its dependency information
+// tells us which values to restore. Cargo's own build script exports always take precedence.
+pub fn exclude_env(env: &mut tg::value::Map, out_dir: Option<&Path>) -> tg::Result<tg::value::Map> {
+	let mut excluded = exclude_tracked(env, &tracked());
+	let Some(mut caller) = std::env::var("TGRUSTC_CALLER_ENV")
+		.ok()
+		.and_then(|record| parse(&record))
+	else {
+		return Ok(excluded);
+	};
+	if let Some(out_dir) = out_dir {
+		for name in build_script_env(out_dir) {
+			caller.remove(&name);
+		}
+	}
+	excluded.extend(exclude(env, &caller, |name| std::env::var_os(name))?);
+	Ok(excluded)
 }
 
 // Remove the caller's variables and the entries of `PATH` that are not artifacts from a compilation's environment, and return the values that it held for them. A variable is the caller's when the digest of the value that `current` gives it is the digest in the caller's record, because Cargo, a build script, or the build itself can set a variable of the same name. The variables that rustc, the linker, and the SDK's tools read without rustc naming them in the dependency information stay, and so do the variables that Cargo sets for each compilation.
-pub fn exclude(
+fn exclude(
 	env: &mut tg::value::Map,
 	caller: &BTreeMap<String, tg::Checksum>,
 	current: impl Fn(&str) -> Option<OsString>,
@@ -81,7 +95,7 @@ pub fn exclude(
 }
 
 // Get the names of the variables that the build tracks, which its code reads only with `env!` and `option_env!`, from `TGRUSTC_TRACKED_ENV`, which separates them with spaces.
-pub fn tracked() -> BTreeSet<String> {
+fn tracked() -> BTreeSet<String> {
 	std::env::var("TGRUSTC_TRACKED_ENV")
 		.unwrap_or_default()
 		.split_whitespace()
@@ -90,7 +104,7 @@ pub fn tracked() -> BTreeSet<String> {
 }
 
 // Remove the tracked variables from the environment of a compilation or of a build script's run, and return the values that it held for them. Keep `PATH`, because every process needs it to find its tools. A listed name is removed even if it is one that the caller's filter always keeps, because the declaration says that it is read only where rustc records it.
-pub fn exclude_tracked(env: &mut tg::value::Map, tracked: &BTreeSet<String>) -> tg::value::Map {
+fn exclude_tracked(env: &mut tg::value::Map, tracked: &BTreeSet<String>) -> tg::value::Map {
 	tracked
 		.iter()
 		.filter(|name| name.as_str() != "PATH")
@@ -116,7 +130,7 @@ pub fn needed(
 }
 
 // Get the names of the variables that a package's build script sets for the package's compilations with `cargo::rustc-env`, from the build script's output, which Cargo keeps beside `OUT_DIR` in `run/stdout`.
-pub fn build_script_env(out_dir: &Path) -> BTreeSet<String> {
+fn build_script_env(out_dir: &Path) -> BTreeSet<String> {
 	let Some(directory) = out_dir.parent() else {
 		return BTreeSet::new();
 	};
@@ -134,14 +148,14 @@ pub fn rerun_env_names(output: &[u8]) -> BTreeSet<String> {
 // Get the record of the variables other than the named ones, each as `NAME=DIGEST`, separated by spaces, or nothing if the record is longer than `LIMIT`. Leave out a variable whose name the record cannot hold, which then keeps its value in every compilation.
 fn record(
 	variables: impl IntoIterator<Item = (OsString, OsString)>,
-	names: &[String],
+	names: &BTreeSet<String>,
 ) -> Option<String> {
 	let mut digests = BTreeMap::new();
 	for (name, value) in variables {
 		let Some(name) = name.to_str() else {
 			continue;
 		};
-		let skipped = name == "TGRUSTC_CALLER_ENV" || names.iter().any(|skipped| skipped == name);
+		let skipped = name.starts_with("TGRUSTC_") || names.contains(name);
 		if skipped || name.is_empty() || name.contains(char::is_whitespace) {
 			continue;
 		}

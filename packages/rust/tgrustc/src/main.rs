@@ -26,19 +26,17 @@ fn main_inner() -> tg::Result<()> {
 	if std::env::var("TGRUSTC_RUNNER_DRIVER").is_ok() {
 		return runner::run_driver();
 	}
-	// Print the record of a host build's caller environment, whose arguments name the variables that the build sets.
-	if std::env::args().nth(1).as_deref() == Some("caller-env") {
-		let names = std::env::args().skip(2).collect::<Vec<_>>();
-		return caller::print(&names);
-	}
-	// The runner subcommand has its own argv shape; dispatch before parsing
-	// rustc args.
-	if std::env::args().nth(1).as_deref() == Some("runner") {
-		tg::init()?;
-		return runtime()?.block_on(runner::run());
+	let mut args = std::env::args().skip(1).peekable();
+	match args.peek().map(String::as_str) {
+		Some("caller-env") => return caller::print(),
+		Some("runner") => {
+			tg::init()?;
+			return runtime()?.block_on(runner::run());
+		},
+		_ => {},
 	}
 
-	let args = args::Args::parse()?;
+	let args = args::Args::parse(args)?;
 	if passthrough::applies(&args)? {
 		return passthrough::exec(&args);
 	}
@@ -59,22 +57,7 @@ fn runtime() -> tg::Result<tokio::runtime::Runtime> {
 		.map_err(|error| tg::error!("failed to build tokio runtime: {error}"))
 }
 
-#[must_use]
-pub fn host() -> &'static str {
-	#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-	{
-		"aarch64-darwin"
-	}
-	#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-	{
-		"aarch64-linux"
-	}
-	#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
-	{
-		"x86_64-darwin"
-	}
-	#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-	{
-		"x86_64-linux"
-	}
+// Host Cargo needs writable copies of cached outputs and can pass host-only linker flags.
+fn host_cargo() -> bool {
+	std::env::var("TGRUSTC_HOST_CARGO").is_ok_and(|value| value == "1")
 }

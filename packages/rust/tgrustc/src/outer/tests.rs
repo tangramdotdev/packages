@@ -1,10 +1,11 @@
 use {
 	super::{
-		DepfilePaths, build_spawn_args, disables_self_contained_lld, escape_depfile_env_value,
-		host_codegen_option, is_extern_sibling, remove_denied_strings, remove_reported_metadata,
+		DepfilePaths, build_spawn_args, escape_depfile_env_value, host_codegen_option,
+		is_denied_host_env, is_extern_sibling, remove_denied_strings, remove_reported_metadata,
 		retain_search_path_entries, rewrite_depfile_contents, rewrite_depfile_paths,
 		rewrite_dir_references, unescape_depfile_env_value,
 	},
+	crate::source::Source,
 	std::{
 		collections::BTreeMap,
 		path::{Path, PathBuf},
@@ -14,6 +15,14 @@ use {
 
 // The paths at which a sandbox sees the store on Linux and on macOS, where the server's directory can contain a space.
 const SANDBOX_STORES: [&str; 2] = ["/opt/tangram/store", "/Users/user name/.tangram/store"];
+
+#[test]
+fn nextest_build_variables_reach_the_compiler() {
+	assert!(!is_denied_host_env("NEXTEST_BUILD_HOST_TARGET"));
+	assert!(!is_denied_host_env("NEXTEST_BUILD_COMMIT_HASH"));
+	assert!(is_denied_host_env("NEXTEST"));
+	assert!(is_denied_host_env("NEXTEST_RUN_ID"));
+}
 
 #[test]
 fn out_dir_references_respect_path_boundaries() {
@@ -255,6 +264,7 @@ fn denied_strings_are_removed_before_the_rewrites() {
 		.build();
 	let mut env = tg::value::Map::from([
 		("CARGO_MANIFEST_DIR".to_owned(), template.into()),
+		("TGRUSTC_RUNNER_WORKSPACE".to_owned(), typed.clone().into()),
 		("LD_LIBRARY_PATH".to_owned(), typed.into()),
 		("OTHER".to_owned(), "/workspace/other".to_owned().into()),
 		("PWD".to_owned(), "/workspace".to_owned().into()),
@@ -294,8 +304,8 @@ fn out_dir_references_preserve_existing_artifacts() {
 
 #[tokio::test]
 async fn host_linker_options_in_spawn_args() {
-	let artifact = tg::Directory::with_entries(BTreeMap::new()).into();
 	let path = Path::new("/workspace");
+	let source = Source::new(tg::Directory::builder().build().into(), path);
 	for (args, expected) in [
 		(&["-C", "link-arg=-fuse-ld=mold"][..], &[][..]),
 		(&["-Clink_arg=-fuse-ld=mold"], &[]),
@@ -313,15 +323,10 @@ async fn host_linker_options_in_spawn_args() {
 	] {
 		let input = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
 		for (host_cargo, expected) in [(true, expected), (false, args)] {
-			let spawn =
-				build_spawn_args(&input, &artifact, &artifact, path, path, host_cargo, true)
-					.await
-					.unwrap();
+			let spawn = build_spawn_args(&input, &source.artifact, &source, path, host_cargo, true)
+				.await
+				.unwrap();
 			let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
-			let mut expected = expected.to_vec();
-			if host_cargo && SELF_CONTAINED_LLD {
-				expected.extend(LLD_OFF);
-			}
 			assert_eq!(actual, expected, "{args:?}");
 		}
 	}
@@ -329,8 +334,8 @@ async fn host_linker_options_in_spawn_args() {
 
 #[tokio::test]
 async fn spawn_args_omit_the_incremental_directory() {
-	let artifact = tg::Directory::with_entries(BTreeMap::new()).into();
 	let path = Path::new("/workspace");
+	let source = Source::new(tg::Directory::builder().build().into(), path);
 	let input = [
 		"--crate-name",
 		"probe",
@@ -361,57 +366,11 @@ async fn spawn_args_omit_the_incremental_directory() {
 		"--edition=2021",
 	];
 	for host_cargo in [false, true] {
-		let spawn = build_spawn_args(&input, &artifact, &artifact, path, path, host_cargo, true)
+		let spawn = build_spawn_args(&input, &source.artifact, &source, path, host_cargo, true)
 			.await
 			.unwrap();
 		let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
-		let mut expected = expected.to_vec();
-		if host_cargo && SELF_CONTAINED_LLD {
-			expected.extend(LLD_OFF);
-		}
 		assert_eq!(actual, expected, "host_cargo={host_cargo}");
-	}
-}
-
-// Whether a compilation that names no target is for x86_64 GNU/Linux.
-const SELF_CONTAINED_LLD: bool = cfg!(all(
-	target_arch = "x86_64",
-	target_os = "linux",
-	target_env = "gnu"
-));
-
-// The arguments that turn off the self-contained lld.
-const LLD_OFF: [&str; 2] = ["-C", "linker-features=-lld"];
-
-#[test]
-fn host_builds_turn_off_the_self_contained_lld_only_for_x86_64_gnu_linux() {
-	let args = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-	assert_eq!(
-		disables_self_contained_lld(&args(&["--crate-name", "probe"])),
-		SELF_CONTAINED_LLD,
-	);
-	for target in [
-		&["--target", "x86_64-unknown-linux-gnu"][..],
-		&["--target=x86_64-unknown-linux-gnu"],
-	] {
-		assert!(disables_self_contained_lld(&args(target)), "{target:?}");
-	}
-	for target in [
-		&["--target", "aarch64-unknown-linux-gnu"][..],
-		&["--target=x86_64-unknown-linux-musl"],
-		&["--target", "aarch64-apple-darwin"],
-	] {
-		assert!(!disables_self_contained_lld(&args(target)), "{target:?}");
-	}
-	for chosen in [
-		&["-C", "linker-features=+lld"][..],
-		&["-Clinker-features=-lld"],
-		&["--codegen", "linker_features=-lld"],
-		&["--codegen=linker-features=+lld"],
-	] {
-		let mut chosen = args(chosen);
-		chosen.extend(args(&["--target", "x86_64-unknown-linux-gnu"]));
-		assert!(!disables_self_contained_lld(&chosen), "{chosen:?}");
 	}
 }
 
