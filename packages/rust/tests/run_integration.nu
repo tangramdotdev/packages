@@ -217,6 +217,17 @@ def main [
     ^cp -R $source $work_dir
     cd $work_dir
 
+    # Run a dependency-free crate so that a cached dependency cannot supply the store link for a passthrough build.
+    if $is_fixture {
+        print "=== Run a passthrough executable without cached dependencies ==="
+        let manifest = ($rust_pkg | path join tgrustc tests probe Cargo.toml)
+        let target = ($tmp | path join passthrough)
+        let flags = [--frozen --manifest-path $manifest --target-dir $target ...$cargo_flags]
+        let result = (^tg -q run --build -x bin/cargo -e TGRUSTC_PASSTHROUGH=1 $rust_pkg -- run ...$flags | complete)
+        assert equal $result.exit_code 0 $"the passthrough executable failed: ($result.stderr)"
+        assert equal ($result.stdout | str trim) "hi from tgrustc"
+    }
+
     # Determine which source file to modify.
     let touch_file = if $touch != null {
         $touch

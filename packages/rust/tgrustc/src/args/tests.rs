@@ -1,8 +1,8 @@
 use super::Args;
 
 fn parse(args: &[&str]) -> Args {
-	let argv = std::iter::once("rustc").chain(args.iter().copied());
-	Args::parse(argv.map(str::to_owned)).unwrap()
+	let command = std::iter::once("rustc").chain(args.iter().copied());
+	Args::parse(command.map(str::to_owned)).unwrap()
 }
 
 #[test]
@@ -35,6 +35,22 @@ fn emits_dep_info_requires_the_output_directory() {
 	] {
 		let args = parse(passthrough);
 		assert_eq!(args.emits_dep_info(), expected, "{passthrough:?}");
+	}
+}
+
+#[test]
+fn emits_executable_requires_a_linked_binary_or_test() {
+	for (passthrough, expected) in [
+		(&["--crate-type", "bin", "--emit=dep-info,link"][..], true),
+		(&["--crate-type=bin", "--emit=metadata"][..], false),
+		(&["--crate-type=lib", "--test", "--emit=link"][..], true),
+		(&["--crate-type=lib", "--emit=link"][..], false),
+		(&["--crate-type=proc-macro"][..], false),
+		(&["--emit=link=/tmp/app"][..], false),
+		(&["src/main.rs"][..], true),
+	] {
+		let args = parse(passthrough);
+		assert_eq!(args.emits_executable(), expected, "{passthrough:?}");
 	}
 }
 
