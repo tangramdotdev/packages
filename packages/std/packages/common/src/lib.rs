@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use tangram_client::prelude::*;
 
-pub use proxy::{artifact_path, interpreter_args};
+pub use proxy::interpreter_args;
 
 pub mod manifest;
 pub use manifest::Manifest;
@@ -37,19 +37,16 @@ pub async fn checkout_artifacts(artifacts: Vec<tg::Artifact>) -> tg::Result<Vec<
 	for artifact in &artifacts {
 		artifact.store().await?;
 	}
-	let nodes = artifacts
-		.into_iter()
-		.map(|artifact| artifact.to_referent().map(Into::into))
-		.collect();
-	tg::checkout(tg::checkout::Arg {
+	let nodes = artifacts.iter().map(proxy::checkout_node).collect();
+	let arg = tg::checkout::Arg {
 		dependencies: true,
 		extension: None,
 		force: false,
 		lock: None,
 		nodes,
 		path: None,
-	})
-	.await
+	};
+	tg::checkout(arg).await
 }
 
 /// Check out a single artifact into the store, returning its path.
@@ -67,20 +64,19 @@ pub async fn checkout_artifact_to_path(
 	path: PathBuf,
 ) -> tg::Result<PathBuf> {
 	let store_path = checkout_artifact(artifact.clone()).await?;
-	tg::checkout(tg::checkout::Arg {
+	let arg = tg::checkout::Arg {
 		dependencies: false,
 		extension: None,
 		force: true,
 		lock: Some(tg::checkout::Lock::Attr),
-		nodes: vec![artifact.to_referent().map(Into::into)],
+		nodes: vec![proxy::checkout_node(&artifact)],
 		path: Some(path),
-	})
-	.await?;
+	};
+	tg::checkout(arg).await?;
 	Ok(store_path)
 }
 
-/// Check in a path with its authorization and containing root/subpath context.
-/// Keep the output referent until its context has been consumed; artifact handles retain only tokens and location.
+/// Check in a path and preserve the source of the artifact.
 pub async fn checkin_path(path: impl AsRef<Path>) -> tg::Result<tg::checkin::Output> {
 	tg::checkin(tg::checkin::Arg {
 		options: tg::checkin::Options {
@@ -102,5 +98,5 @@ pub async fn checkin_path(path: impl AsRef<Path>) -> tg::Result<tg::checkin::Out
 
 pub async fn template_from_path(path: impl AsRef<Path>) -> tg::Result<tg::Template> {
 	let output = checkin_path(path).await?;
-	proxy::template_from_referent(&output.artifact)
+	Ok(proxy::template_from_checkin(output))
 }

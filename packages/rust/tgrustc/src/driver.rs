@@ -172,7 +172,7 @@ impl Source {
 		&mut self,
 		runtime: &tokio::runtime::Runtime,
 		path: &Path,
-	) -> tg::Result<tg::Referent<tg::artifact::Id>> {
+	) -> tg::Result<tg::artifact::Id> {
 		tg::init()?;
 		runtime.block_on(async {
 			let source = self.artifact().await?;
@@ -214,10 +214,7 @@ impl Source {
 }
 
 // Replace the file at a path, through the server, with the same file that names the source as its dependency.
-async fn attach_source(
-	path: &Path,
-	source: &tg::Artifact,
-) -> tg::Result<tg::Referent<tg::artifact::Id>> {
+async fn attach_source(path: &Path, source: &tg::Artifact) -> tg::Result<tg::artifact::Id> {
 	// Check in the file.
 	let file = crate::outer::checkin(path)
 		.await?
@@ -245,13 +242,12 @@ async fn attach_source(
 		.map_err(|error| tg::error!(!error, "failed to create a temporary file"))?
 		.into_temp_path();
 	let artifact = tg::Artifact::from(file);
-	let referent = artifact.to_referent();
 	let arg = tg::checkout::Arg {
 		dependencies: false,
 		extension: None,
 		force: true,
 		lock: Some(tg::checkout::Lock::Attr),
-		nodes: vec![referent.clone().map(Into::into)],
+		nodes: vec![proxy::checkout_node(&artifact)],
 		path: Some(temporary.to_path_buf()),
 	};
 	tg::checkout(arg).await?;
@@ -259,7 +255,7 @@ async fn attach_source(
 		.persist(path)
 		.map_err(|error| tg::error!(!error, "failed to replace the compiler output"))?;
 
-	Ok(referent)
+	Ok(artifact.id())
 }
 
 // Report the metadata that rustc wrote, checking it in unless the source provided the artifact.
@@ -267,7 +263,7 @@ fn report_metadata(
 	runtime: &tokio::runtime::Runtime,
 	output: &mut File,
 	path: &Path,
-	artifact: Option<tg::Referent<tg::artifact::Id>>,
+	artifact: Option<tg::artifact::Id>,
 ) -> tg::Result<()> {
 	let name = path
 		.file_name()
@@ -278,7 +274,7 @@ fn report_metadata(
 		artifact
 	} else {
 		tg::init()?;
-		runtime.block_on(crate::outer::checkin_referent(path))?
+		runtime.block_on(crate::outer::checkin_path(path))?.artifact
 	};
 	let report = early::Report { artifact, name };
 	let line = report

@@ -19,6 +19,23 @@ fn an_unchanged_file_has_its_recorded_artifact() {
 }
 
 #[test]
+fn a_record_preserves_the_path_from_the_compilation_output() {
+	let temp = tempfile::tempdir().unwrap();
+	let path = temp.path().join("libfoo-abc.rlib");
+	fs::write(&path, "contents").unwrap();
+	let ancestors = vec![
+		tg::directory::Id::new(b"output").into(),
+		tg::directory::Id::new(b"build").into(),
+	];
+	let id = tg::file::Id::new(b"library");
+	let artifact = tg::Artifact::with_id_and_ancestors(id.into(), &ancestors);
+	write(&path, &artifact).unwrap();
+	let recorded = read(&path).unwrap();
+	assert_eq!(recorded.id(), artifact.id());
+	assert_eq!(recorded.state().ancestors(), ancestors);
+}
+
+#[test]
 fn a_file_without_a_record_has_no_artifact() {
 	let temp = tempfile::tempdir().unwrap();
 	let path = temp.path().join("libfoo-abc.rlib");

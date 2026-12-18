@@ -40,90 +40,39 @@ fn inline_artifact_contents_remain_available() {
 }
 
 #[test]
-fn repeated_artifacts_merge_authorization() {
-	let file = tg::File::with_contents("payload");
-	let mut referent = file.to_referent().map(tg::artifact::Id::from);
-	let mut authorization = Vec::new();
-	for expires_at in [100, 200] {
-		let token = tg::authorization::Token {
-			body: tg::authorization::Body {
-				expires_at,
-				permissions: vec![tg::authorization::Permission::Object(
-					tg::authorization::permission::object::Permission::Subtree,
-				)],
-				resource: file.id().into(),
-				root: None,
-				subject: None,
-				sync: None,
-			},
-			secret_id: 0,
-			signature: vec![0; 16],
-		};
-		authorization.push(token);
-	}
-	referent.options.tokens = tg::authorization::Tokens::with_authorization(authorization);
-	let location = tg::Location::Remote(tg::location::Remote {
-		name: "test".into(),
-		region: None,
-	});
-	referent.options.location = Some(location);
-	let raw = format!("[tg.template([{referent},\"/subpath\"]),tg.template([{referent}])]");
-	let parsed = args(&raw).unwrap();
-
-	// Give the environment token a distinct scope so the merge must retain both tokens.
-	let mut other = referent.clone();
-	let mut token = referent.options.tokens.local_authorization()[0].clone();
-	token.body.subject = Some(tg::authorization::Subject::Root);
-	token.body.sync = Some(tg::sync::Id::new());
-	other.options.tokens = tg::authorization::Tokens::with_authorization([token]);
+fn repeated_artifacts_share_one_manifest_dependency() {
+	let id = tg::File::with_contents("payload").id();
+	let raw = format!(r#"[tg.template([tg.file("payload"),"/subpath"]),tg.template([{id}])]"#);
+	let args = args(&raw).unwrap();
 	let env = env(&format!(
-		"tg.mutation({{\"kind\":\"set\",\"value\":{{\"ARTIFACT\":{other}}}}})"
+		r#"tg.mutation({{"kind":"set","value":{{"ARTIFACT":{id}}}}})"#
 	))
 	.unwrap();
 	let manifest = common::Manifest {
-		args: Some(parsed),
+		args: Some(args),
 		env: Some(env),
 		executable: common::manifest::Executable::Content(tg::Template::from("echo")),
 		interpreter: None,
 	};
-	let dependencies = manifest.dependencies();
-	let dependency = dependencies
-		.values()
-		.next()
-		.unwrap()
-		.as_ref()
-		.unwrap()
-		.0
-		.node
-		.as_ref()
-		.unwrap();
-	let mut expected = referent.options.tokens.clone();
-	expected.inherit(&other.options.tokens);
-	assert_eq!(expected.local_authorization().len(), 2);
-	assert_eq!(dependency.state().tokens(), expected);
-	assert_manifest_omits_credentials(&manifest, &expected);
-}
 
-fn assert_manifest_omits_credentials(
-	manifest: &common::Manifest,
-	tokens: &tg::authorization::Tokens,
-) {
+	// Keep the inline file when a later reference names it by ID.
+	let reference = tg::Reference::with_object(id.into());
+	let dependencies = manifest.dependencies();
+	assert_eq!(dependencies.len(), 1);
+	let dependency = dependencies[&reference].as_ref().unwrap();
+	let object = dependency.0.node.as_ref().unwrap();
+	assert!(object.state().object().is_some());
+
+	// Check that the same dependency survives a round trip through the wrapper.
 	let output = tempfile::NamedTempFile::new().unwrap();
 	std::fs::copy(std::env::current_exe().unwrap(), output.path()).unwrap();
 	manifest.write_to_path(output.path());
-	let bytes = std::fs::read(output.path()).unwrap();
-	let bytes = String::from_utf8_lossy(&bytes);
-	for token in tokens.local_authorization() {
-		assert!(!bytes.contains(&token.to_string()));
-	}
 	let restored = common::Manifest::read_from_path(output.path())
 		.unwrap()
 		.unwrap();
-	for dependency in restored.dependencies().values().flatten() {
-		let object = dependency.0.node.as_ref().unwrap();
-		assert!(object.state().tokens().is_empty());
-		assert!(object.state().location().is_none());
-	}
+	let dependencies = restored.dependencies();
+	assert_eq!(dependencies.len(), 1);
+	assert!(dependencies.contains_key(&reference));
 }
 
 #[test]

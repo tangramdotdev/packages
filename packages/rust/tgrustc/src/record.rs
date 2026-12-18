@@ -20,7 +20,14 @@ pub fn write(path: &Path, artifact: &tg::Artifact) -> tg::Result<()> {
 	let directory = record.parent().unwrap();
 	fs::create_dir_all(directory)
 		.map_err(|error| tg::error!(!error, "failed to create the record directory"))?;
-	let contents = format!("{state}\n{}\n", artifact.to_referent());
+
+	// Retain the path from the compilation output so a later compilation can access the nested artifact.
+	let options = tg::referent::Options {
+		ancestors: artifact.state().ancestors(),
+		..Default::default()
+	};
+	let referent = tg::Referent::new(artifact.id(), options);
+	let contents = format!("{state}\n{referent}\n");
 
 	// Replace the record atomically, because another compilation can read it at any time.
 	let temporary = tempfile::NamedTempFile::new_in(directory)

@@ -1,9 +1,22 @@
 use super::*;
 
 #[test]
+fn checkout_retains_the_ancestor_path() {
+	let id = tg::file::Id::new(b"library");
+	let ancestors = vec![
+		tg::directory::Id::new(b"root").into(),
+		tg::directory::Id::new(b"lib").into(),
+	];
+	let artifact = tg::Artifact::with_id_and_ancestors(id.clone().into(), &ancestors);
+	let node = checkout_node(&artifact);
+	assert_eq!(node.node, tg::Id::from(id));
+	assert_eq!(node.ancestors, ancestors);
+}
+
+#[test]
 fn checkin_template_retains_root_and_subpath() {
-	let referent = checkin_referent("lib");
-	let template = template_from_referent(&referent).unwrap();
+	let (root, output) = store_checkin("lib");
+	let template = template_from_checkin(output);
 	let [
 		tg::template::Component::Artifact(artifact),
 		tg::template::Component::String(path),
@@ -11,24 +24,45 @@ fn checkin_template_retains_root_and_subpath() {
 	else {
 		panic!("expected a root and subpath");
 	};
-	assert_eq!(
-		artifact.id().to_string(),
-		referent.options.id.unwrap().to_string()
-	);
+	assert_eq!(artifact.id(), root);
 	assert_eq!(path, "/lib");
 }
 
-fn checkin_referent(path: &str) -> tg::Referent<tg::artifact::Id> {
+#[test]
+fn checkin_template_omits_local_paths_and_empty_subpaths() {
+	let id = tg::artifact::Id::from(tg::file::Id::new(b"library"));
+	for source in [
+		tg::checkin::Source::Path {
+			path: "/work/library".into(),
+		},
+		tg::checkin::Source::Store {
+			id: id.clone(),
+			path: None,
+		},
+	] {
+		let output = tg::checkin::Output {
+			artifact: id.clone(),
+			source,
+		};
+		let template = template_from_checkin(output);
+		let [tg::template::Component::Artifact(artifact)] = template.components() else {
+			panic!("expected an artifact without a path");
+		};
+		assert_eq!(artifact.id(), id);
+	}
+}
+
+fn store_checkin(path: &str) -> (tg::artifact::Id, tg::checkin::Output) {
 	let file = tg::File::with_contents("library");
 	let root = tg::Directory::with_entries([("lib".to_owned(), file.clone().into())].into());
-	tg::Referent::new(
-		file.id().into(),
-		tg::referent::Options {
-			id: Some(root.id().into()),
+	let output = tg::checkin::Output {
+		artifact: file.id().into(),
+		source: tg::checkin::Source::Store {
+			id: root.id().into(),
 			path: Some(path.into()),
-			..Default::default()
 		},
-	)
+	};
+	(root.id().into(), output)
 }
 
 fn root() -> String {
@@ -42,9 +76,9 @@ async fn render_environment(name: &str, raw: &str, expected_paths: &[&str]) -> S
 	let mut calls = Vec::new();
 	let template = environment_value(name, raw, async |path| {
 		// Use the identity and subpath supplied by checkin.
-		let referent = checkin_referent(path.trim_start_matches('/'));
-		calls.push((path.to_owned(), referent.clone()));
-		template_from_referent(&referent)
+		let (root, output) = store_checkin(path.trim_start_matches('/'));
+		calls.push((path.to_owned(), root));
+		Ok(template_from_checkin(output))
 	})
 	.await
 	.unwrap()
@@ -58,11 +92,8 @@ async fn render_environment(name: &str, raw: &str, expected_paths: &[&str]) -> S
 		expected_paths
 	);
 	assert_eq!(template.artifacts().count(), calls.len());
-	for (artifact, (_, referent)) in template.artifacts().zip(&calls) {
-		assert_eq!(
-			artifact.id().to_string(),
-			referent.options.id.as_ref().unwrap().to_string()
-		);
+	for (artifact, (_, root)) in template.artifacts().zip(calls) {
+		assert_eq!(artifact.id(), root);
 	}
 	render(&template)
 }
@@ -136,9 +167,9 @@ async fn interpreter_arguments_preserve_boundaries() {
 	let mut calls = Vec::new();
 	let args = interpreter_args(&raw, async |path| {
 		assert_eq!(path, root);
-		let referent = checkin_referent(path.trim_start_matches('/'));
-		calls.push(referent.clone());
-		template_from_referent(&referent)
+		let (id, output) = store_checkin(path.trim_start_matches('/'));
+		calls.push(id);
+		Ok(template_from_checkin(output))
 	})
 	.await
 	.unwrap();
@@ -148,11 +179,8 @@ async fn interpreter_arguments_preserve_boundaries() {
 		.flat_map(tg::Template::artifacts)
 		.collect::<Vec<_>>();
 	assert_eq!(artifacts.len(), calls.len());
-	for (artifact, referent) in artifacts.into_iter().zip(calls) {
-		assert_eq!(
-			artifact.id().to_string(),
-			referent.options.id.unwrap().to_string()
-		);
+	for (artifact, id) in artifacts.into_iter().zip(calls) {
+		assert_eq!(artifact.id(), id);
 	}
 	assert_eq!(
 		args.iter().map(render).collect::<Vec<_>>(),

@@ -173,7 +173,7 @@ impl Early {
 		if self.reported.lock().unwrap().is_some() {
 			return Ok(());
 		}
-		let artifact = tg::Artifact::with_referent(report.artifact);
+		let artifact = tg::Artifact::with_id(report.artifact);
 		let directory =
 			tg::Directory::with_entries([(report.name.clone(), artifact.clone())].into());
 		directory.store().await?;
@@ -245,7 +245,7 @@ pub(crate) fn sandbox(
 		executable: Some(executable),
 		host: Some(tg::host::current().to_owned()),
 		memory,
-		name: Some(name),
+		name: name.into(),
 		retry: std::env::var("TGRUSTC_RETRY").is_ok_and(|value| value == "1"),
 		sandbox: Some(tg::process::SandboxArg::Bool(true)),
 		stderr: tg::process::Stdio::Log,
@@ -1207,10 +1207,11 @@ pub(crate) fn prepend_sdk_to_path(env: &mut tg::value::Map, sdk: tg::Artifact) {
 }
 
 pub(crate) async fn checkin(path: &Path) -> tg::Result<tg::Artifact> {
-	Ok(tg::Artifact::with_referent(checkin_referent(path).await?))
+	let output = checkin_path(path).await?;
+	Ok(tg::Artifact::with_id(output.artifact))
 }
 
-pub(crate) async fn checkin_referent(path: &Path) -> tg::Result<tg::Referent<tg::artifact::Id>> {
+pub(crate) async fn checkin_path(path: &Path) -> tg::Result<tg::checkin::Output> {
 	let arg = tg::checkin::Arg {
 		options: tg::checkin::Options {
 			deterministic: true,
@@ -1223,7 +1224,7 @@ pub(crate) async fn checkin_referent(path: &Path) -> tg::Result<tg::Referent<tg:
 			.map_err(|error| tg::error!(!error, "invalid checkin path"))?,
 		updates: vec![],
 	};
-	Ok(tg::checkin(arg).await?.artifact)
+	tg::checkin(arg).await
 }
 
 // Resolve relative Rust source paths from Cargo's working directory.
@@ -1301,5 +1302,6 @@ pub(crate) async fn forward_logs(
 
 // These paths have already been separated by the caller's argument/environment grammar.
 pub(crate) async fn template_from_path(path: &str) -> tg::Result<tg::Template> {
-	proxy::template_from_referent(&checkin_referent(Path::new(path)).await?)
+	let output = checkin_path(Path::new(path)).await?;
+	Ok(proxy::template_from_checkin(output))
 }

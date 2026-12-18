@@ -1,21 +1,14 @@
-use anstream::eprintln;
-use crossterm::style::Stylize as _;
-use std::fmt::Write as _;
-use tangram_client::prelude::*;
-use tangram_either::Either;
+use {
+	anstream::eprintln, crossterm::style::Stylize as _, std::fmt::Write as _,
+	tangram_client::prelude::*, tangram_either::Either,
+};
 
-/// Print an error with all its rich information including source chain, locations, diagnostics, etc.
+/// Print the error, its sources, and their locations and diagnostics.
 pub fn print_error(error: tg::Error) {
-	let error = tg::Referent::with_node(error);
-	print_error_referent(error);
-}
+	let mut stack = vec![tg::Named::with_node(error)];
 
-/// Print an error referent with all its rich information.
-pub fn print_error_referent(error: tg::Referent<tg::Error>) {
-	let mut stack = vec![error];
-
-	while let Some(error_referent) = stack.pop() {
-		let error_handle = &error_referent.node;
+	while let Some(named_error) = stack.pop() {
+		let error_handle = &named_error.node;
 
 		// Get the object from the handle.
 		let Some(error) = error_handle.state().object().map(|o| o.unwrap_error()) else {
@@ -36,7 +29,7 @@ pub fn print_error_referent(error: tg::Referent<tg::Error>) {
 		if let Some(location) = &error.location {
 			let mut location = location.clone();
 			if let tg::error::File::Module(module) = &mut location.file {
-				module.referent.inherit(&error_referent);
+				module.referent.options.inherit_name(&named_error.name);
 			}
 			print_error_location(&location);
 		}
@@ -46,7 +39,7 @@ pub fn print_error_referent(error: tg::Referent<tg::Error>) {
 			for loc in error_stack {
 				let mut location = loc.clone();
 				if let tg::error::File::Module(module) = &mut location.file {
-					module.referent.inherit(&error_referent);
+					module.referent.options.inherit_name(&named_error.name);
 				}
 				print_error_location(&location);
 			}
@@ -57,7 +50,11 @@ pub fn print_error_referent(error: tg::Referent<tg::Error>) {
 			for diag in diagnostics {
 				let mut diagnostic = diag.clone();
 				if let Some(location) = &mut diagnostic.location {
-					location.module.referent.inherit(&error_referent);
+					location
+						.module
+						.referent
+						.options
+						.inherit_name(&named_error.name);
 				}
 				let severity = match diagnostic.severity {
 					tg::diagnostic::Severity::Error => "error",
@@ -78,12 +75,9 @@ pub fn print_error_referent(error: tg::Referent<tg::Error>) {
 				Either::Left(object) => tg::Error::with_object(object.as_ref().clone()),
 				Either::Right(handle) => (**handle).clone(),
 			};
-			let mut source_referent = tg::Referent {
-				node: source_handle,
-				options: source.options.clone(),
-			};
-			source_referent.inherit(&error_referent);
-			stack.push(source_referent);
+			let mut named_source = tg::Named::new(source_handle, source.name.clone());
+			named_source.inherit(&named_error);
+			stack.push(named_source);
 		}
 	}
 }

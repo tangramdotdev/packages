@@ -341,7 +341,7 @@ async fn create_wrapper(options: &Options) -> tg::Result<()> {
 			updates: vec![],
 		})
 		.await?;
-		let output_file = tg::Artifact::with_referent(output.artifact)
+		let output_file = tg::Artifact::with_id(output.artifact)
 			.try_unwrap_file()
 			.map_err(|error| tg::error!(source = error, "expected a file"))?;
 
@@ -383,10 +383,8 @@ async fn create_wrapper(options: &Options) -> tg::Result<()> {
 
 	// Handle an executable or a library.
 	let output_file = if is_executable {
-		// Keep the authorized output artifact.
-		let output_artifact = output_file.clone().into();
-
 		// Create the manifest.
+		let output_artifact = output_file.clone().into();
 		let mut manifest =
 			create_manifest(output_artifact, options, interpreter, library_paths).await?;
 		tracing::trace!(?manifest);
@@ -602,10 +600,10 @@ async fn checkin_library_path(path: &str) -> tg::Result<Option<DirectoryWithSubp
 			continue;
 		};
 		// A store file identifies its immutable containing directory without scanning the live directory. A directory is either entirely inside an artifact or entirely live, so returning here cannot discard a library captured by an earlier iteration.
-		if let Some(directory) = library_directory_from_referent(&output.artifact)? {
+		if let Some(directory) = library_directory_from_source(&output.source)? {
 			return Ok(Some(directory));
 		}
-		if matches!(output.artifact.node, tg::artifact::Id::Symlink(_)) {
+		if matches!(output.artifact, tg::artifact::Id::Symlink(_)) {
 			let Ok(target) = tokio::fs::canonicalize(&path).await else {
 				continue;
 			};
@@ -614,7 +612,7 @@ async fn checkin_library_path(path: &str) -> tg::Result<Option<DirectoryWithSubp
 			};
 			output = target;
 		}
-		let file = tg::Artifact::with_referent(output.artifact)
+		let file = tg::Artifact::with_id(output.artifact)
 			.try_unwrap_file()
 			.map_err(|_| tg::error!("expected a library file"))?;
 		let filename = path
@@ -642,17 +640,20 @@ async fn checkin_library_path(path: &str) -> tg::Result<Option<DirectoryWithSubp
 	}))
 }
 
-fn library_directory_from_referent(
-	referent: &tg::Referent<tg::artifact::Id>,
+fn library_directory_from_source(
+	source: &tg::checkin::Source,
 ) -> tg::Result<Option<DirectoryWithSubpath>> {
-	if referent.options.id.is_none() {
+	let tg::checkin::Source::Store {
+		id,
+		path: Some(path),
+	} = source
+	else {
 		return Ok(None);
-	}
-	let (root, path) = common::artifact_path(referent)?;
-	let directory = root
-		.try_unwrap_directory()
-		.map_err(|_| tg::error!("expected a containing library directory"))?;
-	let path = path.ok_or_else(|| tg::error!("expected a library subpath"))?;
+	};
+	let tg::artifact::Id::Directory(id) = id else {
+		return Err(tg::error!("expected a containing library directory"));
+	};
+	let directory = tg::Directory::with_id(id.clone());
 	let parent = path.parent().filter(|path| !path.is_empty());
 	let subpath = parent.map(std::path::Path::to_owned);
 	Ok(Some(DirectoryWithSubpath { directory, subpath }))
@@ -885,7 +886,7 @@ async fn create_library_directory_for_command_line_libraries<H: BuildHasher>(
 				);
 
 				let output = common::checkin_path(library_candidate_path).await?;
-				let library_candidate_file = tg::Artifact::with_referent(output.artifact)
+				let library_candidate_file = tg::Artifact::with_id(output.artifact)
 					.try_unwrap_file()
 					.map_err(|_| tg::error!("expected a library file"))?;
 
@@ -1475,7 +1476,7 @@ mod tests {
 		super::{
 			AnalyzeOutputFileOutput, DirectoryWithSubpath, InterpreterRequirement,
 			LibraryPathStrategy, analyze_output_file, deduplicate_library_paths,
-			library_directory_from_referent, optimize_library_paths, verify_missing_libraries,
+			library_directory_from_source, optimize_library_paths, verify_missing_libraries,
 		},
 		tangram_client::prelude::*,
 	};
@@ -1555,23 +1556,26 @@ mod tests {
 
 	#[test]
 	fn library_checkins_preserve_the_containing_directory() {
-		let id = tg::file::Id::new(b"library file");
 		let root = tg::directory::Id::new(b"containing directory");
-		let mut referent = tg::Referent::with_node(id.into());
-		referent.options.path = Some("/work/libexample.so".into());
-		assert!(
-			library_directory_from_referent(&referent)
-				.unwrap()
-				.is_none()
-		);
-		referent.options.id = Some(root.clone().into());
+		let source = tg::checkin::Source::Path {
+			path: "/work/libexample.so".into(),
+		};
+		assert!(library_directory_from_source(&source).unwrap().is_none());
+		let source = tg::checkin::Source::Store {
+			id: tg::file::Id::new(b"library file").into(),
+			path: None,
+		};
+		assert!(library_directory_from_source(&source).unwrap().is_none());
 		for (path, expected) in [
 			("lib/libexample.so", Some("lib".into())),
 			("usr/lib/libexample.so", Some("usr/lib".into())),
 			("libexample.so", None),
 		] {
-			referent.options.path = Some(path.into());
-			let directory = library_directory_from_referent(&referent).unwrap().unwrap();
+			let source = tg::checkin::Source::Store {
+				id: root.clone().into(),
+				path: Some(path.into()),
+			};
+			let directory = library_directory_from_source(&source).unwrap().unwrap();
 			assert_eq!(directory.directory.id(), root);
 			assert_eq!(directory.subpath, expected);
 		}

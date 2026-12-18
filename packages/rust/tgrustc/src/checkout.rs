@@ -75,7 +75,7 @@ async fn check_out_entries(directory: &tg::Directory, target: &Path) -> tg::Resu
 				extension: None,
 				force: true,
 				lock: None,
-				nodes: vec![artifact.to_referent().map(Into::into)],
+				nodes: vec![proxy::checkout_node(&artifact)],
 				path: Some(path),
 			};
 			tg::checkout(arg).await
@@ -119,7 +119,7 @@ async fn in_store(artifact: &tg::Artifact) -> tg::Result<PathBuf> {
 		extension: None,
 		force: false,
 		lock: None,
-		nodes: vec![artifact.to_referent().map(Into::into)],
+		nodes: vec![proxy::checkout_node(artifact)],
 		path: None,
 	};
 	tg::checkout(arg)
@@ -190,9 +190,6 @@ fn copy(source: &Path, target: &Path, root: &Path, store: &Path) -> tg::Result<(
 				entry.map_err(|error| tg::error!(!error, "failed to read an output entry"))?;
 			copy(&entry.path(), &target.join(entry.file_name()), root, store)?;
 		}
-		if let Some(token) = tg::file::xattrs::read_token(source)? {
-			tg::file::xattrs::write_token(target, &token)?;
-		}
 		return Ok(());
 	}
 
@@ -202,10 +199,6 @@ fn copy(source: &Path, target: &Path, root: &Path, store: &Path) -> tg::Result<(
 			.map_err(|error| tg::error!(!error, "failed to read the output symlink"))?;
 		let path = symlink_target(source, &path, root, store);
 		link(&path, target)?;
-		#[cfg(target_os = "macos")]
-		if let Some(token) = tg::file::xattrs::read_token(source)? {
-			tg::file::xattrs::write_token(target, &token)?;
-		}
 		return Ok(());
 	}
 
@@ -226,7 +219,6 @@ fn copy(source: &Path, target: &Path, root: &Path, store: &Path) -> tg::Result<(
 	let arg = tg::file::xattrs::Arg {
 		dependencies: attributes.dependencies.as_deref(),
 		required: &required,
-		token: attributes.token.as_ref(),
 	};
 	tg::file::xattrs::write(temporary.path(), arg, tg::file::xattrs::Options::default())?;
 	temporary
