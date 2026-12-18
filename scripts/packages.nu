@@ -32,15 +32,20 @@ def publish [packages: list<record>, flags: list<string>] {
 
 # Build the package's default export and then its test export, and skip the package on a host that it does not support.
 def test [package: record, flags: list<string>] {
+    # Check the package's platform before the build downloads sources or resolves dependencies.
+    let metadata = ^tg -q build --json $"($package.path)#metadata" | from json | get value
+    let os = if $nu.os-info.name == "macos" { "darwin" } else { $nu.os-info.name }
+    let host = $flags | parse "--host={host}" | get 0?.host? | default $"($nu.os-info.arch)-($os)"
+    if $metadata.hostPlatforms? != null and $host not-in $metadata.hostPlatforms {
+        print $"skip ($package.name): unsupported host"
+        return
+    }
+
     let targets = if $package.name in $BUILD_SKIP { [] } else { [$package.path] }
     for target in [...$targets $"($package.path)#test"] {
         print $"build ($target)"
         let output = do { ^tg build ...$flags $target } | complete
         if $output.exit_code != 0 {
-            if ($output.stderr | str contains "not found in supported hosts") {
-                print $"skip ($package.name): unsupported host"
-                return
-            }
             print --stderr $output.stderr
             error make { msg: $"the build of ($target) failed." }
         }
