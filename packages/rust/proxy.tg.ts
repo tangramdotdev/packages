@@ -1,3 +1,4 @@
+import { compiler } from "./compiler.tg.ts";
 import * as std from "std" with { source: "../std" };
 import { $ } from "std" with { source: "../std" };
 import dash from "dash" with { source: "../dash.tg.ts" };
@@ -6,7 +7,7 @@ import openssl from "openssl" with { source: "../openssl.tg.ts" };
 import pkgconf from "pkgconf" with { source: "../pkgconf.tg.ts" };
 import xz from "xz" with { source: "../xz.tg.ts" };
 
-import { cargo, rustTriple, toolchain, VERSION } from "./tangram.ts";
+import { cargo, rustTriple, VERSION } from "./tangram.ts";
 
 import cargoToml from "./tgrustc/Cargo.toml" with { type: "file" };
 import cargoLock from "./tgrustc/Cargo.lock" with { type: "file" };
@@ -58,7 +59,7 @@ export async function runProcMacroDeps() {
 		.then(tg.Directory.expect);
 	const host = std.triple.host();
 	const rustHost = rustTriple(host);
-	const sandboxToolchain = await toolchain({
+	const sandboxToolchain = await compiler({
 		host: rustHost,
 		channel: "stable",
 	});
@@ -259,7 +260,7 @@ EOF
 		env ${variables} ${shell} -c "$HOST_CARGO" -- build --offline
 		target/tangram/debug/probe > "${tg.output}"
 	`
-		.env(toolchain(), { HOST_CARGO: script })
+		.env(compiler(), { HOST_CARGO: script })
 		.then(tg.File.expect);
 	tg.assert((await host.text).trim() === "hi from tgrustc");
 
@@ -753,7 +754,7 @@ async function hostBuilds(arg: HostBuildsArg) {
 		${second} CARGO_TARGET_DIR="$PWD/target/new" build second ${secondCommand.variables} ${secondCommand.shell} -c "$HOST_CARGO_SECOND"
 	`
 		.env(
-			toolchain(),
+			compiler(),
 			{
 				HOST_CARGO: firstCommand.script,
 				HOST_CARGO_SECOND: secondCommand.script,
@@ -839,7 +840,7 @@ export async function testProcMacroWithDeps() {
 export async function testProxyCompiles() {
 	const version = await $`tgrustc rustc - --version | tee ${tg.output}`
 		.env(proxy())
-		.env(toolchain())
+		.env(compiler())
 		.then(tg.File.expect);
 	const versionText = await version.text;
 	tg.assert(
