@@ -39,10 +39,9 @@ export function deps() {
 export type Arg = cargo.Arg & std.deps.Arg<typeof deps>;
 
 export async function build(...args: tg.Args<Arg>) {
-	return cargo.build(
-		{ deps, source: source(), features: ["pcre2"], proxy: true },
-		...args,
-	);
+	const arg = await cargo.arg({ deps, source: source() }, ...args);
+	const enabled = await std.deps.enabled(deps, arg, "pcre2");
+	return cargo.build(arg, { features: enabled ? ["pcre2"] : [] });
 }
 
 export default build;

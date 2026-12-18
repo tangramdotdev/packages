@@ -76,6 +76,8 @@ export { VERSION };
 export type ToolchainArg = {
 	/** Select stable (the default), beta, nightly, or a dated channel such as nightly-2026-10-12. */
 	channel?: string;
+	/** Configure the deployment linker for a native export. */
+	unwrapped?: boolean | std.sdk.UnwrappedArg;
 	host?: string;
 	target?: string;
 	targets?: Array<string>;
