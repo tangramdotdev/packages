@@ -303,16 +303,13 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		buildArgs += " -ldflags=-linkmode=external";
 	}
 
-	// Come up with the right command to run in the `go generate` phase.
-	// If using vendor mode, add -mod=vendor to the generate command.
-	const generateArgs = useModVendor ? "-mod=vendor" : "";
-	let generateCommand = await tg`go generate ${generateArgs} -v -x`;
-	if (generate === false) {
-		generateCommand =
-			await tg`echo "'go generate' phase disabled by 'generate: false'"`;
-	} else if (generate !== null && typeof generate === "object") {
-		generateCommand = await tg.template(generate.command);
-	}
+	// Run the project's generators only when the caller requests them.
+	const generateCommand =
+		generate === true
+			? tg`go generate ${useModVendor ? "-mod=vendor" : ""} -v -x`
+			: generate
+				? tg.template(generate.command)
+				: tg.template();
 
 	// Come up with the right command to run in the `go install` phase.
 	let installCommand = await tg`go install -v ${buildArgs}`;
@@ -756,7 +753,33 @@ async function createModulesTxt(
 }
 
 export async function test() {
-	await Promise.all([testCgo(), testPlain(), testNativeVendor()]);
+	await Promise.all([
+		testCgo(),
+		testGenerate(),
+		testNativeVendor(),
+		testPlain(),
+	]);
+}
+
+export async function testGenerate() {
+	const source = await tg.directory({
+		"go.mod": tg.file("module generation\ngo 1.21\n"),
+		"main.go": tg.file(
+			"package main\n//go:generate touch generated\nfunc main() {}\n",
+		),
+	});
+	for (const [generate, check] of [
+		[undefined, "test ! -e generated"],
+		[false, "test ! -e generated"],
+		[true, "test -f generated"],
+		[{ command: "touch custom" }, "test -f custom && test ! -e generated"],
+	] as const) {
+		await build({
+			...std.args.optional("generate", generate),
+			install: { command: check },
+			source,
+		});
+	}
 }
 
 export async function testVendorStructure() {
