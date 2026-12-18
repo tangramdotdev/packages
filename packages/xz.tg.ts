@@ -4,6 +4,7 @@ export const metadata = {
 	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://tukaani.org/xz/",
 	name: "xz",
+	run: "xz",
 	version: "5.8.4",
 	tag: "xz/5.8.4",
 	provides: {

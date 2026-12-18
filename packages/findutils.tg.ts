@@ -9,6 +9,7 @@ export const metadata = {
 	name: "findutils",
 	license: "GPL-3.0-or-later",
 	repository: "https://git.savannah.gnu.org/cgit/findutils.git",
+	run: "find",
 	version: "4.11.0",
 	tag: "findutils/4.11.0",
 	provides: {

@@ -17,6 +17,7 @@ export const metadata = {
 	license: "GPL-3.0-or-later",
 	name: "gcc",
 	repository: "https://gcc.gnu.org/git.html",
+	run: "gcc",
 	version: "16.2.0",
 	tag: "gcc/16.2.0",
 	provides: {

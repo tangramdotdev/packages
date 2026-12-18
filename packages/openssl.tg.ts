@@ -6,6 +6,7 @@ export const metadata = {
 	license: "Apache-2.0",
 	name: "openssl",
 	repository: "https://github.com/openssl/openssl",
+	run: "openssl",
 	version: "3.6.4",
 	tag: "openssl/3.6.4",
 	provides: {

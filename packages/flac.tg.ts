@@ -6,6 +6,7 @@ export const metadata = {
 	builds: { exports: ["default", "self", "runtime"] },
 	homepage: "https://xiph.org/flac",
 	name: "flac",
+	run: "flac",
 	version: "1.5.0",
 	tag: "flac/1.5.0",
 	provides: {

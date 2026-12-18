@@ -16,6 +16,7 @@ export const metadata = {
 	license: "GPL-3.0-or-later",
 	name: "gettext",
 	repository: "https://git.savannah.gnu.org/git/gettext.git",
+	run: "gettext",
 	version: "1.0",
 	tag: "gettext/1.0",
 	provides: {

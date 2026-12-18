@@ -6,6 +6,7 @@ export const metadata = {
 	license: "MIT",
 	name: "lua",
 	repository: "https://github.com/lua/lua",
+	run: "lua",
 	version: "5.4.9",
 	tag: "lua/5.4.9",
 	provides: {

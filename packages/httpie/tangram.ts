@@ -10,6 +10,7 @@ export const metadata = {
 	license: "BSD-3-Clause",
 	name: "httpie",
 	repository: "https://github.com/httpie/cli",
+	run: "http",
 	version: "3.2.4",
 	tag: "httpie/3.2.4",
 	provides: {

@@ -19,6 +19,7 @@ export const metadata = {
 	license: "GPL-2.0-or-later",
 	name: "automake",
 	repository: "https://git.savannah.gnu.org/git/automake.git",
+	run: "automake",
 	version: "1.19",
 	tag: "automake/1.19",
 	provides: {

@@ -6,6 +6,7 @@ export const metadata = {
 	homepage: "https://www.ffmpeg.org/",
 	name: "FFmpeg",
 	repository: "https://github.com/FFmpeg/FFmpeg",
+	run: "ffmpeg",
 	version: "8.1.2",
 	tag: "ffmpeg/8.1.2",
 	provides: {

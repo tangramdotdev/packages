@@ -20,6 +20,7 @@ export const metadata = {
 	name: "ruby",
 	license: "BSD-2-Clause",
 	repository: "https://git.ruby-lang.org/ruby.git",
+	run: "ruby",
 	version: "4.0.6",
 	tag: "ruby/4.0.6",
 	provides: {

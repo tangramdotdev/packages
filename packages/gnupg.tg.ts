@@ -16,6 +16,7 @@ export const metadata = {
 	license: "GPL-3.0-or-later",
 	name: "gnupg",
 	repository: "https://dev.gnupg.org/source/gnupg",
+	run: "gpg",
 	version: "2.5.24",
 	tag: "gnupg/2.5.24",
 	provides: {

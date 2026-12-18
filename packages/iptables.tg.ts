@@ -12,6 +12,7 @@ export const metadata = {
 	license: "GPL-2.0-or-later",
 	name: "iptables",
 	repository: "https://git.netfilter.org/iptables/",
+	run: "iptables",
 	version: "1.8.13",
 	tag: "iptables/1.8.13",
 	provides: {

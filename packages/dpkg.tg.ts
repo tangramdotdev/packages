@@ -17,6 +17,7 @@ export const metadata = {
 	license: "GPL-2.0-or-later",
 	name: "dpkg",
 	repository: "https://git.dpkg.org/git/dpkg/dpkg.git",
+	run: "dpkg",
 	version: "1.23.12",
 	tag: "dpkg/1.23.12",
 	provides: {
