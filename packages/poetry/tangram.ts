@@ -1,3 +1,5 @@
+import cmake from "cmake" with { source: "../cmake" };
+import ninja from "ninja" with { source: "../ninja.tg.ts" };
 import * as python from "python" with { source: "../python" };
 import * as std from "std" with { source: "../std" };
 
@@ -50,12 +52,20 @@ export async function self(...args: tg.Args<Arg>) {
 		env,
 	} = await std.packages.applyArgs<Arg>(...args);
 	const requirements = requirements_ ?? requirementsTxt;
+
+	// Supply the build tools for RapidFuzz when pip selects a source distribution.
+	const requirementsEnv = bootstrap
+		? null
+		: std.env.compose(cmake({ host: build }), ninja({ host: build }));
+
 	return python.build({
+		build,
+		host,
 		source: await source(),
 		...std.args.optional("bootstrap", bootstrap),
 		...std.args.optional("sandbox", sandbox),
 		...std.args.optional("env", env),
-		python: { build, host, requirements },
+		python: { requirements, requirementsEnv },
 	});
 }
 
@@ -234,5 +244,14 @@ type PoetryPyProjectToml = {
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(self, spec);
+	await std.assert.pkg(self, spec);
+
+	const poetry = await self();
+	const result = await std.build`
+		export PYTHONPATH=${poetry}/lib/site-packages/python3
+		${poetry}/bin/python3 -c 'from rapidfuzz import fuzz; print(fuzz.ratio("poetry", "poetry"))' > ${tg.output}
+	`.then(tg.File.expect);
+	tg.assert(Number(await result.text) === 100);
+
+	return true;
 }
