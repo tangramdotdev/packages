@@ -71,10 +71,20 @@ export default build;
 
 export async function test() {
 	const output = await build();
+	const executable = await output.get("bin/make").then(tg.File.expect);
 
-	// Run make in a sandbox that receives only the installed output.
+	// A wrapper with missing dependency metadata can still run if its executable is already in the store.
+	tg.assert(
+		(await std.wrap.Manifest.read(executable)) === undefined,
+		"expected the bootstrap make executable to be unwrapped",
+	);
+	tg.assert(
+		Object.keys(await executable.dependencies).length === 0,
+		"expected the bootstrap make executable to have no artifact dependencies",
+	);
+
 	const version = await std
-		.build(std.shBootstrap`${output}/bin/make --version > ${tg.output}`)
+		.build(std.shBootstrap`${executable} --version > ${tg.output}`)
 		.then(tg.File.expect);
 	tg.assert(
 		(await version.text).startsWith(`GNU Make ${metadata.version}`),
