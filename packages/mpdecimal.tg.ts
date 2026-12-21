@@ -8,8 +8,8 @@ export const metadata = {
 	version: "4.0.1",
 	tag: "mpdecimal/4.0.1",
 	provides: {
-		headers: ["mpdecimal.h"],
-		libraries: ["mpdec"],
+		headers: ["mpdecimal.h", { name: "decimal.hh", language: "c++" as const }],
+		libraries: ["mpdec", "mpdec++"],
 	},
 };
 
@@ -40,6 +40,20 @@ export function self(...args: tg.Args<Arg>) {
 export default self;
 
 export async function test() {
-	const spec = std.assert.defaultSpec(metadata);
+	const spec = {
+		...std.assert.defaultSpec(metadata),
+		libraries: std.assert.libraries(metadata.provides.libraries, {
+			"mpdec++": {
+				language: "c++",
+				testSource: `
+					#include <decimal.hh>
+					int main() {
+						decimal::Decimal x("42");
+						return x == decimal::Decimal(42) ? 0 : 1;
+					}
+				`,
+			},
+		}),
+	};
 	return await std.assert.pkg(self, spec);
 }

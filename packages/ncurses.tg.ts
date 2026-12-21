@@ -10,6 +10,7 @@ export const metadata = {
 	provides: {
 		headers: [
 			"ncursesw/curses.h",
+			{ name: "ncursesw/cursesw.h", language: "c++" as const },
 			"ncursesw/eti.h",
 			"ncursesw/form.h",
 			"ncursesw/menu.h",
@@ -20,7 +21,13 @@ export const metadata = {
 			"ncursesw/termcap.h",
 			"ncursesw/unctrl.h",
 		],
-		libraries: ["formw", "menuw", "ncursesw", "panelw"],
+		libraries: [
+			"formw",
+			"menuw",
+			"ncursesw",
+			{ name: "ncurses++w", language: "c++" as const },
+			"panelw",
+		],
 	},
 };
 

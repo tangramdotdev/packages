@@ -17,8 +17,8 @@ export type PackageSpec = {
 	docs?: Array<string>;
 	/** Additional env to include when running tests. */
 	env?: std.env.Arg;
-	/** The names of all header files that should exist under `include/`. */
-	headers?: Array<string>;
+	/** The headers to include in test programs. */
+	headers?: Array<HeaderSpec>;
 	/** All libraries that should exist under `lib/`. By default, checks for both staticlibs and dylibs */
 	libraries?: Array<LibrarySpec>;
 };
@@ -27,8 +27,8 @@ export type PackageSpec = {
 export type Provides = {
 	/** All executables that should exist under `bin/`. */
 	binaries?: Array<string>;
-	/** The names of all header files that should exist under `include/`. */
-	headers?: Array<string>;
+	/** The headers under `include/`. */
+	headers?: Array<HeaderSpec>;
 	/** All libraries that should exist under `lib/`. By default, checks for both staticlibs and dylibs */
 	libraries?: Array<LibrarySpec>;
 };
@@ -51,23 +51,30 @@ export type BinarySpec =
 			snapshot?: string;
 	  };
 
-/** Optionally specify whether a particular library provides staticlibs, dylibs, or both. */
-export type LibrarySpec =
-	| string
-	| {
-			/** The base library name. For libz, this is `z`. */
-			name: string;
-			/** The package config name. This indicates we should expect a `lib/pkgconfig/${name}.pc` file. If not provided, assumes the same as `name`. Use `false` to indicate it should not be expected. */
-			pkgConfigName?: boolean | string;
-			/** Is there a dynamically linked library? E.g. `libz.so` or `libz.dylib`. */
-			dylib?: boolean;
-			/** Is there a static library? E.g. `libz.a`. */
-			staticlib?: boolean;
-			/** What additional dependencies are required at runtime to use this library? */
-			runtimeDeps?: Array<tg.Unresolved<tg.Directory>>;
-			/** What symbols should we expect this library to provide? */
-			symbols?: Array<string>;
-	  };
+type Language = "c" | "c++";
+
+/** A header name relative to `include/`. The test program uses C by default. */
+export type HeaderSpec = string | { language?: Language; name: string };
+
+/** A library name without the prefix or extension, optionally with test settings. */
+export type LibrarySpec = string | ({ name: string } & LibraryOptions);
+
+type LibraryOptions = {
+	/** Check the shared library by default. */
+	dylib?: boolean;
+	/** Select the language of the test program. The default is C. */
+	language?: Language;
+	/** Use the library name by default, or pass `false` to skip pkg-config. */
+	pkgConfigName?: boolean | string;
+	/** Include these additional dependencies at runtime. */
+	runtimeDeps?: Array<tg.Unresolved<tg.Directory>>;
+	/** Check the static library by default. */
+	staticlib?: boolean;
+	/** The symbols that the library should provide. */
+	symbols?: Array<string>;
+	/** Compile and run this program against each requested library. */
+	testSource?: string;
+};
 
 export type Metadata = {
 	/** The package name. */
@@ -168,7 +175,7 @@ async function singlePackageArg(
 	// Assert the package contains the specified headers.
 	if (spec.headers) {
 		for (const header of spec.headers) {
-			tests.push(headerCanBeIncluded({ directory, env, header }));
+			tests.push(headerCanBeIncluded({ directory, env, header, host }));
 		}
 	}
 
@@ -378,34 +385,54 @@ export async function assertFileReferences(
 	tg.assert(foundFile, "Could not find interpreter in file dependencies.");
 }
 
+function compiler(language: Language = "c") {
+	return language === "c++" ? "c++ -xc++" : "cc -xc";
+}
+
 type HeaderArg = {
 	directory: tg.Directory;
 	env?: std.env.Arg;
-	header: string;
+	header: HeaderSpec;
+	host?: string;
+	sdk?: std.sdk.ArgObject;
 };
 
 /** Assert the directory contains a header file with the provided name. */
 export async function headerCanBeIncluded(arg: HeaderArg) {
+	const { language, name } =
+		typeof arg.header === "string" ? { name: arg.header } : arg.header;
+	const host = arg.host ?? std.triple.host();
+
 	// Ensure the file exists.
 	await fileExists({
 		directory: arg.directory,
-		subpath: `include/${arg.header}`,
+		subpath: `include/${name}`,
 	});
+	if (!canRun(host)) {
+		return true;
+	}
 
 	// Generate a program that expects to include this header.
 	const source = tg.file`
-		#include <${arg.header}>
+		#include <${name}>
 		int main() {
 			return 0;
 		}`;
 
 	// Compile the program, ensuring the env properly made the header discoverable.
-	const program = await $(std.shBootstrap`cc -xc "${source}" -o ${tg.output}`)
-		.env(std.sdk(), arg.directory) // FIXME - tg.build the default sdk here too.
+	const program = await $(
+		std.shBootstrap`${compiler(language)} "${source}" -o ${tg.output}`,
+	)
+		.env(
+			std.sdk({ ...arg.sdk, host, target: host }),
+			arg.directory,
+			arg.env ?? {},
+		)
+		.host(std.triple.archAndOs(host))
 		.then(tg.File.expect);
 
 	// Run the program.
-	await $`${program}`;
+	await $`${program}`.env(arg.env ?? {}).host(std.triple.archAndOs(host));
 	return true;
 }
 
@@ -419,43 +446,15 @@ type LibraryArg = {
 
 /** Assert the directory contains a library conforming to the provided spec. */
 export async function linkableLib(arg: LibraryArg) {
-	// Set up parameters.
-	let name: string | undefined;
-	let pkgConfigName: string | undefined;
-	let pkgConfigNameExplicit = false;
-	let host = arg.host;
-	let dylib = true;
-	let staticlib = true;
-	const env = arg.env ?? {};
-	const sdk = arg.sdk;
-	let runtimeDeps: Array<tg.Unresolved<tg.Directory>> = [];
-	if (typeof arg.library === "string") {
-		name = arg.library;
-		pkgConfigName = arg.library;
-		pkgConfigNameExplicit = false;
-	} else {
-		name = arg.library.name;
-		// Handle pkgConfigName: defaults to name, unless explicitly set to false or a custom string.
-		if (arg.library.pkgConfigName === false) {
-			pkgConfigName = undefined;
-			pkgConfigNameExplicit = true;
-		} else if (typeof arg.library.pkgConfigName === "string") {
-			pkgConfigName = arg.library.pkgConfigName;
-			pkgConfigNameExplicit = true;
-		} else {
-			pkgConfigName = arg.library.name;
-			pkgConfigNameExplicit = false;
-		}
-		if (arg.library.dylib !== undefined) {
-			dylib = arg.library.dylib;
-		}
-		if (arg.library.staticlib !== undefined) {
-			staticlib = arg.library.staticlib;
-		}
-		if (arg.library.runtimeDeps !== undefined) {
-			runtimeDeps = arg.library.runtimeDeps;
-		}
-	}
+	const { directory, host } = arg;
+	const library =
+		typeof arg.library === "string" ? { name: arg.library } : arg.library;
+	const {
+		dylib = true,
+		name,
+		pkgConfigName = true,
+		staticlib = true,
+	} = library;
 
 	// Collect tests.
 	const tests = [];
@@ -468,61 +467,44 @@ export async function linkableLib(arg: LibraryArg) {
 	}
 
 	// Resolve the actual pkg-config name by checking which file exists.
-	let resolvedPkgConfigName = pkgConfigName;
-	if (pkgConfigName !== undefined) {
-		// If pkgConfigName was explicitly provided, check only that exact name.
-		// Otherwise, use a heuristic to try both {name}.pc and lib{name}.pc.
-		if (pkgConfigNameExplicit) {
-			tests.push(
-				fileExists({
-					directory: arg.directory,
-					subpath: `lib/pkgconfig/${pkgConfigName}.pc`,
-				}),
-			);
-		} else {
-			// Determine which file actually exists
-			const nameExists = await fileExists({
-				directory: arg.directory,
+	let resolvedPkgConfigName: string | undefined;
+	if (typeof pkgConfigName === "string") {
+		resolvedPkgConfigName = pkgConfigName;
+		tests.push(
+			fileExists({
+				directory,
 				subpath: `lib/pkgconfig/${pkgConfigName}.pc`,
-			}).catch(() => false);
-
-			if (nameExists) {
-				resolvedPkgConfigName = pkgConfigName;
-			} else {
-				const libNameExists = await fileExists({
-					directory: arg.directory,
-					subpath: `lib/pkgconfig/lib${pkgConfigName}.pc`,
-				}).catch(() => false);
-
-				if (libNameExists) {
-					resolvedPkgConfigName = `lib${pkgConfigName}`;
-				} else {
-					resolvedPkgConfigName = undefined;
-				}
+			}),
+		);
+	} else if (pkgConfigName) {
+		for (const candidate of [name, `lib${name}`]) {
+			const file = await directory.tryGet(`lib/pkgconfig/${candidate}.pc`);
+			if (file instanceof tg.File) {
+				resolvedPkgConfigName = candidate;
+				break;
 			}
 		}
 	}
+
+	const options = {
+		directory,
+		env: arg.env ?? {},
+		host,
+		...std.args.optional("language", library.language),
+		...std.args.optional("pkgConfigName", resolvedPkgConfigName),
+		runtimeDepDirs: library.runtimeDeps ?? [],
+		...std.args.optional("sdk", arg.sdk),
+		...std.args.optional("testSource", library.testSource),
+	};
 
 	// Check for the dylib if requested.
 	if (dylib) {
 		const dylibName_ = dylibName(name);
 		tests.push(
 			fileExists({
-				directory: arg.directory,
+				directory,
 				subpath: `lib/${dylibName_}`,
-			}).then(() =>
-				assertDylib({
-					directory: arg.directory,
-					libraryName: name,
-					...(resolvedPkgConfigName !== undefined
-						? { pkgConfigName: resolvedPkgConfigName }
-						: {}),
-					env,
-					host,
-					runtimeDepDirs: runtimeDeps,
-					...(sdk !== undefined ? { sdk } : {}),
-				}),
-			),
+			}).then(() => assertDylib({ ...options, libraryName: name })),
 		);
 	}
 
@@ -530,21 +512,9 @@ export async function linkableLib(arg: LibraryArg) {
 	if (staticlib) {
 		tests.push(
 			fileExists({
-				directory: arg.directory,
+				directory,
 				subpath: `lib/lib${name}.a`,
-			}).then(() =>
-				assertStaticlib({
-					directory: arg.directory,
-					library: name,
-					...(resolvedPkgConfigName !== undefined
-						? { pkgConfigName: resolvedPkgConfigName }
-						: {}),
-					env,
-					host,
-					runtimeDepDirs: runtimeDeps,
-					...(sdk !== undefined ? { sdk } : {}),
-				}),
-			),
+			}).then(() => assertStaticlib({ ...options, library: name })),
 		);
 	}
 
@@ -572,10 +542,11 @@ async function getPkgConfigFlags(
 
 type TestDylibArg = {
 	directory: tg.Directory;
-	libraryName: string;
-	pkgConfigName?: string;
 	env?: std.env.Arg;
 	host: string;
+	language?: Language;
+	libraryName: string;
+	pkgConfigName?: string;
 	runtimeDepDirs: Array<tg.Unresolved<tg.Directory>>;
 	sdk?: std.sdk.ArgObject;
 	testSource?: string;
@@ -589,6 +560,7 @@ export async function assertDylib(arg: TestDylibArg) {
 
 	const directory = arg.directory;
 	const libraryName = arg.libraryName;
+	const sdkEnv = std.sdk({ ...arg.sdk, host: arg.host, target: arg.host });
 	const hostOs = std.triple.os(arg.host);
 	const dylibExtension = hostOs === "darwin" ? "dylib" : "so";
 	const dylibName = `lib${libraryName}.${dylibExtension}`;
@@ -604,7 +576,7 @@ export async function assertDylib(arg: TestDylibArg) {
 
 		const symbols =
 			await $`nm ${nmFlags} "${dylibPath}" | grep ' T ' | head -1 > ${tg.output}`
-				.env(std.sdk(...(arg.sdk !== undefined ? [arg.sdk] : [])))
+				.env(sdkEnv)
 				.then(tg.File.expect)
 				// `grep` exits nonzero when the library exports no text symbols, failing the build.
 				.then(
@@ -627,12 +599,12 @@ export async function assertDylib(arg: TestDylibArg) {
 					cleanSymbol = cleanSymbol.substring(1);
 				}
 
-				// Reference the symbol (but don't call it - may need args we don't know).
+				// Preserve the linker symbol from nm, including any C++ name mangling.
+				const linkage = arg.language === "c++" ? 'extern "C"' : "extern";
 				source = tg.file`
-					extern void ${cleanSymbol}();
+					${linkage} void ${cleanSymbol}();
 					int main() {
-						// Reference but don't call - just ensure it links
-						void* ptr = (void*)&${cleanSymbol};
+						void (*volatile ptr)() = &${cleanSymbol};
 						return ptr ? 0 : 1;
 					}`;
 			} else {
@@ -646,7 +618,6 @@ export async function assertDylib(arg: TestDylibArg) {
 	}
 
 	// Set up environment with pkg-config and all directories
-	const sdkEnv = std.sdk(...(arg.sdk !== undefined ? [arg.sdk] : []));
 	const pkgConfigEnv = buildTools({ preset: "minimal" });
 	const allEnvDirs = [directory, ...arg.runtimeDepDirs];
 	const compileEnv = std.env.compose(
@@ -680,26 +651,27 @@ export async function assertDylib(arg: TestDylibArg) {
 
 	// Compile and link using the flags from pkg-config or fallback
 	const program = await $(
-		std.shBootstrap`cc -xc "${source}" ${compileFlags} ${rpathLink} -o ${tg.output}`,
+		std.shBootstrap`${compiler(arg.language)} "${source}" ${compileFlags} ${rpathLink} -o ${tg.output}`,
 	)
 		.env(compileEnv)
-		.host(arg.host)
+		.host(std.triple.archAndOs(arg.host))
 		.then(tg.File.expect);
 
 	// Run the program to ensure it's functional
 	await $(std.shBootstrap`${program}`)
 		.env(arg.env ?? {})
-		.host(arg.host);
+		.host(std.triple.archAndOs(arg.host));
 
 	return true;
 }
 
 type TestStaticlibArg = {
 	directory: tg.Directory;
-	library: string;
-	pkgConfigName?: string;
 	env?: std.env.Arg;
 	host: string;
+	language?: Language;
+	library: string;
+	pkgConfigName?: string;
 	runtimeDepDirs?: Array<tg.Unresolved<tg.Directory>>;
 	sdk?: std.sdk.ArgObject;
 	testSource?: string;
@@ -721,7 +693,7 @@ export async function assertStaticlib(arg: TestStaticlibArg) {
 	}
 
 	// Set up environment with pkg-config and all directories
-	const sdkEnv = std.sdk(...(arg.sdk !== undefined ? [arg.sdk] : []));
+	const sdkEnv = std.sdk({ ...arg.sdk, host: arg.host, target: arg.host });
 	const pkgConfigEnv = buildTools({ preset: "minimal" });
 	const runtimeDepDirs = arg.runtimeDepDirs ?? [];
 	const allEnvDirs = [arg.directory, ...runtimeDepDirs];
@@ -755,18 +727,26 @@ export async function assertStaticlib(arg: TestStaticlibArg) {
 		rpathLink = tg`-Wl,-rpath-link,${tg.Template.join(":", ...allLibDirs)}`;
 	}
 
-	// Compile and link statically against the library
+	// Select the archive explicitly so the linker cannot choose the shared library.
+	let linkArgs: tg.Unresolved<tg.Template.Arg> = compileFlags;
+	if (arg.language === "c++") {
+		const flags = compileFlags
+			.split(/\s+/)
+			.filter((flag) => flag !== `-l${arg.library}`);
+		linkArgs = tg`-x none "${arg.directory}/lib/lib${arg.library}.a" ${flags.join(" ")}`;
+	}
+
 	const program = await $(
-		std.shBootstrap`cc -xc "${source}" ${compileFlags} ${rpathLink} -o ${tg.output}`,
+		std.shBootstrap`${compiler(arg.language)} "${source}" ${linkArgs} ${rpathLink} -o ${tg.output}`,
 	)
 		.env(compileEnv)
-		.host(arg.host)
+		.host(std.triple.archAndOs(arg.host))
 		.then(tg.File.expect);
 
 	// Run the program to ensure it's functional
 	await $(std.shBootstrap`${program}`)
 		.env(arg.env ?? {})
-		.host(arg.host);
+		.host(std.triple.archAndOs(arg.host));
 
 	return true;
 }
@@ -902,31 +882,9 @@ export function allBinaries(
 export function library(name: string): string;
 export function library(
 	name: string,
-	overrides: {
-		pkgConfigName?: boolean | string;
-		dylib?: boolean;
-		staticlib?: boolean;
-		runtimeDeps?: Array<tg.Unresolved<tg.Directory>>;
-		symbols?: Array<string>;
-	},
-): {
-	name: string;
-	pkgConfigName?: boolean | string;
-	dylib?: boolean;
-	staticlib?: boolean;
-	runtimeDeps?: Array<tg.Unresolved<tg.Directory>>;
-	symbols?: Array<string>;
-};
-export function library(
-	name: string,
-	overrides?: {
-		pkgConfigName?: boolean | string;
-		dylib?: boolean;
-		staticlib?: boolean;
-		runtimeDeps?: Array<tg.Unresolved<tg.Directory>>;
-		symbols?: Array<string>;
-	},
-): LibrarySpec {
+	overrides: LibraryOptions,
+): { name: string } & LibraryOptions;
+export function library(name: string, overrides?: LibraryOptions): LibrarySpec {
 	if (!overrides || Object.keys(overrides).length === 0) {
 		return name;
 	}
@@ -939,16 +897,7 @@ export function library(
 /** Helper to create library specs from a list of names with selective overrides. */
 export function libraries(
 	names: Array<string>,
-	overrides?: Record<
-		string,
-		{
-			pkgConfigName?: boolean | string;
-			dylib?: boolean;
-			staticlib?: boolean;
-			runtimeDeps?: Array<tg.Unresolved<tg.Directory>>;
-			symbols?: Array<string>;
-		}
-	>,
+	overrides?: Record<string, LibraryOptions>,
 ): Array<LibrarySpec> {
 	return names.map((name) => {
 		const override = overrides?.[name];
@@ -959,13 +908,7 @@ export function libraries(
 /** Helper to create library specs from a list of names, applying the same configuration to all. */
 export function allLibraries(
 	names: Array<string>,
-	config: {
-		pkgConfigName?: boolean | string;
-		dylib?: boolean;
-		staticlib?: boolean;
-		runtimeDeps?: Array<tg.Unresolved<tg.Directory>>;
-		symbols?: Array<string>;
-	},
+	config: LibraryOptions,
 ): Array<LibrarySpec> {
 	return names.map((name) => ({ name, ...config }));
 }
