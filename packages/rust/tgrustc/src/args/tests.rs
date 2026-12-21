@@ -24,6 +24,22 @@ fn is_build_script_requires_an_executable() {
 }
 
 #[test]
+fn emits_executable_requires_a_linked_binary_or_test() {
+	for (passthrough, expected) in [
+		(&["--crate-type", "bin", "--emit=dep-info,link"][..], true),
+		(&["--crate-type=bin", "--emit=metadata"][..], false),
+		(&["--crate-type=lib", "--test", "--emit=link"][..], true),
+		(&["--crate-type=lib", "--emit=link"][..], false),
+		(&["--crate-type=proc-macro"][..], false),
+		(&["--emit=link=/tmp/app"][..], false),
+		(&["src/main.rs"][..], true),
+	] {
+		let args = parse(passthrough);
+		assert_eq!(args.emits_executable(), expected, "{passthrough:?}");
+	}
+}
+
+#[test]
 fn source_skips_probes_and_stdin() {
 	for (passthrough, expected) in [
 		(&["-vV"][..], false),
