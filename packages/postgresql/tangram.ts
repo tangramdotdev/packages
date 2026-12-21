@@ -172,12 +172,9 @@ export async function self(...args: tg.Args<Arg>) {
 		additionalEnv.push(tzdbArtifact);
 	}
 
-	const parallel = os !== "darwin";
-
 	return await std.autotools.build({
 		...arg,
 		env: std.env.arg(arg.env ?? null, ...additionalEnv),
-		parallel,
 		phases,
 		setRuntimeLibraryPath: true,
 	});
