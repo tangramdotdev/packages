@@ -35,8 +35,6 @@ export type Arg = ToolchainArg &
 		parallelJobs?: number;
 		/** Declare variables here to pass them to every proxied compilation. */
 		env?: std.env.Arg;
-		/** @deprecated Cargo tracks environment changes itself. This option has no effect. */
-		trackedEnv?: string[];
 		deps?: std.deps.ConfigArg;
 		dependencies?: std.args.DependencyArgs;
 		run?: string;
@@ -263,7 +261,7 @@ export {
 	testUnwrappedHostTargets,
 	testUnwrappedProxy,
 	testVendorDependencies,
+	testWarmEnvironment,
 	testWarmTargetDir,
 	testWarmTargetSymlink,
-	testWarmTrackedEnv,
 } from "./cargo_test.tg.ts";
