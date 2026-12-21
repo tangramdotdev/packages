@@ -1,6 +1,6 @@
 #!/usr/bin/env nu
 
-# Integration test: verify switching between plain cargo and tg run without full rebuild.
+# Check target reuse across Cargo invocations, toolchains and proxy modes.
 # Prerequisites: tangram server running, cargo/rustc installed.
 #
 # Usage:
@@ -173,8 +173,7 @@ def find_rs_file []: nothing -> string {
     if ($libs | length) > 0 { $libs.0 } else { $candidates.0 }
 }
 
-# Verify that a rebuild was incremental (did not recompile everything).
-# When --strict is set, assert failure on full rebuild. Otherwise, warn.
+# Require incremental reuse only when both builds use the same toolchain.
 def check_incremental [stderr: string, label: string, full_count: int, --strict] {
     let recompiled = ($stderr | lines | where { |l| $l =~ "Compiling" })
     let count = ($recompiled | length)
@@ -186,8 +185,32 @@ def check_incremental [stderr: string, label: string, full_count: int, --strict]
         if $strict {
             assert ($count < $full_count) $"full rebuild detected on ($label): ($count)/($full_count) crates recompiled"
         } else {
-            print $"  (ansi yellow)warning(ansi reset): full rebuild detected - ($count)/($full_count) crates"
+            print "  Switching between host and managed Cargo can change the linker and rebuild every crate."
         }
+    }
+}
+
+# Keep the managed compiler and linker fixed while switching the proxy in both directions.
+def check_proxy_reuse [rust_pkg: path, profile: string, flags: list<string>] {
+    let passthrough = "TGRUSTC_PASSTHROUGH=1"
+    let direct = "RUSTC_WRAPPER="
+    let full = "TGRUSTC_PASSTHROUGH=0"
+    let modes = [$passthrough $direct $full $direct $passthrough]
+    for step in ($modes | enumerate) {
+        let greeting = $"Hello from build ($step.index)!"
+        $'pub const GREETING: &str = "($greeting)";' | save -f packages/greeting/src/lib.rs
+
+        let r = (^tg -q run --build -x bin/cargo -e $step.item $rust_pkg -- build --frozen --target-dir target/managed --message-format=json-render-diagnostics ...$flags | complete)
+        assert equal $r.exit_code 0 $"the build with ($step.item) failed: ($r.stderr)"
+        if $step.index == 0 { assert_proxy_records $"managed/($profile)" }
+
+        # Cargo can replay the diagnostics of a fresh dependency, so check the proxy on the edited crate.
+        let proxied = ($r.stderr | str contains "proxy_complete crate_name=greeting ")
+        assert equal $proxied ($step.item == $full) $"unexpected proxy behavior for the greeting crate with ($step.item)"
+        let artifacts = ($r.stdout | lines | each { from json } | where reason == "compiler-artifact")
+        let fresh = ($artifacts | where target.name == "bytes" | get fresh)
+        assert equal $fresh [($step.index > 0)] $"unexpected reuse of bytes with ($step.item)"
+        assert_binary_output $"managed/($profile)" cli $greeting
     }
 }
 
@@ -383,6 +406,11 @@ def main [
         write_tangram_ts $import_line $"cargo.build\({ source: \".\", profile, targetDir: \"($custom_target)\" }\)"
         tg_run_build "packaged build in a custom target" $cargo_flags | ignore
         assert ($custom_target | path join $target_subdir $bin_name | path exists) "Cargo did not use the custom target directory"
+    }
+
+    if $is_fixture {
+        print "=== Switching the proxy with the managed toolchain ==="
+        check_proxy_reuse $rust_pkg $profile $cargo_flags
     }
 
     # Cleanup.

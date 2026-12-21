@@ -65,7 +65,9 @@ By default the Cargo wrapper proxies the workspace and dependencies. With `TGRUS
 | Either | relative path | Reuse that directory relative to the live source or, for a snapshot, the caller's working directory. |
 | Either | absolute path | Reuse that directory on the host. |
 
-A live path or a persistent target implies `sandbox: false`. Asking for `sandbox: true` in either case fails before compilation. The output directory is separate from the target in every case. Cargo reports fresh artifacts too, so packaging a shared target excludes unrelated files from previous builds. Match the compiler, profile, features and flags for incremental reuse. A switch between managed and host compilers can trigger a full rebuild.
+A live path or a persistent target implies `sandbox: false`. Asking for `sandbox: true` in either case fails before compilation. The output directory is separate from the target in every case. Cargo reports fresh artifacts too, so packaging a shared target excludes unrelated files from previous builds.
+
+For incremental reuse, match the compiler, linker configuration, profile, features and flags. Switching between host and managed Cargo can change `CARGO_TARGET_<TRIPLE>_LINKER`, which can make Cargo rebuild even unchanged libraries. To disable the proxy while keeping the managed toolchain, pass `proxy: false` to `cargo.build` or run `RUSTC_WRAPPER= cargo build` in a managed shell. If you regularly switch between different linkers, give each configuration its own target directory.
 
 ```ts
 const cargo = rust.cargo;
