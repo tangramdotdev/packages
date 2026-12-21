@@ -87,7 +87,7 @@ Use `warmTargetDir` alone to consume a snapshot without retaining a new one. The
 
 Cargo checks its fingerprints when it reuses a shared target or a restored snapshot. It tracks variables read by `env!` and `option_env!`. A build script that reads a variable at runtime should print `cargo::rerun-if-env-changed=NAME`. Changing the preparation script discards the saved target. Use a fresh target when you change inputs that Cargo cannot track.
 
-The Rust proxy passes ordinary environment variables to compilers and build scripts on the first invocation. The deprecated `trackedEnv` option has no effect. With an empty target, changing even an unused variable can prevent Tangram from reusing a cached command.
+The Rust proxy passes ordinary environment variables to compilers and build scripts on the first invocation. With an empty target, changing even an unused variable can prevent Tangram from reusing a cached command.
 
 **Keep plaintext credentials out of the environment of a proxied build.** Tangram can store ordinary variables as command inputs, including variables inherited from a host shell. Use a controlled build environment and pass sensitive values as Tangram secrets so the command stores references to them.
 

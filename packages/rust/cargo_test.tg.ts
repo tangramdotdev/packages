@@ -34,9 +34,9 @@ export async function test() {
 		testUnproxiedWorkspace(),
 		testUnproxiedWorkspaceCross(),
 		testVendorDependencies(),
+		testWarmEnvironment(),
 		testWarmTargetDir(),
 		testWarmTargetSymlink(),
-		testWarmTrackedEnv(),
 	]);
 	return true;
 }
@@ -452,13 +452,13 @@ async function warmTargetSymlinkCase(proxy: boolean) {
 	);
 }
 
-/** Cargo reuses the dependencies of a warm build when a tracked variable changes and rebuilds the package that reads it through rustc or its build script. */
-export async function testWarmTrackedEnv() {
-	await Promise.all([false, true].map((proxy) => warmTrackedEnvCase(proxy)));
+/** Cargo rebuilds only the packages whose compiler or build script inputs changed. */
+export async function testWarmEnvironment() {
+	await Promise.all([false, true].map((proxy) => warmEnvironmentCase(proxy)));
 	return true;
 }
 
-async function warmTrackedEnvCase(proxy: boolean) {
+async function warmEnvironmentCase(proxy: boolean) {
 	const fixture = await tests
 		.get("indirect-workspace-dependency")
 		.then(tg.Directory.expect);
@@ -514,7 +514,7 @@ async function warmTrackedEnvCase(proxy: boolean) {
 	};
 	await check({ COMMIT: "second" }, "43 second one");
 	await check({ BUILD_VERSION: "two" }, "43 first two");
-	await check({ UNTRACKED: "changed" }, "43 first one", [
+	await check({ UNUSED: "changed" }, "43 first one", [
 		"leaf",
 		"middle",
 		"top",
