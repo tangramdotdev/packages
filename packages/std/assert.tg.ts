@@ -51,19 +51,17 @@ export type BinarySpec =
 			snapshot?: string;
 	  };
 
-type Language = "c" | "c++";
-
 /** A header name relative to `include/`. The test program uses C by default. */
-export type HeaderSpec = string | { language?: Language; name: string };
+export type HeaderSpec = string | { cxx?: boolean; name: string };
 
 /** A library name without the prefix or extension, optionally with test settings. */
 export type LibrarySpec = string | ({ name: string } & LibraryOptions);
 
 type LibraryOptions = {
+	/** Use C++ to compile the test program. The default is C. */
+	cxx?: boolean;
 	/** Check the shared library by default. */
 	dylib?: boolean;
-	/** Select the language of the test program. The default is C. */
-	language?: Language;
 	/** Use the library name by default, or pass `false` to skip pkg-config. */
 	pkgConfigName?: boolean | string;
 	/** Include these additional dependencies at runtime. */
@@ -385,8 +383,8 @@ export async function assertFileReferences(
 	tg.assert(foundFile, "Could not find interpreter in file dependencies.");
 }
 
-function compiler(language: Language = "c") {
-	return language === "c++" ? "c++ -xc++" : "cc -xc";
+function compiler(cxx = false) {
+	return cxx ? "c++ -xc++" : "cc -xc";
 }
 
 type HeaderArg = {
@@ -399,7 +397,7 @@ type HeaderArg = {
 
 /** Assert the directory contains a header file with the provided name. */
 export async function headerCanBeIncluded(arg: HeaderArg) {
-	const { language, name } =
+	const { cxx, name } =
 		typeof arg.header === "string" ? { name: arg.header } : arg.header;
 	const host = arg.host ?? std.triple.host();
 
@@ -421,7 +419,7 @@ export async function headerCanBeIncluded(arg: HeaderArg) {
 
 	// Compile the program, ensuring the env properly made the header discoverable.
 	const program = await $(
-		std.shBootstrap`${compiler(language)} "${source}" -o ${tg.output}`,
+		std.shBootstrap`${compiler(cxx)} "${source}" -o ${tg.output}`,
 	)
 		.env(
 			std.sdk({ ...arg.sdk, host, target: host }),
@@ -487,10 +485,10 @@ export async function linkableLib(arg: LibraryArg) {
 	}
 
 	const options = {
+		...std.args.optional("cxx", library.cxx),
 		directory,
 		env: arg.env ?? {},
 		host,
-		...std.args.optional("language", library.language),
 		...std.args.optional("pkgConfigName", resolvedPkgConfigName),
 		runtimeDepDirs: library.runtimeDeps ?? [],
 		...std.args.optional("sdk", arg.sdk),
@@ -541,10 +539,10 @@ async function getPkgConfigFlags(
 }
 
 type TestDylibArg = {
+	cxx?: boolean;
 	directory: tg.Directory;
 	env?: std.env.Arg;
 	host: string;
-	language?: Language;
 	libraryName: string;
 	pkgConfigName?: string;
 	runtimeDepDirs: Array<tg.Unresolved<tg.Directory>>;
@@ -600,7 +598,7 @@ export async function assertDylib(arg: TestDylibArg) {
 				}
 
 				// Preserve the linker symbol from nm, including any C++ name mangling.
-				const linkage = arg.language === "c++" ? 'extern "C"' : "extern";
+				const linkage = arg.cxx ? 'extern "C"' : "extern";
 				source = tg.file`
 					${linkage} void ${cleanSymbol}();
 					int main() {
@@ -651,7 +649,7 @@ export async function assertDylib(arg: TestDylibArg) {
 
 	// Compile and link using the flags from pkg-config or fallback
 	const program = await $(
-		std.shBootstrap`${compiler(arg.language)} "${source}" ${compileFlags} ${rpathLink} -o ${tg.output}`,
+		std.shBootstrap`${compiler(arg.cxx)} "${source}" ${compileFlags} ${rpathLink} -o ${tg.output}`,
 	)
 		.env(compileEnv)
 		.host(std.triple.archAndOs(arg.host))
@@ -666,10 +664,10 @@ export async function assertDylib(arg: TestDylibArg) {
 }
 
 type TestStaticlibArg = {
+	cxx?: boolean;
 	directory: tg.Directory;
 	env?: std.env.Arg;
 	host: string;
-	language?: Language;
 	library: string;
 	pkgConfigName?: string;
 	runtimeDepDirs?: Array<tg.Unresolved<tg.Directory>>;
@@ -729,7 +727,7 @@ export async function assertStaticlib(arg: TestStaticlibArg) {
 
 	// Select the archive explicitly so the linker cannot choose the shared library.
 	let linkArgs: tg.Unresolved<tg.Template.Arg> = compileFlags;
-	if (arg.language === "c++") {
+	if (arg.cxx) {
 		const flags = compileFlags
 			.split(/\s+/)
 			.filter((flag) => flag !== `-l${arg.library}`);
@@ -737,7 +735,7 @@ export async function assertStaticlib(arg: TestStaticlibArg) {
 	}
 
 	const program = await $(
-		std.shBootstrap`${compiler(arg.language)} "${source}" ${linkArgs} ${rpathLink} -o ${tg.output}`,
+		std.shBootstrap`${compiler(arg.cxx)} "${source}" ${linkArgs} ${rpathLink} -o ${tg.output}`,
 	)
 		.env(compileEnv)
 		.host(std.triple.archAndOs(arg.host))

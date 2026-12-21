@@ -8,7 +8,7 @@ export const metadata = {
 	version: "4.0.1",
 	tag: "mpdecimal/4.0.1",
 	provides: {
-		headers: ["mpdecimal.h", { name: "decimal.hh", language: "c++" as const }],
+		headers: ["mpdecimal.h", { name: "decimal.hh", cxx: true }],
 		libraries: ["mpdec", "mpdec++"],
 	},
 };
@@ -44,7 +44,7 @@ export async function test() {
 		...std.assert.defaultSpec(metadata),
 		libraries: std.assert.libraries(metadata.provides.libraries, {
 			"mpdec++": {
-				language: "c++",
+				cxx: true,
 				testSource: `
 					#include <decimal.hh>
 					int main() {

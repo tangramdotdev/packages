@@ -10,7 +10,7 @@ export const metadata = {
 	provides: {
 		headers: [
 			"ncursesw/curses.h",
-			{ name: "ncursesw/cursesw.h", language: "c++" as const },
+			{ name: "ncursesw/cursesw.h", cxx: true },
 			"ncursesw/eti.h",
 			"ncursesw/form.h",
 			"ncursesw/menu.h",
@@ -25,7 +25,7 @@ export const metadata = {
 			"formw",
 			"menuw",
 			"ncursesw",
-			{ name: "ncurses++w", language: "c++" as const },
+			{ name: "ncurses++w", cxx: true },
 			"panelw",
 		],
 	},
