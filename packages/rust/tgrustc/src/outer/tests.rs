@@ -1,9 +1,9 @@
 use {
 	super::{
-		DepfilePaths, build_spawn_args, escape_depfile_env_value, host_codegen_option,
-		is_denied_host_env, is_extern_sibling, remove_denied_strings, remove_reported_metadata,
-		retain_search_path_entries, rewrite_depfile_contents, rewrite_depfile_paths,
-		rewrite_dir_references, unescape_depfile_env_value,
+		DepfilePaths, build_spawn_args, escape_depfile_env_value, host_codegen_option, inherited,
+		is_extern_sibling, remove_reported_metadata, retain_search_path_entries,
+		rewrite_depfile_contents, rewrite_depfile_paths, rewrite_dir_references,
+		unescape_depfile_env_value,
 	},
 	crate::source::Source,
 	std::{
@@ -17,11 +17,73 @@ use {
 const SANDBOX_STORES: [&str; 2] = ["/opt/tangram/store", "/Users/user name/.tangram/store"];
 
 #[test]
-fn nextest_build_variables_reach_the_compiler() {
-	assert!(!is_denied_host_env("NEXTEST_BUILD_HOST_TARGET"));
-	assert!(!is_denied_host_env("NEXTEST_BUILD_COMMIT_HASH"));
-	assert!(is_denied_host_env("NEXTEST"));
-	assert!(is_denied_host_env("NEXTEST_RUN_ID"));
+fn ordinary_variables_reach_the_sandbox() {
+	let value = tg::Value::String("value".to_owned());
+	for name in [
+		"CARGO_BUILD_JOBS",
+		"CARGO_MAKEFLAGS",
+		"CUSTOM",
+		"DYLD_FALLBACK_LIBRARY_PATH",
+		"HOME",
+		"LANG",
+		"LC_ALL",
+		"LD_LIBRARY_PATH",
+		"MAKEFLAGS",
+		"NEXTEST",
+		"NEXTEST_RUN_ID",
+		"NUM_JOBS",
+		"PATH",
+		"RUSTC_BOOTSTRAP",
+		"TANGRAM_CLI_COMMIT_HASH",
+		"TANGRAM_LINKER_PASSTHROUGH",
+		"USER",
+		"XDG_CONFIG_HOME",
+	] {
+		assert!(inherited(name, &value, true), "{name}");
+		assert!(inherited(name, &value, false), "{name}");
+	}
+	for name in ["CARGO_HOME", "CARGO_TARGET_DIR", "OLDPWD", "PWD"] {
+		assert!(inherited(name, &value, true), "{name}");
+		assert!(!inherited(name, &value, false), "{name}");
+	}
+	for name in [
+		"TANGRAM_OUTPUT",
+		"TANGRAM_TOKEN",
+		"TANGRAM_URL",
+		"TGRUSTC_RETRY",
+		"TMPDIR",
+	] {
+		assert!(!inherited(name, &value, true), "{name}");
+		assert!(!inherited(name, &value, false), "{name}");
+	}
+}
+
+#[test]
+fn secret_references_keep_their_types() {
+	let secret = tg::Secret::new(tg::secret::Id::new(), None);
+	let template = tg::Template::with_components([
+		tg::template::Component::String("prefix".to_owned()),
+		tg::template::Component::Secret(secret.clone()),
+	]);
+	let env = tg::value::Map::from([
+		("HOME".to_owned(), tg::Value::Secret(secret)),
+		("PATH".to_owned(), tg::Value::Template(template)),
+	]);
+	assert!(super::live_variables(&env).next().is_none());
+}
+
+#[test]
+fn jobserver_descriptors_stay_in_the_outer_process() {
+	for name in ["MAKEFLAGS", "CARGO_MAKEFLAGS"] {
+		for flags in ["-j --jobserver-auth=3,4", "--jobserver-fds=5,6 -j"] {
+			assert!(!inherited(name, &tg::Value::String(flags.to_owned()), true));
+		}
+		assert!(inherited(
+			name,
+			&tg::Value::String("-j2 -s".to_owned()),
+			true
+		));
+	}
 }
 
 #[test]
@@ -255,7 +317,7 @@ fn test_executables_keep_their_host_paths() {
 }
 
 #[test]
-fn denied_strings_are_removed_before_the_rewrites() {
+fn sandbox_paths_are_removed_before_the_rewrites() {
 	let artifact = tg::Directory::with_entries(BTreeMap::new()).into();
 	let template = tg::Template::with_components([tg::template::Component::Artifact(artifact)]);
 	let typed = tg::Template::builder()
@@ -273,7 +335,7 @@ fn denied_strings_are_removed_before_the_rewrites() {
 			"/workspace".to_owned().into(),
 		),
 	]);
-	remove_denied_strings(&mut env);
+	env.retain(|name, value| inherited(name, value, false));
 	rewrite_dir_references(&mut env, "CARGO_MANIFEST_DIR", "/workspace");
 	assert_eq!(
 		env.keys().collect::<Vec<_>>(),

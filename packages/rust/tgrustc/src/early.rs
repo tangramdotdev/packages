@@ -1,7 +1,6 @@
 // The early report of a compilation's metadata. Cargo starts a crate's dependents as soon as rustc reports that it wrote the crate's metadata, before rustc generates code. Without this report, a sandboxed compilation reports its metadata only when the whole compilation finishes. The driver checks in the metadata as soon as rustc writes it and reports it on the process's own stdout, and the proxy materializes the metadata and passes the report to Cargo while the compilation runs.
 
 use std::{
-	collections::BTreeSet,
 	fmt::Write as _,
 	path::{Path, PathBuf},
 };
@@ -13,14 +12,10 @@ mod tests;
 // The first field of the line that reports the metadata.
 const PREFIX: &str = "tgrustc-metadata";
 
-// The value of the last field when the driver does not know which variables the compilation reads.
-const UNKNOWN: &str = "?";
-
-// The metadata that a compilation wrote, and the variables that the compilation reads, as its dependency information names them, or nothing if it is not known.
+// The metadata that a compilation wrote.
 #[derive(Debug, PartialEq)]
 pub struct Report {
 	pub artifact: tg::Referent<tg::artifact::Id>,
-	pub env: Option<BTreeSet<String>>,
 	pub name: String,
 }
 
@@ -41,27 +36,10 @@ impl Report {
 	// Format the report as a line.
 	#[must_use]
 	pub fn line(&self) -> Option<String> {
-		let env = match &self.env {
-			Some(env) => {
-				// Report a name that the line cannot hold as unknown.
-				if env
-					.iter()
-					.any(|name| name.is_empty() || name.contains([' ', '\t', '\n']))
-				{
-					UNKNOWN.to_owned()
-				} else {
-					env.iter().cloned().collect::<Vec<_>>().join(" ")
-				}
-			},
-			None => UNKNOWN.to_owned(),
-		};
-		if self.name.contains(['\t', '\n', '/']) {
+		if self.name.is_empty() || self.name.contains(['\t', '\n', '/']) {
 			return None;
 		}
-		Some(format!(
-			"{PREFIX}\t{}\t{}\t{env}\n",
-			self.name, self.artifact
-		))
+		Some(format!("{PREFIX}\t{}\t{}\n", self.name, self.artifact))
 	}
 
 	// Parse a line that `line` formatted.
@@ -73,21 +51,10 @@ impl Report {
 		}
 		let name = fields.next()?.to_owned();
 		let artifact = fields.next()?.parse().ok()?;
-		let env = fields.next()?;
 		if fields.next().is_some() || name.is_empty() || name.contains('/') {
 			return None;
 		}
-		let env = (env != UNKNOWN).then(|| {
-			env.split(' ')
-				.filter(|name| !name.is_empty())
-				.map(ToOwned::to_owned)
-				.collect()
-		});
-		Some(Self {
-			artifact,
-			env,
-			name,
-		})
+		Some(Self { artifact, name })
 	}
 }
 

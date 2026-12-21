@@ -5,7 +5,7 @@ import type { ResolvedArg } from "./cargo.tg.ts";
 export type Arg = {
 	/** Save a private target without incremental data for a later build. */
 	keepTargetDir?: boolean;
-	/** Reuse a saved target when the environment and preparation script match. */
+	/** Reuse a saved target when the preparation script matches. */
 	warmTargetDir?: tg.Directory;
 };
 
@@ -24,13 +24,10 @@ export async function prepare(arg: ResolvedArg, env: std.env.EnvObject) {
 					.then(tg.Directory.expect)
 			: arg.source;
 
-	// Cargo does not track all of the tools and inputs supplied before the build.
+	// Cargo checks its own fingerprints. Only the preparation step runs outside Cargo.
 	const { prepare } = await std.phases.arg(arg.phases ?? null);
 	const environment = await tg.command({
 		args: [prepare ? await std.phases.constructPhaseTemplate(prepare) : ""],
-		env: await std.env.compose(env, {
-			TGRUSTC_RUNNER_WORKSPACE: tg.Mutation.unset(),
-		}),
 		executable: { path: "/bin/sh" },
 	});
 	const target = arg.warmTargetDir;
@@ -83,6 +80,18 @@ async function restoreTarget(
 		"\n",
 		tg`cp ${flags} ${directory}/. "$CARGO_TARGET_DIR"`,
 		'chmod -R u+w "$CARGO_TARGET_DIR"',
+		// The store renders links to other artifacts relative to the saved target. Keep local links relative and point external links back into the store.
+		tg`find ${directory} -type l -lname "../*" -exec sh -ec '
+			root=$1
+			shift
+			for link do
+				path=$(realpath -ms "\${link%/*}/$(readlink "$link")")
+				case "$path" in
+					"$root"|"$root"/*) ;;
+					"\${root%/*}/"*) ln -sfn "$path" "$CARGO_TARGET_DIR/\${link#"$root"/}" ;;
+				esac
+			done
+		' sh ${directory} {} +`,
 		tg`find "$CARGO_TARGET_DIR" -exec touch -h -d ${targetTime} {} +`,
 		changed.length
 			? tg`(cd "$TGRUSTC_SOURCE_DIR" && xargs -0 touch -h -d ${changedTime} -- < ${tg.file(changed.join("\0") + "\0")})`

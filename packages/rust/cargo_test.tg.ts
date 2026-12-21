@@ -35,6 +35,8 @@ export async function test() {
 		testUnproxiedWorkspaceCross(),
 		testVendorDependencies(),
 		testWarmTargetDir(),
+		testWarmTargetSymlink(),
+		testWarmTrackedEnv(),
 	]);
 	return true;
 }
@@ -212,7 +214,7 @@ export async function testUnwrappedProxy() {
 	return testUnwrapped({ proxy: true });
 }
 
-/** An unwrapped host build reuses its target directory. Cargo considers every unit fresh when nothing changed, rebuilds what a change affects, and compiles nothing and runs no build script again in another target directory, also when the caller's variables and the host entries of its `PATH` change. A build script sees a variable of the caller's shell only if it reports reading it. A test runs the current build of an executable. */
+/** An unwrapped build reuses Cargo's target directory and makes the caller's variables available to build scripts. */
 export async function testUnwrappedHost() {
 	const env = developmentEnv({ unwrapped: { glibcVersion: "2.39" } });
 	const source = tests.get("unwrapped-host").then(tg.Directory.expect);
@@ -251,25 +253,13 @@ export async function testUnwrappedHost() {
 			exit 1
 		fi
 
-		# Build again in a new target directory from a shell whose variable and PATH changed, and require every compilation of a crate to be cached before any later step. A probe of the compiler writes no dependency information, so it keeps the caller's variables.
-		CALLER_VARIABLE=changed PATH="$PATH:/changed" CARGO_TARGET_DIR="$PWD/target/caller" build caller
-		compilations="$(grep 'proxy_complete' "${tg.output}/caller" | grep -Ev ' crate_name=(___|unknown) ' || true)"
-		if [ -z "$compilations" ] || printf '%s\n' "$compilations" | grep -q 'cached=false'; then
-			echo "expected every compilation of a crate to be cached after the caller's environment changed" >&2
-			cat "${tg.output}/caller" >&2
+		# An unreported variable is visible to a fresh build script. Changing it alone keeps the existing target fresh.
+		CALLER_VARIABLE=changed CARGO_TARGET_DIR="$PWD/target/caller" build caller
+		if ! find "$PWD/target/caller" -name stderr -exec grep -h 'caller_variable=' {} + | grep -qx 'caller_variable=changed'; then
+			echo "expected the build script to read the variable from the caller" >&2
 			exit 1
 		fi
-		echo "every compilation of a crate was cached after the caller's environment changed" >&2
-
-		# Require every run of a build script to be cached too.
-		runs="$(find "$PWD/target/caller" -name stderr -exec grep -h 'runner_complete' {} + || true)"
-		if [ -z "$runs" ] || printf '%s\n' "$runs" | grep -q 'cached=false'; then
-			echo "expected every run of a build script to be cached after the caller's environment changed" >&2
-			printf '%s\n' "$runs" >&2
-			exit 1
-		fi
-
-		build unchanged
+		CALLER_VARIABLE=changed build unchanged
 		echo resame > shared/same.txt
 		build same
 		echo relinked > shared/linked.txt
@@ -318,11 +308,6 @@ export async function testUnwrappedHost() {
 			`expected every unit to be fresh: ${text}`,
 		);
 	}
-	const text = await log("new-target");
-	tg.assert(
-		text.includes("cached=true") && !text.includes("cached=false"),
-		`expected every compilation to be cached: ${text}`,
-	);
 	for (const [name, separator] of [
 		["test", ","],
 		["test-edited", ";"],
@@ -415,6 +400,127 @@ export async function testUnwrappedHostTargets() {
 	return output;
 }
 
+/** A build script's link to a store directory must still resolve when Cargo recompiles the crate without running the script again. */
+export async function testWarmTargetSymlink() {
+	await Promise.all([false, true].map((proxy) => warmTargetSymlinkCase(proxy)));
+	return true;
+}
+
+async function warmTargetSymlinkCase(proxy: boolean) {
+	const fixture = await tests.get("hello-file-dep").then(tg.Directory.expect);
+	const source = await tg.directory(fixture, {
+		"build.rs": tg.file`
+			fn main() {
+				println!("cargo:rerun-if-changed=build.rs");
+				let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+				let data = std::env::var_os("TEST_DATA").unwrap();
+				std::os::unix::fs::symlink(data, out.join("data")).unwrap();
+				std::os::unix::fs::symlink("data/config.txt", out.join("config_embedded.txt")).unwrap();
+			}
+		`,
+	});
+	const data = await fixture.get("data").then(tg.Directory.expect);
+	const arg = {
+		captureStderr: true,
+		env: { CARGO_TERM_VERBOSE: "true", TEST_DATA: await tg`${data}` },
+		profile: "dev",
+		proxy,
+	};
+	const first = await build(arg, { keepTargetDir: true, source });
+	const warmTargetDir = await first.get("target").then(tg.Directory.expect);
+	const edited = await tg.directory(source, {
+		"src/main.rs": tg.file`
+			fn main() {
+				print!("edited {}", include_str!(concat!(env!("OUT_DIR"), "/config_embedded.txt")));
+			}
+		`,
+	});
+	const second = await build(arg, { source: edited, warmTargetDir });
+	const output = await $`${second}/bin/hello-file-dep > ${tg.output}`.then(
+		tg.File.expect,
+	);
+	const config = await data.get("config.txt").then(tg.File.expect);
+	tg.assert((await output.text) === `edited ${await config.text}`);
+	const log = await second.get("cargo-stderr.log").then(tg.File.expect);
+	const commands = (await log.text)
+		.split("\n")
+		.filter((line) => /^ *Running `/.test(line));
+	tg.assert(
+		commands.length === 1 &&
+			commands[0]?.includes("--crate-name hello_file_dep"),
+		"Cargo should recompile the crate without running the build script again",
+	);
+}
+
+/** Cargo reuses the dependencies of a warm build when a tracked variable changes and rebuilds the package that reads it through rustc or its build script. */
+export async function testWarmTrackedEnv() {
+	await Promise.all([false, true].map((proxy) => warmTrackedEnvCase(proxy)));
+	return true;
+}
+
+async function warmTrackedEnvCase(proxy: boolean) {
+	const fixture = await tests
+		.get("indirect-workspace-dependency")
+		.then(tg.Directory.expect);
+	const source = await tg.directory(fixture, {
+		".cargo/config.toml": tg.file`
+			[env]
+			WORKSPACE_CONFIG = { value = "Cargo.toml", relative = true }
+		`,
+		"top/build.rs": tg.file`
+			fn main() {
+				// Linux sandboxes can keep the absolute path stable across builds.
+				#[cfg(target_os = "linux")]
+				println!("cargo::rerun-if-env-changed=WORKSPACE_CONFIG");
+				println!("cargo::rerun-if-env-changed=BUILD_VERSION");
+				let version = std::env::var("BUILD_VERSION").unwrap_or_default();
+				println!("cargo::rustc-env=FROM_SCRIPT={version}");
+			}
+		`,
+		"top/src/main.rs": tg.file`
+			fn main() {
+				println!("{} {} {}", middle::middle_value(), env!("COMMIT"), env!("FROM_SCRIPT"));
+			}
+		`,
+	});
+	const arg = {
+		captureStderr: true,
+		env: { CARGO_TERM_VERBOSE: "true", COMMIT: "first", BUILD_VERSION: "one" },
+		profile: "dev",
+		proxy,
+		source,
+	};
+	const first = await build(arg, { keepTargetDir: true });
+	const warmTargetDir = await first.get("target").then(tg.Directory.expect);
+	const check = async (
+		env: Record<string, string>,
+		expected: string,
+		expectedFresh = ["leaf", "middle"],
+	) => {
+		const output = await build(arg, { env, warmTargetDir });
+		const stdout = await $`${output}/bin/top > ${tg.output}`.then(
+			tg.File.expect,
+		);
+		const text = (await stdout.text).trim();
+		tg.assert(text === expected, `expected "${expected}", got "${text}"`);
+		const log = await output.get("cargo-stderr.log").then(tg.File.expect);
+		const fresh = [...(await log.text).matchAll(/^ *Fresh (\S+) v/gm)]
+			.map((match) => match[1])
+			.sort();
+		tg.assert(
+			JSON.stringify(fresh) === JSON.stringify(expectedFresh),
+			`expected the fresh crates to be ${JSON.stringify(expectedFresh)} for "${expected}", got ${JSON.stringify(fresh)}`,
+		);
+	};
+	await check({ COMMIT: "second" }, "43 second one");
+	await check({ BUILD_VERSION: "two" }, "43 first two");
+	await check({ UNTRACKED: "changed" }, "43 first one", [
+		"leaf",
+		"middle",
+		"top",
+	]);
+}
+
 /** Experimental. A build starts from the target directory of an earlier build, with the proxy and without it. */
 export async function testWarmTargetDir() {
 	await Promise.all([false, true].map((proxy) => warmTargetDirCase(proxy)));
@@ -476,7 +582,7 @@ async function warmTargetDirCase(proxy: boolean) {
 		warmTargetDir: await library.get("target").then(tg.Directory.expect),
 	});
 
-	// Build from the target directory with another environment, which starts from an empty target directory.
+	// Cargo should find every unit fresh when only an unused variable changes.
 	const environment = await build(arg, {
 		env: { TANGRAM_WARM_TARGET_DIR_TEST: "1" },
 		source,
@@ -529,8 +635,8 @@ async function warmTargetDirCase(proxy: boolean) {
 			output: undone,
 		},
 		{
-			compiled: all,
-			crates: ["build_script_build", ...all],
+			compiled: [],
+			crates: [],
 			message: "Hello from a workspace!",
 			name: "environment",
 			output: environment,

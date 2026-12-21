@@ -16,15 +16,15 @@ pub async fn entries(
 	target: &Path,
 	replace: bool,
 ) -> tg::Result<PathBuf> {
-	// Copy the outputs only when Cargo runs on the host, where another user can run the server.
-	if crate::host_cargo() {
+	// Copy a build script's OUT_DIR so its artifact links point to the store instead of a nested checkout that the saved target omits. Also copy host outputs because the server can run as another user.
+	if replace || crate::host_cargo() {
 		let store = copy_entries(directory, target, replace).await?;
 		return Ok(store);
 	}
 
 	// Check out the outputs in Cargo's sandbox, whose store holds the executable of this process.
 	let store = executable_store()?;
-	check_out_entries(directory, target, replace).await?;
+	check_out_entries(directory, target).await?;
 
 	Ok(store)
 }
@@ -50,29 +50,16 @@ pub(crate) fn store(path: &Path) -> Option<&Path> {
 	})
 }
 
-// Check out the entries of a cached output to a directory through the server.
-async fn check_out_entries(
-	directory: &tg::Directory,
-	target: &Path,
-	replace: bool,
-) -> tg::Result<()> {
-	let entries: Vec<(tg::Artifact, PathBuf)> = if replace {
-		vec![(directory.clone().into(), target.to_owned())]
-	} else {
-		fs::create_dir_all(target)
-			.map_err(|error| tg::error!(!error, "failed to create the output directory"))?;
-		directory
-			.entries()
-			.await?
-			.into_iter()
-			.map(|(name, artifact)| (artifact, target.join(name)))
-			.collect()
-	};
+// Check out the compiler outputs without replacing the shared output directory.
+async fn check_out_entries(directory: &tg::Directory, target: &Path) -> tg::Result<()> {
+	fs::create_dir_all(target)
+		.map_err(|error| tg::error!(!error, "failed to create the output directory"))?;
 	let mut set = tokio::task::JoinSet::new();
-	for (artifact, path) in entries {
+	for (name, artifact) in directory.entries().await? {
+		let path = target.join(name);
 		set.spawn(async move {
 			let arg = tg::checkout::Arg {
-				dependencies: replace,
+				dependencies: false,
 				extension: None,
 				force: true,
 				lock: None,

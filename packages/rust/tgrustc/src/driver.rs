@@ -1,4 +1,4 @@
-use crate::{checkout, early, source};
+use crate::{checkout, early};
 use std::{
 	collections::BTreeSet,
 	ffi::OsString,
@@ -92,7 +92,6 @@ pub fn run() -> tg::Result<()> {
 	let pipe = child.stderr.take().unwrap();
 	let mut reader = BufReader::new(pipe);
 	let mut line = Vec::new();
-	let mut dep_info = None;
 	let mut report = report;
 	loop {
 		line.clear();
@@ -105,30 +104,25 @@ pub fn run() -> tg::Result<()> {
 		stderr_file
 			.write_all(&line)
 			.map_err(|error| tg::error!(!error, "failed to write the stderr log"))?;
-		match early::notification(&line) {
-			Some((path, "dep-info")) => dep_info = Some(path),
-			Some((path, "metadata")) => {
-				let Some(mut file) = report.take() else {
-					continue;
-				};
+		if let Some((path, "metadata")) = early::notification(&line) {
+			let Some(mut file) = report.take() else {
+				continue;
+			};
 
-				// Name the source as a dependency of the metadata and report that file, or report nothing if either fails.
-				let artifact = match &mut source {
-					Some(source) => {
-						let result = source.attach(&runtime, &path);
-						if result.is_ok() {
-							attached.insert(path.clone());
-						}
-						result.map(Some)
-					},
-					None => Ok(None),
-				};
-				if let Ok(artifact) = artifact {
-					let _ =
-						report_metadata(&runtime, &mut file, &path, artifact, dep_info.as_deref());
-				}
-			},
-			_ => {},
+			// Name the source as a dependency of the metadata and report that file, or report nothing if either fails.
+			let artifact = match &mut source {
+				Some(source) => {
+					let result = source.attach(&runtime, &path);
+					if result.is_ok() {
+						attached.insert(path.clone());
+					}
+					result.map(Some)
+				},
+				None => Ok(None),
+			};
+			if let Ok(artifact) = artifact {
+				let _ = report_metadata(&runtime, &mut file, &path, artifact);
+			}
 		}
 	}
 	let status = child
@@ -262,34 +256,25 @@ async fn attach_source(
 	Ok(referent)
 }
 
-// Report the metadata that rustc wrote with the variables that the compilation reads, checking in the metadata unless it is given.
+// Report the metadata that rustc wrote, checking it in unless the source provided the artifact.
 fn report_metadata(
 	runtime: &tokio::runtime::Runtime,
 	output: &mut File,
 	path: &Path,
 	artifact: Option<tg::Referent<tg::artifact::Id>>,
-	dep_info: Option<&Path>,
 ) -> tg::Result<()> {
 	let name = path
 		.file_name()
 		.and_then(|name| name.to_str())
 		.ok_or_else(|| tg::error!("expected the metadata to have a name"))?
 		.to_owned();
-	let env = dep_info
-		.and_then(|path| fs::read_to_string(path).ok())
-		.and_then(|text| source::parse_dep_info(&text))
-		.map(|dep_info| dep_info.env.into_iter().map(|(name, _)| name).collect());
 	let artifact = if let Some(artifact) = artifact {
 		artifact
 	} else {
 		tg::init()?;
 		runtime.block_on(crate::outer::checkin_referent(path))?
 	};
-	let report = early::Report {
-		artifact,
-		env,
-		name,
-	};
+	let report = early::Report { artifact, name };
 	let line = report
 		.line()
 		.ok_or_else(|| tg::error!("failed to format the report"))?;

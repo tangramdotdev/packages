@@ -29,8 +29,8 @@ pub struct Source {
 
 // The dependency information that rustc writes for a compilation: the files that it reads, and each environment variable that the code reads at compile time, with its value if the variable is set.
 #[derive(Debug, PartialEq)]
-pub(crate) struct DepInfo {
-	pub(crate) env: Vec<(String, Option<String>)>,
+struct DepInfo {
+	env: Vec<(String, Option<String>)>,
 	files: Vec<PathBuf>,
 }
 
@@ -67,7 +67,9 @@ async fn checkin_crate(crate_directory: &Path) -> tg::Result<Source> {
 
 	// Place the crate's directory in a new root.
 	let (directory, crate_path) = placement(crate_directory, source_directory.as_deref())?;
-	let mut root = tg::Directory::builder().add(&crate_path, crate_artifact).await?;
+	let mut root = tg::Directory::builder()
+		.add(&crate_path, crate_artifact)
+		.await?;
 
 	// Place each included file at its path in the Cargo source.
 	for file in files {
@@ -400,7 +402,7 @@ fn dep_info_args(passthrough: &[String], path: &Path) -> Option<Vec<String>> {
 }
 
 // Parse the dependency information that rustc writes: the prerequisites of its first rule, whose paths escape spaces with a backslash, and its `# env-dep:` lines, which escape backslashes, newlines, and carriage returns in names and values. Return nothing if an `# env-dep:` line holds an escape that rustc does not write.
-pub(crate) fn parse_dep_info(text: &str) -> Option<DepInfo> {
+fn parse_dep_info(text: &str) -> Option<DepInfo> {
 	// Split the prerequisites of the first rule at the spaces that are not escaped.
 	let rule = text
 		.lines()
@@ -512,5 +514,9 @@ fn file_path(path: &Path, source_directory: &Path) -> Option<PathBuf> {
 
 // Place an artifact at a relative path in a new directory.
 async fn place(path: &Path, artifact: tg::Artifact) -> tg::Result<tg::Artifact> {
-	Ok(tg::Directory::builder().add(path, artifact).await?.build().into())
+	Ok(tg::Directory::builder()
+		.add(path, artifact)
+		.await?
+		.build()
+		.into())
 }

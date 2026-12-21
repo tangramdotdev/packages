@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 fn main() {
 	println!("cargo:rerun-if-changed=build.rs");
 
-	// Read a variable of the caller's shell that the build script reports, and write its value for the test that sets it to find. Expect no variable of the caller's shell that the build script does not report.
 	println!("cargo:rerun-if-env-changed=CALLER_REPORTED_VARIABLE");
 	if let Ok(value) = std::env::var("CALLER_REPORTED_VARIABLE") {
 		eprintln!("caller_reported_variable={value}");
 	}
-	assert!(std::env::var_os("CALLER_VARIABLE").is_none());
+	if let Ok(value) = std::env::var("CALLER_VARIABLE") {
+		eprintln!("caller_variable={value}");
+	}
 
 	// Find a file of the workspace from outside of the crate, and watch it by its absolute path.
 	let manifest_directory = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());

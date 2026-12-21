@@ -1,7 +1,6 @@
 use tangram_client::prelude::*;
 
 mod args;
-mod caller;
 mod checkout;
 mod driver;
 mod early;
@@ -27,13 +26,9 @@ fn main_inner() -> tg::Result<()> {
 		return runner::run_driver();
 	}
 	let mut args = std::env::args().skip(1).peekable();
-	match args.peek().map(String::as_str) {
-		Some("caller-env") => return caller::print(),
-		Some("runner") => {
-			tg::init()?;
-			return runtime()?.block_on(runner::run());
-		},
-		_ => {},
+	if args.peek().is_some_and(|arg| arg == "runner") {
+		tg::init()?;
+		return runtime()?.block_on(runner::run());
 	}
 
 	let args = args::Args::parse(args)?;

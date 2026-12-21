@@ -35,7 +35,7 @@ export type Arg = ToolchainArg &
 		parallelJobs?: number;
 		/** Declare variables here to pass them to every proxied compilation. */
 		env?: std.env.Arg;
-		/** Track variables read through env!, option_env! or cargo::rerun-if-env-changed. */
+		/** @deprecated Cargo tracks environment changes itself. This option has no effect. */
 		trackedEnv?: string[];
 		deps?: std.deps.ConfigArg;
 		dependencies?: std.args.DependencyArgs;
@@ -109,7 +109,6 @@ export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
 			subtreeEnv: (a, b) => std.env.compose(a ?? null, b ?? null),
 			subtreeSdk: std.sdk.mergeArg,
 			targets: "append",
-			trackedEnv: "append",
 		},
 	});
 	tg.assert(merged.source, "provide a source directory or a live workspace path");
@@ -157,7 +156,7 @@ async function buildEnv(options: ResolvedArg, host: string, target: string) {
 		...managed,
 		std.deps.env(options.deps, options, { utils: false }),
 	);
-	const settings = await proxy.buildEnv(options, tools);
+	const settings = await proxy.buildEnv(options);
 	if (options.parallelJobs !== undefined)
 		settings.CARGO_BUILD_JOBS = String(options.parallelJobs);
 	if (options.verbose) {
@@ -265,4 +264,6 @@ export {
 	testUnwrappedProxy,
 	testVendorDependencies,
 	testWarmTargetDir,
+	testWarmTargetSymlink,
+	testWarmTrackedEnv,
 } from "./cargo_test.tg.ts";

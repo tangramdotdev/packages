@@ -129,11 +129,6 @@ impl Args {
 			.find(|path| path.extension().is_some_and(|ext| ext == "rs"))
 	}
 
-	// Whether rustc writes the dependency information of the compilation to its output directory, where it names the variables that the compilation reads. Rustc writes a `dep-info` output that has a path of its own to that path instead.
-	pub fn emits_dep_info(&self) -> bool {
-		self.values("--emit").contains(&"dep-info")
-	}
-
 	// Whether rustc writes the metadata of the compilation, which Cargo reads to start the crate's dependents before rustc generates code.
 	pub fn emits_metadata(&self) -> bool {
 		self.values("--emit").contains(&"metadata")
