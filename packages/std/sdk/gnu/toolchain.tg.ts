@@ -65,6 +65,7 @@ export async function toolchain(arg: ToolchainArg) {
 	const nativeUtils = await tg
 		.build(std.utils.env, {
 			env: proxiedNativeToolchain,
+			host,
 		})
 		.named("native utils");
 	const nativeBuildTools = await tg

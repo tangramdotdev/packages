@@ -45,7 +45,14 @@ export async function build(...args: tg.Args<Arg>) {
 		configure,
 	};
 
-	const env = std.env.compose(env_ ?? null, prerequisites(host));
+	// Use GNU C17 on musl because C23 treats the bundled fnmatch's declaration of getenv() as taking no arguments.
+	const env = std.env.compose(
+		env_ ?? null,
+		prerequisites(host),
+		std.triple.environment(host) === "musl"
+			? { CFLAGS: tg.Mutation.prefix("-std=gnu17", " ") }
+			: null,
+	);
 
 	return autotoolsInternal({
 		build,
