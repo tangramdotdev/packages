@@ -1,9 +1,5 @@
 import * as std from "./tangram.ts";
-import {
-	type BasePackageArg,
-	type PackageArg,
-	type DependencyArgs,
-} from "./args.tg.ts";
+import type { BasePackageArg, PackageArg } from "./args.tg.ts";
 
 /** Minimal constraint for package arg types. Only requires host for test execution. The host is nullable so that every builder arg satisfies this constraint, because `BasePackageArg` and the builder args all declare `host?: string | null`. */
 export type MinimalPackageArg = std.args.Execution & {
@@ -28,7 +24,7 @@ export async function buildCommandOutput<T extends MinimalPackageArg>(
 	);
 }
 
-/** After application, the resulting type always has concrete values for build, host, and sdk. */
+/** Resolve the build and host triples while keeping the SDK options available for inheritance. */
 export type ResolvedPackageArg<T extends BasePackageArg> = Omit<
 	T,
 	| "build"
@@ -48,21 +44,15 @@ export type ResolvedPackageArg<T extends BasePackageArg> = Omit<
 	subtreeSdk?: std.sdk.Arg;
 };
 
-export type ResolvedDependencyArgs = {
-	[key: string]:
-		| ResolvedPackageArg<BasePackageArg>
-		| boolean
-		| "host"
-		| tg.Directory;
-};
+/** A dependency can still inherit or clear the SDK options when its builder runs. */
+type DependencyOptions = Omit<
+	ResolvedPackageArg<BasePackageArg>,
+	"sdk" | "subtreeSdk"
+> &
+	Pick<BasePackageArg, "sdk" | "subtreeSdk">;
 
-/** Resolve a dependency's `sdk` field. `"none"` passes through untouched, and anything else resolves to a concrete argument object so that every resolved dependency carries one. */
-const resolveDependencySdk = async (
-	existing?: std.sdk.Arg | null,
-	value?: std.sdk.Arg | null,
-): Promise<std.sdk.Arg> => {
-	const merged = await std.sdk.mergeArg(existing, value);
-	return merged === "none" ? "none" : await std.sdk.arg(merged ?? null);
+export type ResolvedDependencyArgs = {
+	[key: string]: DependencyOptions | boolean | "host" | tg.Directory;
 };
 
 /** Produce a single argument object from a variadic list of arguments with mutation handling. */
@@ -131,7 +121,12 @@ export async function applyArgs<T extends PackageArg>(
 				typeof previous === "object" && !(previous instanceof tg.Directory)
 					? previous
 					: undefined;
-			const options = value === true ? {} : value;
+			const options: BasePackageArg = value === true ? {} : value;
+			const sdk = await std.sdk.mergeArg(existing?.sdk, options.sdk);
+			const subtreeSdk = await std.sdk.mergeArg(
+				existing?.subtreeSdk,
+				options.subtreeSdk,
+			);
 			resolvedDependencies[key] = {
 				...existing,
 				...options,
@@ -139,22 +134,19 @@ export async function applyArgs<T extends PackageArg>(
 				host,
 				dependencies: options.dependencies
 					? ((
-							await applyArgs({
-								dependencies: {
-									...existing?.dependencies,
-									...(options.dependencies as DependencyArgs),
+							await applyArgs(
+								{
+									build,
+									host,
+									...std.args.optional("dependencies", existing?.dependencies),
 								},
-							})
+								{ dependencies: options.dependencies },
+							)
 						).dependencies ?? {})
 					: (existing?.dependencies ?? {}),
-				env: await std.env.compose(
-					existing?.env ?? null,
-					(options.env as std.env.Arg) ?? null,
-				),
-				sdk: await resolveDependencySdk(
-					existing?.sdk,
-					options.sdk as std.sdk.Arg | undefined,
-				),
+				env: await std.env.compose(existing?.env ?? null, options.env ?? null),
+				...std.args.optional("sdk", sdk),
+				...std.args.optional("subtreeSdk", subtreeSdk),
 			};
 		}
 	}
@@ -547,16 +539,21 @@ export namespace deps {
 				subtreeEnv === undefined
 					? options.env
 					: await std.env.compose(subtreeEnv, options.env ?? null);
-			const sdk = options.sdk
-				? await std.sdk.mergeArg(subtreeSdk, options.sdk)
-				: subtreeSdk;
+			const childSubtreeSdk = await std.sdk.mergeArg(
+				subtreeSdk,
+				options.subtreeSdk,
+			);
+			const sdk =
+				options.sdk === null
+					? null
+					: await std.sdk.mergeArg(childSubtreeSdk, options.sdk);
 			let output = await buildCommandOutput(spec.build, {
 				...options,
 				build,
 				host: setHostToBuild ? build : host,
-				sdk: sdk ?? {},
+				sdk: sdk === undefined ? {} : sdk,
 				...std.args.optional("env", env),
-				...std.args.optional("subtreeSdk", options.subtreeSdk ?? subtreeSdk),
+				...std.args.optional("subtreeSdk", childSubtreeSdk),
 				...std.args.optional("subtreeEnv", options.subtreeEnv ?? subtreeEnv),
 				...std.args.optional("bootstrap", ctx.bootstrap),
 				...std.args.optional("sandbox", ctx.sandbox),

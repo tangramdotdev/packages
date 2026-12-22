@@ -296,7 +296,9 @@ export namespace sdk {
 		if (a === undefined || a === null || a === "none" || b === "none") {
 			return b;
 		}
-		return await arg(a, b);
+
+		// Apply defaults only after the builder has merged the inherited options and selected its target.
+		return { ...a, ...b };
 	}
 
 	export type ArgObject = {

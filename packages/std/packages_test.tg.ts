@@ -397,6 +397,121 @@ async function testBaseFieldsPreserved() {
 	tg.assert(pkgAArg.source !== undefined, "source preserved");
 }
 
+/** Record the SDK options that reach the dependency across the command boundary. */
+export async function sdkOptions(arg: std.args.BasePackageArg) {
+	return tg.directory({ "lib/options": tg.file(JSON.stringify(arg.sdk)) });
+}
+
+export async function sdkParent(...args: tg.Args<std.args.BasePackageArg>) {
+	const ctx = await std.packages.applyArgs<std.args.BasePackageArg>(...args);
+	const { leaf } = await std.deps.artifacts(
+		std.deps({ leaf: sdkOptions }),
+		ctx,
+	);
+	tg.assert(leaf);
+	return leaf;
+}
+
+export async function testSdkInheritance() {
+	const config = await std.deps({ lib: sdkOptions });
+	const inherited = { proxyStrip: false, toolchain: "llvm" } as const;
+	const options = async (...args: tg.Args<std.args.BasePackageArg>) => {
+		const ctx = await std.packages.applyArgs<std.args.BasePackageArg>(
+			{ subtreeSdk: inherited },
+			...args,
+		);
+		const { lib } = await std.deps.artifacts(config, ctx);
+		tg.assert(lib);
+		return JSON.parse(
+			await readFileText(lib, "lib/options"),
+		) as std.sdk.Arg | null;
+	};
+
+	for (const arg of [
+		{},
+		{ dependencies: { lib: true } },
+		{ dependencies: { lib: {} } },
+	]) {
+		const sdk = std.sdk.argObject(await options(arg));
+		tg.assert(sdk?.toolchain === "llvm" && sdk.proxyStrip === false);
+		tg.assert(
+			sdk.host === undefined &&
+				sdk.target === undefined &&
+				sdk.proxyLinker === undefined,
+		);
+	}
+
+	// Merge several layers without letting a platform default overwrite an inherited choice.
+	const partial = std.sdk.argObject(
+		await options(
+			{
+				subtreeSdk: { proxyInstallNameTool: false },
+				dependencies: { lib: { sdk: { proxyLinker: false } } },
+			},
+			{ dependencies: { lib: { sdk: { embedWrapper: false } } } },
+		),
+	);
+	tg.assert(partial?.toolchain === "llvm" && partial.proxyStrip === false);
+	tg.assert(
+		partial.proxyInstallNameTool === false && partial.proxyLinker === false,
+	);
+	tg.assert(
+		partial.embedWrapper === false &&
+			partial.host === undefined &&
+			partial.target === undefined,
+	);
+
+	// Inherit the subtree options at each level and merge repeated arguments for the leaf.
+	const ctx = await std.packages.applyArgs<std.args.BasePackageArg>(
+		{ subtreeSdk: inherited },
+		{
+			dependencies: {
+				parent: {
+					sdk: { toolchain: "gnu" },
+					subtreeSdk: { embedWrapper: false },
+					dependencies: { leaf: { sdk: { proxyLinker: false } } },
+				},
+			},
+		},
+		{
+			dependencies: {
+				parent: { dependencies: { leaf: { sdk: { proxyStrip: true } } } },
+			},
+		},
+	);
+	const { parent } = await std.deps.artifacts(
+		std.deps({ parent: sdkParent }),
+		ctx,
+	);
+	tg.assert(parent);
+	const leaf = JSON.parse(
+		await readFileText(parent, "lib/options"),
+	) as std.sdk.ArgObject;
+	tg.assert(leaf.toolchain === "llvm" && leaf.embedWrapper === false);
+	tg.assert(leaf.proxyLinker === false && leaf.proxyStrip === true);
+
+	// Preserve the distinction between clearing an override and disabling the SDK.
+	tg.assert((await options({ dependencies: { lib: { sdk: null } } })) === null);
+	tg.assert(
+		(await options({ dependencies: { lib: { sdk: "none" } } })) === "none",
+	);
+	tg.assert(
+		(await options({ subtreeSdk: "none", dependencies: { lib: true } })) ===
+			"none",
+	);
+	const enabled = await options({
+		subtreeSdk: "none",
+		dependencies: { lib: { sdk: {} } },
+	});
+	tg.assert(
+		typeof enabled === "object" &&
+			enabled !== null &&
+			Object.keys(enabled).length === 0,
+	);
+
+	return true;
+}
+
 async function testTransitiveDependencyArgs() {
 	const resolved = await std.packages.applyArgs<TransitiveArg>(
 		{ host: "aarch64-apple-darwin" },
