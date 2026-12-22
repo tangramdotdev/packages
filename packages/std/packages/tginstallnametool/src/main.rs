@@ -147,7 +147,7 @@ async fn run_proxy(options: &Options, input: usize) -> tg::Result<()> {
 			manifest::Executable::Path(_) => {
 				#[cfg(feature = "tracing")]
 				tracing::info!(?path, "editing the wrapped executable");
-				common::rewrite::wrapper(path, manifest, |executable| {
+				common::rewrite::wrapper(path, None, manifest, |executable| {
 					run(options, &options.input_args(input, executable))
 				})
 				.await?;
@@ -157,7 +157,10 @@ async fn run_proxy(options: &Options, input: usize) -> tg::Result<()> {
 	}
 
 	// Edit any other file in place and keep its dependencies.
-	common::rewrite::file(path, |path| run(options, &options.input_args(input, path))).await?;
+	common::rewrite::file(path, None, |path, _| {
+		run(options, &options.input_args(input, path))
+	})
+	.await?;
 
 	Ok(())
 }

@@ -266,7 +266,8 @@ export async function env(...args: tg.Args<Arg>): Promise<tg.Directory> {
 			build,
 			buildToolchain,
 			host,
-			stripCommand: arg.stripExe ?? strip,
+			// LLVM selects the strip driver by the executable name.
+			stripCommand: arg.stripExe ?? tg`${tg.directory({ strip })}/strip`,
 			...(os === "darwin" ? { runtimeLibraryPath: tg`${directory}/lib` } : {}),
 		});
 		replacements.strip = stripProxyArtifact;
@@ -2176,6 +2177,74 @@ export async function testStrip(target?: string) {
 		)
 		.then(tg.File.expect);
 	return output;
+}
+
+/** Strip in place and to a separate output, preserving the source, wrapper dependencies and execution mode. */
+export async function testStripOutput() {
+	const toolchain = await bootstrap.sdk();
+	const linux = std.triple.os(std.triple.host()) === "linux";
+	const kinds = linux ? ["address", "path", "plain"] : ["path", "plain"];
+	const source = await tg.file`
+		#include <stdio.h>
+		int main(void) { puts("strip output"); }
+	`;
+	const output = await std
+		.build(std.shBootstrap`
+			set -ex
+			mkdir ${tg.output}
+			cd ${tg.output}
+			cc -g -xc ${source} -Wl,--tg-linker-embed-wrapper=false -o path
+			${linux ? tg`cc -g -xc ${source} -Wl,--tg-linker-embed-wrapper=true -o address` : ""}
+			TANGRAM_LINKER_PASSTHROUGH=true cc -g ${linux ? "-static" : ""} -xc ${source} -o plain
+			for kind in ${kinds.join(" ")}; do
+				chmod 751 "$kind"
+				cp "$kind" "$OLDPWD/reference"
+				if test "$kind" != plain; then
+					echo previous > "$kind output"
+					if strip --invalid-strip-option -o "$kind output" "$kind" 2>/dev/null; then exit 1; fi
+					test "$(cat "$kind output")" = previous
+					cmp "$OLDPWD/reference" "$kind"
+				fi
+				strip -S -o "$kind output" "$kind"
+				cmp "$OLDPWD/reference" "$kind"
+				test "$(stat -c %a "$kind")" = 751
+				if test "$kind" != plain; then
+					test "$(stat -c %a "$kind output")" = 751
+				fi
+				strip -S "$kind"
+				if test "$kind" = address; then
+					if cmp -s "$OLDPWD/reference" "$kind output" || cmp -s "$OLDPWD/reference" "$kind"; then
+						echo "strip left the embedded executable unchanged" >&2
+						exit 1
+					fi
+				fi
+			done
+		`)
+		.env(toolchain)
+		.then(tg.Directory.expect);
+	for (const kind of kinds) {
+		for (const name of [kind, `${kind} output`]) {
+			const file = await output.get(name).then(tg.File.expect);
+			const manifest = await wrap.Manifest.read(file);
+			tg.assert(
+				manifest?.executable.kind === (kind === "plain" ? undefined : kind),
+				`unexpected manifest for the stripped ${name}`,
+			);
+			if (manifest !== undefined) {
+				const dependencies = new Set(
+					(await file.dependencyObjects).map((object) => object.id),
+				);
+				for (const dependency of manifestDependencies(manifest)) {
+					tg.assert(
+						dependencies.has(dependency.id),
+						`the stripped ${name} is missing the dependency ${dependency.id}`,
+					);
+				}
+			}
+			await std.assert.stdoutIncludes(file, "strip output");
+		}
+	}
+	return true;
 }
 
 /** Strip preserves target positions, duplicate occurrences, and real executable behavior. */
