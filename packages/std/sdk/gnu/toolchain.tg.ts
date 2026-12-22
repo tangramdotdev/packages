@@ -215,6 +215,7 @@ export async function canadianCross(arg?: CanadianCrossArg) {
 					manifest === undefined
 						? file
 						: std.wrap(file, {
+								build: host,
 								buildToolchain,
 								host,
 								libraryPaths: [{ path: libDir, preserve: true }],
@@ -239,6 +240,7 @@ export async function canadianCross(arg?: CanadianCrossArg) {
 			continue;
 		}
 		programs[`bin/${name}`] = std.wrap(file, {
+			build: host,
 			buildToolchain,
 			host,
 			libraryPaths,

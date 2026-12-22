@@ -49,6 +49,7 @@ export function source(version?: GlibcVersion) {
 export type Arg = {
 	build?: string | null;
 	env?: std.env.Arg | null;
+	glibcVersion?: GlibcVersion;
 	host?: string | null;
 	sdk?: std.sdk.Arg | null;
 	source?: tg.Directory | null;
@@ -59,13 +60,16 @@ export async function build(arg: tg.Unresolved<Arg>) {
 	const {
 		build: build_,
 		env: env_,
+		glibcVersion,
 		host: host_,
 		linuxHeaders,
 		sdk,
 		source: source_,
 	} = await tg.resolve(arg);
-	const incomingHost = host_ ?? std.triple.host();
-	const { host, version } = splitVersionFromHost(incomingHost);
+
+	// Keep the compiler's target triple intact for configure and the sysroot.
+	const host = host_ ?? std.triple.host();
+	const version = glibcVersion ?? versionFromHost(host);
 	const build = build_ ?? host;
 
 	const additionalFlags = [];
@@ -240,23 +244,13 @@ export function interpreterName(triple: string) {
 	return `ld-linux-${soArch}.so.${soVersion}`;
 }
 
-function splitVersionFromHost(host: string): {
-	host: string;
-	version: GlibcVersion;
-} {
-	const environmentVersion = std.triple.environmentVersion(host);
-	if (environmentVersion) {
-		tg.assert(
-			AllGlibcVersions.includes(environmentVersion),
-			`Unsupported glibc version ${environmentVersion}`,
-		);
-		return {
-			host: std.triple.stripVersions(host),
-			version: environmentVersion as GlibcVersion,
-		};
-	} else {
-		return { host, version: defaultGlibcVersion };
-	}
+function versionFromHost(host: string): GlibcVersion {
+	const version = std.triple.environmentVersion(host) ?? defaultGlibcVersion;
+	tg.assert(
+		AllGlibcVersions.includes(version),
+		`Unsupported glibc version ${version}`,
+	);
+	return version as GlibcVersion;
 }
 
 const checksums: Map<GlibcVersion, tg.Checksum> = new Map([

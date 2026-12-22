@@ -224,16 +224,19 @@ export namespace sdk {
 					pkgConfig: false,
 					python: true,
 				});
+
+				// Keep the existing compiler's target prefix when selecting the deployment libc.
+				const deploymentTarget = std.triple.stripVersions(target);
+
 				// Include the Linux headers, so that code compiled against the deployment libc finds every system header in the sysroot.
 				const sysroot = await libc
 					.constructSysroot({
 						build: host,
 						env,
-						host: std.triple.create(target, {
-							environmentVersion: arg.glibcVersion,
-						}),
+						glibcVersion: arg.glibcVersion,
+						host: deploymentTarget,
 					})
-					.then((directory) => directory.get(std.triple.stripVersions(target)))
+					.then((directory) => directory.get(deploymentTarget))
 					.then(tg.Directory.expect);
 				args.push(await tg`--sysroot=${sysroot}`);
 				compileArgs.push(await tg`--sysroot=${sysroot}`);
@@ -1188,7 +1191,10 @@ export namespace sdk {
 				.host(std.triple.archAndOs(expectedHost))
 				.then(tg.File.expect);
 			const outputText = (await testOutput.text).trim();
-			tg.assert(outputText === expectedOutput);
+			tg.assert(
+				outputText === expectedOutput,
+				`the ${title} program printed "${outputText}" instead of "${expectedOutput}"`,
+			);
 		}
 		return true;
 	}
@@ -1330,6 +1336,10 @@ export namespace sdk {
 				];
 				if (flavor === "gnu" && std.triple.os(target) === "linux") {
 					programs.push(testFortranParameters);
+				}
+				const version = std.triple.environmentVersion(target);
+				if (std.triple.environment(target) === "gnu" && version) {
+					programs.push(testGlibcVersionParameters(version));
 				}
 				const passthrough = proxiedLinker
 					? await std.env.compose(env, { TANGRAM_LINKER_PASSTHROUGH: true })
@@ -1523,6 +1533,25 @@ const testCParameters: ProxyTestParameters = {
 		}`,
 	title: "c-hello",
 };
+
+function testGlibcVersionParameters(version: string): ProxyTestParameters {
+	const [major, minor] = version.split(".");
+	return {
+		expectedOutput: version,
+		lang: "c",
+		testProgram: tg.file(`
+			#include <gnu/libc-version.h>
+			#include <stdio.h>
+
+			_Static_assert(__GLIBC__ == ${major} && __GLIBC_MINOR__ == ${minor}, "expected glibc ${version} headers");
+
+			int main(void) {
+				puts(gnu_get_libc_version());
+				return 0;
+			}`),
+		title: "glibc-version",
+	};
+}
 
 const testCxxParameters: ProxyTestParameters = {
 	expectedOutput: `new Tangram().send("Hello!")`,

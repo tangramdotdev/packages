@@ -174,8 +174,8 @@ export async function testDarwin() {
 	return true;
 }
 
-/* Ensure the passed triples are what we expect, musl on linux and standard for macOS. */
-function standardizeTriple(triple: string): string {
+/** Select the same target for the C wrapper and the Rust workspace. */
+export function standardizeTriple(triple: string): string {
 	const components = std.triple.components(triple);
 	const os = components.os;
 
@@ -185,14 +185,28 @@ function standardizeTriple(triple: string): string {
 			vendor: "apple",
 		});
 	} else if (os === "linux") {
+		// Use the unversioned musl target even when the SDK requests a specific glibc version.
 		return std.triple.create({
-			...components,
-			vendor: "unknown",
+			arch: components.arch,
 			environment: "musl",
+			os,
+			vendor: "unknown",
 		});
 	} else {
 		return tg.unreachable();
 	}
+}
+
+export function testVersionedGlibcTarget() {
+	for (const arch of ["aarch64", "x86_64"]) {
+		const target = `${arch}-unknown-linux-gnu2.37`;
+		tg.assert(
+			standardizeTriple(target) === `${arch}-unknown-linux-musl`,
+			`the wrapper for ${target} must use the unversioned musl target`,
+		);
+	}
+
+	return true;
 }
 
 export async function workspace(arg?: WorkspaceArg) {
