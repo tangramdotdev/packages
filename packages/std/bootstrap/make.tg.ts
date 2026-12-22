@@ -47,12 +47,12 @@ export async function build(...args: tg.Args<Arg>) {
 		install,
 	};
 
-	let envArgs: tg.Args<std.env.Arg> = [sdk(host)];
-	if (std.triple.os(host) === "linux") {
-		// Link a static executable, because the bootstrap utils cannot preserve the xattrs that record a wrapper's dependencies.
-		envArgs.push({ CC: "cc -static", TANGRAM_LINKER_PASSTHROUGH: true });
-	}
-	const env = std.env.compose(...envArgs);
+	// The bootstrap install drops the extended attributes that record a wrapper's dependencies.
+	// Link make directly against the system libraries on macOS and statically on Linux.
+	const env = std.env.compose(sdk(host), {
+		...(std.triple.os(host) === "linux" ? { CC: "cc -static" } : {}),
+		TANGRAM_LINKER_PASSTHROUGH: true,
+	});
 
 	const output = await autotoolsInternal({
 		sdk: "none",
@@ -71,17 +71,25 @@ export default build;
 
 export async function test() {
 	const output = await build();
+	const executable = await output.get("bin/make").then(tg.File.expect);
 
-	// On Linux, run it in a sandbox that receives nothing else, so that it must not depend on anything that the install did not record. On other hosts, the bootstrap install drops the xattrs that record wrapper dependencies, so only check that it builds.
-	if (std.triple.os(std.triple.host()) === "linux") {
-		const version = await std
-			.build(std.shBootstrap`${output}/bin/make --version > ${tg.output}`)
-			.then(tg.File.expect);
-		tg.assert(
-			(await version.text).startsWith(`GNU Make ${metadata.version}`),
-			"expected the bootstrap make to run",
-		);
-	}
+	// A wrapper with missing dependency metadata can still run if its executable is already in the store.
+	tg.assert(
+		(await std.wrap.Manifest.read(executable)) === undefined,
+		"expected the bootstrap make executable to be unwrapped",
+	);
+	tg.assert(
+		Object.keys(await executable.dependencies).length === 0,
+		"expected the bootstrap make executable to have no artifact dependencies",
+	);
+
+	const version = await std
+		.build(std.shBootstrap`${executable} --version > ${tg.output}`)
+		.then(tg.File.expect);
+	tg.assert(
+		(await version.text).startsWith(`GNU Make ${metadata.version}`),
+		"expected the bootstrap make to run",
+	);
 
 	return output;
 }
