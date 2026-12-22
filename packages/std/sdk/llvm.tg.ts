@@ -100,18 +100,7 @@ export async function toolchain(...args: tg.Args<LLVMArg>) {
 			const toolchain = bootstrap.toolchain(host);
 			const lld = buildLld({ host });
 			const sysroot = getLinuxSysroot(target);
-			const tools = [
-				"ar",
-				"cc",
-				"c++",
-				"clang",
-				"clang++",
-				"ld",
-				"ld.lld",
-				"nm",
-				"ranlib",
-				"strip",
-			];
+			const tools = ["ar", "ld", "ld.lld", "nm", "ranlib", "strip"];
 			const aliases = Object.fromEntries(
 				tools.map((name) => [
 					`${target}-${name}`,
@@ -121,6 +110,7 @@ export async function toolchain(...args: tg.Args<LLVMArg>) {
 			return await tg.directory(toolchain, lld, {
 				bin: aliases,
 				[`${target}/sysroot`]: sysroot,
+				...linuxCrossDrivers(host, target),
 			});
 		} else {
 			return tg.unimplemented(`unrecognized target OS: ${targetOs}`);
@@ -306,6 +296,11 @@ export async function toolchain(...args: tg.Args<LLVMArg>) {
 
 	if (target !== host) {
 		llvmArtifact = await addCrossTarget(llvmArtifact, host, target);
+	} else {
+		// Clang looks for the default linker beside the driver before searching PATH.
+		llvmArtifact = await tg.directory(llvmArtifact, {
+			"bin/ld": tg.symlink("ld.lld"),
+		});
 	}
 
 	return llvmArtifact;
@@ -330,10 +325,32 @@ function driverShim(driver: string, args?: string, preamble?: string) {
 	return tg.file(script, { executable: true });
 }
 
-/** Add a target sysroot and the prefixed drivers that select it.
- *
- * This clang is configured with `CLANG_DEFAULT_RTLIB=compiler-rt` and `CLANG_DEFAULT_CXX_STDLIB=libc++`, but those runtimes are only built for the host. The prebuilt target sysroots ship libgcc and libstdc++ instead, so the cross drivers ask for those explicitly.
- */
+/** Bind the prefixed drivers to their own Linux sysroot and its GNU runtimes, even when several SDKs share PATH. */
+function linuxCrossDrivers(host: string, target: string) {
+	const darwin = std.triple.os(host) === "darwin";
+
+	// Clang accepts the link-only runtime flags in a configuration file even when compiling with -Werror -c.
+	const config = [
+		`--sysroot=<CFGDIR>${darwin ? "/sysroot" : ""}`,
+		"-rtlib=libgcc",
+		"-unwindlib=libgcc",
+		"-stdlib=libstdc++",
+		...(darwin ? ["-fuse-ld=lld"] : []),
+		"",
+	].join("\n");
+	const flags = `-target ${target} --config="\${dir}/../${target}/clang.cfg"`;
+	const preamble = darwin ? "unset SDKROOT" : undefined;
+
+	return {
+		[`${target}/clang.cfg`]: tg.file(config),
+		[`bin/${target}-cc`]: tg.symlink(`${target}-clang`),
+		[`bin/${target}-c++`]: tg.symlink(`${target}-clang++`),
+		[`bin/${target}-clang`]: driverShim("clang", flags, preamble),
+		[`bin/${target}-clang++`]: driverShim("clang++", flags, preamble),
+	};
+}
+
+/** Add a target sysroot and the prefixed drivers that select it. */
 async function addCrossTarget(
 	toolchainDir: tg.Directory,
 	host: string,
@@ -347,28 +364,14 @@ async function addCrossTarget(
 		return tg.unimplemented(`unrecognized cross target OS: ${targetOs}`);
 	}
 
-	// The sysroot lands at `${target}`, matching where the GNU toolchain puts its cross sysroot.
-	const sysroot = await getLinuxSysroot(target);
-	let result = await tg.directory(toolchainDir, { [target]: sysroot });
-
-	const commonFlags = `-target ${target} --sysroot="\${dir}/../${target}" -rtlib=libgcc -unwindlib=libgcc`;
-	const drivers: Record<string, string> = {
-		clang: commonFlags,
-		"clang++": `${commonFlags} --stdlib=libstdc++`,
-	};
-	for (const [driver, flags] of Object.entries(drivers)) {
-		result = await tg.directory(result, {
-			[`bin/${target}-${driver}`]: driverShim(driver, flags),
-		});
-	}
-
-	// The remaining tools are target-agnostic, but the prefixed names are how an SDK advertises which target it serves. The unprefixed `cc` and `c++` go away: a cross SDK gets a linker for its target only, so a native compile through them could not link. The GNU toolchains never define them either.
-	return await tg.directory(result, {
+	// Remove the unprefixed compilers so a cross SDK cannot shadow a native SDK's cc and c++.
+	return await tg.directory(toolchainDir, {
+		[target]: getLinuxSysroot(target),
+		...linuxCrossDrivers(host, target),
 		"bin/cc": null,
 		"bin/c++": null,
-		[`bin/${target}-cc`]: tg.symlink(`${target}-clang`),
-		[`bin/${target}-c++`]: tg.symlink(`${target}-clang++`),
 		[`bin/${target}-ar`]: tg.symlink("llvm-ar"),
+		[`bin/${target}-ld`]: tg.symlink("ld.lld"),
 		[`bin/${target}-ld.lld`]: tg.symlink("ld.lld"),
 		[`bin/${target}-nm`]: tg.symlink("llvm-nm"),
 		[`bin/${target}-objcopy`]: tg.symlink("llvm-objcopy"),
@@ -641,55 +644,31 @@ export async function wrapArgs(arg: WrapArgsArg) {
 	let clangArgs: tg.Args<tg.Template.Arg> = [];
 	let clangxxArgs: tg.Args<tg.Template.Arg> = [];
 	let env = {};
-	if (std.triple.os(host) === "darwin") {
-		const targetOs = std.triple.os(target);
-		if (targetOs === "darwin") {
-			// If the target is darwin, use the macOS SDK for the SDKROOT.
-			env = {
-				MACOSX_DEPLOYMENT_TARGET: tg.Mutation.setIfUnset(
-					std.sdk.macOsDeploymentTarget,
-				),
-				SDKROOT: tg.Mutation.setIfUnset(
-					tg`${bootstrap.macOsSdk(undefined, host)}/MacOSX.sdk`,
-				),
-			};
-		} else if (targetOs === "linux") {
-			// If the target is linux, unset any existing SDKROOT and instead use the Linux sysroot.
-			env = {
-				SDKROOT: tg.Mutation.unset(),
-			};
-			const targetSysroot = getLinuxSysroot(target);
-			clangArgs.push(
-				"-target",
-				target,
-				tg`--sysroot=${targetSysroot}`,
-				"-rtlib=libgcc",
-				"-unwindlib=libgcc",
-			);
-		} else {
-			return tg.unimplemented(`unrecognized target OS: ${targetOs}`);
+	if (std.triple.os(target) === "linux") {
+		// A wrapped shim has no siblings, so let it find its own driver and sysroot before other SDKs on PATH.
+		env = { PATH: tg.Mutation.prefix(tg`${toolchainDir}/bin`, ":") };
+		if (host === target) {
+			// Let clang++ link libc++ and keep the link-only unwinder flag out of compile-only diagnostics.
+			const config = tg.file("-unwindlib=libunwind\n");
+			clangArgs = ["-rtlib=compiler-rt", tg`--sysroot=${toolchainDir}`];
+			clangxxArgs = [...clangArgs, "--stdlib=libc++", tg`--config=${config}`];
 		}
-		clangxxArgs = [...clangArgs];
-	} else if (host !== target) {
-		// The `${target}-` drivers already carry the target, its sysroot, and the runtime flags that go with it.
-	} else {
-		// Define common flags.
-		const commonFlags = ["-rtlib=compiler-rt", tg`--sysroot=${toolchainDir}`];
-
-		// Set C flags.
-		clangArgs = clangArgs.concat(commonFlags);
-
-		// Set C++ flags.
-		const cxxFlags = ["--stdlib=libc++", "-lc++", "-unwindlib=libunwind"];
-		clangxxArgs = clangxxArgs.concat(commonFlags, cxxFlags);
+	} else if (std.triple.os(host) === "darwin") {
+		env = {
+			MACOSX_DEPLOYMENT_TARGET: tg.Mutation.setIfUnset(
+				std.sdk.macOsDeploymentTarget,
+			),
+			SDKROOT: tg.Mutation.setIfUnset(
+				tg`${bootstrap.macOsSdk(undefined, host)}/MacOSX.sdk`,
+			),
+		};
 	}
 
 	return { clangArgs, clangxxArgs, env };
 }
 
-export async function getLinuxSysroot(target: string): Promise<tg.Directory> {
-	const url = `https://github.com/tangramdotdev/bootstrap/releases/download/v2024.10.03/${target}-sysroot.tar.zst`;
-
+/** Check that a prebuilt Linux sysroot exists without downloading it. */
+export function linuxSysrootChecksum(target: string): tg.Checksum {
 	const checksums: Record<string, tg.Checksum> = {
 		"aarch64-unknown-linux-gnu":
 			"sha256:36d4a5a5b7e7e742c17a1c42fcb12814a20e365b8d51074f0d0d447ac9a8a0e4",
@@ -701,7 +680,17 @@ export async function getLinuxSysroot(target: string): Promise<tg.Directory> {
 			"sha256:63672e1874978c823939b9ecd9050d878abd068f52a6ecf5a5c7d0ed46be0006",
 	};
 	const checksum = checksums[target];
-	tg.assert(checksum);
+	if (!checksum) {
+		throw new Error(
+			`There is no prebuilt Linux sysroot for the LLVM target ${target}.`,
+		);
+	}
+	return checksum;
+}
+
+export async function getLinuxSysroot(target: string): Promise<tg.Directory> {
+	const url = `https://github.com/tangramdotdev/bootstrap/releases/download/v2024.10.03/${target}-sysroot.tar.zst`;
+	const checksum = linuxSysrootChecksum(target);
 	// Use the builtin extractor to reject case-conflicting headers on case-insensitive filesystems.
 	return await tg
 		.download(url, checksum, { mode: "extract" })

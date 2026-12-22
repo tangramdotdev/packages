@@ -193,7 +193,7 @@ export namespace wrap {
 	export type Arg = string | tg.Template | tg.File | tg.Symlink | ArgObject;
 
 	export type ArgObject = {
-		/** Command line arguments to bind to the wrapper. If the executable is wrapped, they will be merged. */
+		/** Arguments follow those of an existing wrapper unless explicitly prepended with `tg.Mutation.prepend`. */
 		args?: Array<tg.Template.Arg> | null;
 
 		/** The machine to build the wrapper on. */
@@ -339,6 +339,7 @@ export namespace wrap {
 		references: ManifestReferences,
 		...args: tg.Args<wrap.Arg>
 	): Promise<wrap.ArgObject> {
+		let prepended = 0;
 		let {
 			args: args_ = [],
 			build: build_,
@@ -364,6 +365,18 @@ export namespace wrap {
 						executable: arg,
 					};
 				} else if (isArgObject(arg)) {
+					// Track where to insert the inherited arguments once we have read the manifest.
+					const mutation =
+						arg.args instanceof tg.Mutation ? arg.args.inner : undefined;
+					if (mutation?.kind === "prepend") {
+						prepended += mutation.values.length;
+					} else if (
+						arg.args === null ||
+						mutation?.kind === "set" ||
+						mutation?.kind === "unset"
+					) {
+						prepended = 0;
+					}
 					return { ...arg };
 				} else {
 					return tg.unreachable(`Unsupported argument: ${arg}`);
@@ -512,7 +525,7 @@ export namespace wrap {
 					templateFromManifestTemplate(arg, references),
 				),
 			);
-			args_ = mergeWrapArgs(args_ ?? [], existingArgs);
+			args_ = (args_ ?? []).toSpliced(prepended, 0, ...existingArgs);
 		}
 
 		const env = await std.env.compose(...envs, env_);
@@ -1469,13 +1482,6 @@ function existingManifestForWrap(
 	existingManifest: wrap.Manifest | undefined,
 ): wrap.Manifest | undefined {
 	return merge ? existingManifest : undefined;
-}
-
-function mergeWrapArgs(
-	newArgs: Array<tg.Template.Arg>,
-	existingArgs: Array<tg.Template.Arg>,
-): Array<tg.Template.Arg> {
-	return existingArgs.concat(newArgs);
 }
 
 async function needsCodesign(file: tg.File): Promise<boolean> {
@@ -3901,12 +3907,41 @@ export async function testMergeFalseDoesNotReuseManifest() {
 }
 
 export async function testMergedWrapperArgumentOrder() {
-	const args = mergeWrapArgs(["new"], ["existing"]);
-
-	tg.assert(
-		args[0] === "existing" && args[1] === "new",
-		"expected existing bound arguments to precede newly bound arguments",
+	const executable = await tg.file("executable", { executable: true });
+	const inner = await wrap(executable, {
+		args: ["existing"],
+		interpreter: null,
+	});
+	const check = async (expected: string, ...args: tg.Args<wrap.Arg>) => {
+		const merged = await wrap.arg(inner, ...args);
+		const actual = (
+			await tg.Template.join(" ", ...(merged.args ?? []))
+		).components.join("");
+		tg.assert(
+			actual === expected,
+			`expected the arguments "${expected}", got "${actual}"`,
+		);
+	};
+	const prepend = (...args: string[]) => ({
+		args: tg.Mutation.prepend<string[]>(args),
+	});
+	const append = { args: ["new"] };
+	await check("existing new", append);
+	await check(
+		"first second third existing new",
+		append,
+		prepend("second", "third"),
+		prepend("first"),
 	);
+	const discard = prepend("discard");
+	await check("existing new", discard, { args: null }, append);
+	await check(
+		"existing new",
+		discard,
+		{ args: tg.Mutation.unset<string[]>() },
+		append,
+	);
+	await check("existing new", discard, { args: tg.Mutation.set(["new"]) });
 
 	return true;
 }
