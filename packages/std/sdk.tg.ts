@@ -101,6 +101,18 @@ export async function sdkInner(...args: tg.Args<sdk.ResolvedArg>) {
 	} else if (toolchain_ === "llvm") {
 		let arg: llvm.LLVMArg = { host, target };
 		toolchain = await tg.build(llvm.toolchain, arg).named("llvm toolchain");
+
+		// Clang searches beside the driver before PATH, so only supply the default linker name when the proxy is disabled.
+		if (
+			!proxyLinker &&
+			hostOs === "linux" &&
+			std.triple.os(target) === "linux"
+		) {
+			const prefix = host === target ? "" : `${target}-`;
+			toolchain = await tg.directory(toolchain, {
+				[`bin/${prefix}ld`]: tg.symlink("ld.lld"),
+			});
+		}
 	} else {
 		toolchain = toolchain_;
 	}
