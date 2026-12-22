@@ -3,10 +3,37 @@ use {
 	proxy::options,
 	std::{
 		ffi::{OsStr, OsString},
+		io::Read as _,
+		os::unix::ffi::OsStrExt as _,
 		path::{Path, PathBuf},
 	},
 	tangram_client::prelude::*,
 };
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug)]
+struct Options {
+	/// The original arguments excluding owned controls.
+	command_args: Vec<OsString>,
+	/// The output argument and its operand, if present.
+	output: Option<Output>,
+	/// Whether to skip wrapper rewriting.
+	passthrough: bool,
+	/// The actual strip executable.
+	strip_program: PathBuf,
+	/// The library path required by strip at runtime.
+	strip_runtime_library_path: Option<String>,
+	/// Target occurrence indices in the filtered argument vector.
+	strip_targets: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct Output {
+	args: std::ops::Range<usize>,
+	path: PathBuf,
+}
 
 fn main() {
 	// Setup tracing.
@@ -40,6 +67,11 @@ fn main_inner() -> tg::Result<()> {
 		tracing::info!("passing through, running strip with unmodified arguments");
 		run_strip(&options.strip_program, &options.command_args)?;
 		return Ok(());
+	}
+
+	// Reject an ambiguous destination before rewriting any inputs.
+	if options.output.is_some() && options.strip_targets.len() != 1 {
+		return Err(tg::error!("strip requires a single input with -o"));
 	}
 
 	// Process each occurrence in order so repeated paths see the updated wrapper.
@@ -90,53 +122,34 @@ async fn run_proxy(
 	target_path: &Path,
 	manifest: Manifest,
 ) -> tg::Result<()> {
-	// Handle the executable based on its type.
-	match &manifest.executable {
-		manifest::Executable::Path(_) => {
-			common::rewrite::wrapper(target_path, manifest, |executable| {
-				// Call strip with the correct arguments on the executable.
-				let args = options.wrapper_args(target_index, executable);
-				run_strip(&options.strip_program, &args)?;
-				#[cfg(feature = "tracing")]
-				tracing::info!(?executable, "strip succeeded");
-				Ok(())
-			})
-			.await?;
-		},
-		manifest::Executable::Address(_address) => {
-			#[cfg(feature = "tracing")]
-			tracing::info!(
-				?target_path,
-				"found address executable (embedded wrapper), skipping strip to preserve manifest"
-			);
-		},
-		manifest::Executable::Content(_) => {
-			#[cfg(feature = "tracing")]
-			tracing::warn!(
-				"found a content executable. passing through, but this is probably an error and likely to fail"
-			);
+	// Stage the result beside the destination so a failed strip preserves both files.
+	let temp = options.output.as_ref().map(Output::stage).transpose()?;
+	let destination = temp.as_deref();
+	let run = |input: &Path, output: Option<&Path>| {
+		let mut args = options.wrapper_args(target_index, input);
+		if let Some(output) = output {
+			args.splice(..0, [OsString::from("-o"), output.into()]);
+		}
+		run_strip(&options.strip_program, &args)
+	};
 
-			// If the executable is content, pass through the arguments to strip unchanged.
-			let args = options.wrapper_args(target_index, target_path);
-			run_strip(&options.strip_program, &args)?;
+	// Strip an embedded executable directly or edit the private copy of a separate executable in place.
+	match manifest.executable {
+		manifest::Executable::Address(_) | manifest::Executable::Content(_) => {
+			common::rewrite::file(target_path, destination, run).await?;
+		},
+		manifest::Executable::Path(_) => {
+			common::rewrite::wrapper(target_path, destination, manifest, |input| run(input, None))
+				.await?;
 		},
 	}
 
-	Ok(())
-}
+	if let (Some(temp), Some(output)) = (temp, &options.output) {
+		temp.persist(&output.path)
+			.map_err(|error| tg::error!(!error, "failed to install the stripped output"))?;
+	}
 
-#[derive(Debug)]
-struct Options {
-	/// The original arguments excluding owned controls.
-	command_args: Vec<OsString>,
-	/// Whether to skip wrapper rewriting.
-	passthrough: bool,
-	/// The actual strip executable.
-	strip_program: PathBuf,
-	/// The library path required by strip at runtime.
-	strip_runtime_library_path: Option<String>,
-	/// Target occurrence indices in the filtered argument vector.
-	strip_targets: Vec<usize>,
+	Ok(())
 }
 
 impl Options {
@@ -145,7 +158,7 @@ impl Options {
 	}
 
 	fn parse_with_args(
-		args: impl Iterator<Item = OsString>,
+		mut args: impl Iterator<Item = OsString>,
 		mut lookup: impl FnMut(&str) -> Option<OsString>,
 	) -> tg::Result<Self> {
 		let strip_program = lookup("TANGRAM_STRIP_COMMAND_PATH")
@@ -160,8 +173,9 @@ impl Options {
 			.unwrap_or(false);
 		let mut ended = false;
 		let mut command_args = Vec::new();
+		let mut output = None;
 		let mut strip_targets = Vec::new();
-		for arg in args {
+		while let Some(arg) = args.next() {
 			if !ended
 				&& let Some((source, value)) = options::split(&arg)
 				&& options::name(source) == Some("strip-passthrough")
@@ -171,12 +185,39 @@ impl Options {
 			}
 			if ended || !arg.as_encoded_bytes().starts_with(b"-") {
 				strip_targets.push(command_args.len());
+			} else if let Some(value) = arg.as_bytes().strip_prefix(b"-o") {
+				let start = command_args.len();
+				let path = if value.is_empty() {
+					command_args.push(arg);
+					let Some(path) = args.next() else {
+						return Err(tg::error!("missing the strip output path after -o"));
+					};
+					command_args.push(path.clone());
+					PathBuf::from(path)
+				} else {
+					let path = PathBuf::from(OsStr::from_bytes(value));
+					command_args.push(arg);
+					path
+				};
+				if output.is_some() {
+					return Err(tg::error!("strip accepts only one output path"));
+				}
+				output = Some(Output {
+					args: start..command_args.len(),
+					path,
+				});
+				continue;
+			} else if takes_operand(&arg) {
+				command_args.push(arg);
+				command_args.extend(args.next());
+				continue;
 			}
-			ended |= arg == "--";
+			ended |= arg == "--" || (cfg!(target_os = "macos") && arg == "-");
 			command_args.push(arg);
 		}
 		let options = Self {
 			command_args,
+			output,
 			passthrough,
 			strip_program,
 			strip_runtime_library_path,
@@ -192,7 +233,12 @@ impl Options {
 			.filter_map(|(index, arg)| {
 				if index == target_index {
 					Some(executable.as_os_str().to_owned())
-				} else if self.strip_targets.binary_search(&index).is_ok() {
+				} else if self.strip_targets.binary_search(&index).is_ok()
+					|| self
+						.output
+						.as_ref()
+						.is_some_and(|output| output.args.contains(&index))
+				{
 					None
 				} else {
 					Some(arg.clone())
@@ -202,7 +248,54 @@ impl Options {
 	}
 }
 
+impl Output {
+	fn stage(&self) -> tg::Result<tempfile::TempPath> {
+		let parent = self
+			.path
+			.parent()
+			.ok_or_else(|| tg::error!("invalid strip output path"))?;
+		let file = tempfile::NamedTempFile::new_in(parent)
+			.map_err(|error| tg::error!(!error, "failed to stage the strip output"))?;
+		Ok(file.into_temp_path())
+	}
+}
+
+fn takes_operand(arg: &OsStr) -> bool {
+	matches!(
+		arg.as_bytes(),
+		b"-F"
+			| b"-I"
+			| b"-K"
+			| b"-N"
+			| b"-O"
+			| b"-R"
+			| b"-arch"
+			| b"--extract-section"
+			| b"--input-target"
+			| b"--keep-section"
+			| b"--keep-symbol"
+			| b"--output-target"
+			| b"--plugin"
+			| b"--remove-relocations"
+			| b"--remove-section"
+			| b"--strip-symbol"
+			| b"--target"
+	) || (cfg!(target_os = "macos") && arg == "-s")
+}
+
 fn read_manifest(path: &Path) -> tg::Result<Option<Manifest>> {
+	// Let strip diagnose missing inputs and handle archives and other non-wrapper formats itself.
+	let mut magic = [0; 4];
+	if !path.is_file()
+		|| std::fs::File::open(path)
+			.and_then(|mut file| file.read_exact(&mut magic))
+			.is_err()
+		|| !matches!(
+			&magic,
+			b"\x7fELF" | b"\xcf\xfa\xed\xfe" | b"\xca\xfe\xba\xbe"
+		) {
+		return Ok(None);
+	}
 	Manifest::read_from_path(path).map_err(|error| {
 		tg::error!(
 			source = error,
@@ -251,6 +344,3 @@ fn set_runtime_library_path(path: &str) -> Option<String> {
 
 	current_value
 }
-
-#[cfg(test)]
-mod tests;

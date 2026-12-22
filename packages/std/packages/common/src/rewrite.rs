@@ -9,10 +9,11 @@ use {
 	tangram_client::prelude::*,
 };
 
-/// Run a tool on a copy of a wrapper's executable, then replace the wrapper with one that wraps the tool's output. A symlink that names the wrapper is kept, and its target is replaced.
+/// Run a tool on a copy of the executable and write the rebuilt wrapper to the destination or back to the resolved input.
 #[allow(clippy::too_many_lines)]
 pub async fn wrapper(
 	path: &Path,
+	destination: Option<&Path>,
 	mut manifest: Manifest,
 	run: impl FnOnce(&Path) -> tg::Result<()>,
 ) -> tg::Result<()> {
@@ -164,9 +165,9 @@ pub async fn wrapper(
 		tracing::info!(?new_wrapper_id, "wrote new wrapper");
 	}
 
-	// Replace the wrapper.
+	// Install the rebuilt wrapper.
 	replace(
-		path,
+		destination.unwrap_or(path),
 		new_wrapper.into(),
 		original_metadata.permissions(),
 		modified,
@@ -176,16 +177,21 @@ pub async fn wrapper(
 	Ok(())
 }
 
-/// Run a tool that rewrites a file in place, then restore the dependencies that the rewrite discarded. The tool receives the resolved path, so a symlink that names the file is kept, and its target is rewritten.
-pub async fn file(path: &Path, run: impl FnOnce(&Path) -> tg::Result<()>) -> tg::Result<()> {
+/// Run a tool on the resolved input and restore its dependencies on the tool's output.
+pub async fn file(
+	path: &Path,
+	destination: Option<&Path>,
+	run: impl FnOnce(&Path, Option<&Path>) -> tg::Result<()>,
+) -> tg::Result<()> {
 	// Resolve the file's path.
 	let path = resolve(path)?;
 	let path = path.as_path();
 
-	// Run the tool directly if the file has no dependencies.
-	let dependencies = tg::file::xattrs::read_dependencies(path)?;
-	if dependencies.is_none_or(|dependencies| dependencies.is_empty()) {
-		return run(path);
+	// In-place edits of files without dependencies need no further processing.
+	if destination.is_none()
+		&& tg::file::xattrs::read_dependencies(path)?.is_none_or(|deps| deps.is_empty())
+	{
+		return run(path, None);
 	}
 
 	// Check in the original file to recover its authorized dependencies.
@@ -199,9 +205,10 @@ pub async fn file(path: &Path, run: impl FnOnce(&Path) -> tg::Result<()>) -> tg:
 	tracing::info!(?path, ?dependencies, "recovered the file dependencies");
 
 	// Run the tool.
-	run(path)?;
+	run(path, destination)?;
 
 	// Check in the output and rebuild it with the original dependencies.
+	let path = destination.unwrap_or(path);
 	let modified = std::fs::metadata(path)
 		.and_then(|metadata| metadata.modified())
 		.map_err(|error| tg::error!(!error, "failed to read the tool output modification time"))?;

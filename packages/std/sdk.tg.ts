@@ -1511,6 +1511,44 @@ export async function testExplicitGlibcVersion() {
 	return env;
 }
 
+/** The unprefixed strip proxy must preserve the architecture and wrapper of a cross-compiled executable. */
+export async function testCrossStripOutput() {
+	const host = std.triple.host();
+	if (std.triple.os(host) !== "linux") {
+		console.log("skipped sdk.tg.ts#testCrossStripOutput: requires Linux");
+		return null;
+	}
+	const arch = std.triple.arch(host) === "aarch64" ? "x86_64" : "aarch64";
+	const target = sdk.canonicalTriple(`${arch}-linux`);
+	for (const toolchain of ["gnu", "llvm"] as const) {
+		const directory = await sdk({ target, toolchain });
+		const output = await std
+			.build(std.shBootstrap`
+			set -e
+			mkdir ${tg.output}
+			cd ${tg.output}
+			echo 'int main(void) { return 0; }' | ${target}-cc -g -xc - -o original
+			strip -o stripped original
+			if cmp -s original stripped; then
+				echo "strip left the ${toolchain} executable unchanged" >&2
+				exit 1
+			fi
+		`)
+			.env(directory, std.bootstrap.sdk.prepareBootstrapUtils())
+			.then(tg.Directory.expect);
+		for (const name of ["original", "stripped"]) {
+			const file = tg.File.expect(await output.get(name));
+			const metadata = await std.file.executableMetadata(file);
+			tg.assert(metadata.format === "elf" && metadata.arch === arch);
+			tg.assert(
+				await std.wrap.Manifest.read(file),
+				`the ${name} ${toolchain} executable lost its wrapper`,
+			);
+		}
+	}
+	return true;
+}
+
 export async function testLLVMMusl() {
 	const host = std.triple.host();
 	if (std.triple.os(host) !== "linux") {
