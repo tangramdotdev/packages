@@ -1068,7 +1068,10 @@ export namespace sdk {
 		tg.assert(expectedTarget);
 
 		// Determine compiler target prefix, if any. A toolchain that does not advertise a prefixed driver for this target gets a -target flag instead.
-		const isCross = expectedHost !== expectedTarget;
+		const isCross = isCrossCompilation(
+			canonicalTriple(expectedHost),
+			canonicalTriple(expectedTarget),
+		);
 		const hasPrefixedCc =
 			isCross &&
 			(await std.env.provides({
@@ -1177,7 +1180,7 @@ export namespace sdk {
 			);
 		}
 
-		// If we are not cross-compiling, assert we can execute the program and recieve the expected result, without providing the SDK env at runtime.
+		// Run native wrapped executables without the SDK environment.
 		if (!isCross && proxiedLinker) {
 			const testOutput = await std
 				.build(std.shBootstrap`${compiledProgram} > ${tg.output}`)
@@ -1245,17 +1248,16 @@ export namespace sdk {
 		);
 	}
 
-	/** Assert the given env provides everything it should for a particuar arg. */
+	/** Check that the SDK provides the requested target and can compile for every advertised target. */
 	export async function assertValid(
 		toolchainDir: tg.Directory,
 		arg: sdk.ArgObject,
 	) {
-		const expected = await resolveHostAndTarget(arg);
+		const expected = await sdk.arg(arg);
 		const env = await std.env.compose(toolchainDir);
-		// The resolved argument decides whether the linker proxy is in use, since some combinations of host and target always turn it off.
-		const { proxyLinker } = await sdk.arg(arg);
+		const { proxyLinker } = expected;
 
-		// Assert we can determine a host and it matches the expected.
+		// Check the host architecture and operating system.
 		const actualHost = await sdk.determineToolchainHost({
 			env,
 			host: expected.host,
@@ -1273,8 +1275,10 @@ export namespace sdk {
 			actualHostOs === expectedHostOs,
 			`Given env provides an SDK with host os ${actualHostOs} instead of expected ${expectedHostOs}.`,
 		);
+
+		// Only a native compiler reports the host libc with -dumpmachine.
 		const expectedHostEnvironment = std.triple.environment(expected.host);
-		if (expectedHostEnvironment) {
+		if (expected.host === expected.target && expectedHostEnvironment) {
 			const actualHostEnvironment = std.triple.environment(actualHost);
 			tg.assert(
 				actualHostEnvironment === expectedHostEnvironment,
@@ -1282,171 +1286,79 @@ export namespace sdk {
 			);
 		}
 
-		// Assert it can compile and wrap for all requested targets.
-		const allTargets = await sdk.supportedTargets(env);
-		// If there is an un-prefixed CC, add the host to the list.
+		// Include the native compiler even when it has no prefixed alias.
+		const allTargets = new Set(await sdk.supportedTargets(env));
 		const hasNativeCc =
 			(await std.env.tryWhich({ env, name: "cc" })) !== undefined;
 		if (hasNativeCc) {
-			allTargets.push(actualHost);
+			allTargets.add(actualHost);
 		}
+		const requestedTarget = canonicalTriple(expected.target);
+		tg.assert(
+			Array.from(allTargets).some(
+				(target) => canonicalTriple(target) === requestedTarget,
+			),
+			`the SDK does not provide the requested target ${requestedTarget}`,
+		);
+		const flavor = (await std.env.provides({ env, name: "clang" }))
+			? "llvm"
+			: "gnu";
 		await Promise.all(
-			allTargets.map(async (target) => {
-				const flavor = (await std.env.provides({ env, name: "clang" }))
-					? "llvm"
-					: "gnu";
-
-				// Make sure we found this target in the env.
-				if (flavor === "gnu") {
-					tg.assert(
-						allTargets.some(
-							(t) =>
-								std.triple.arch(t) === std.triple.arch(target) &&
-								std.triple.os(t) === std.triple.os(target),
-						),
-					);
-				}
-
+			Array.from(allTargets, async (target) => {
 				// The linker proxy only wraps the target selected for this SDK.
 				const proxiedLinker =
-					proxyLinker &&
-					sdk.canonicalTriple(target) === sdk.canonicalTriple(expected.target);
+					proxyLinker && canonicalTriple(target) === requestedTarget;
 
-				// The mold and LLD linkers leave comments in the binary. Check for these if applicable.
-				let linkerFlavor = undefined;
-				if (
-					arg?.linker === "lld" ||
+				// Check the linker signature for the linkers that record it in the executable.
+				let linkerFlavor: ProxyTestArg["linkerFlavor"];
+				if (expected.linker === "mold") {
+					linkerFlavor = "mold";
+				} else if (
+					expected.linker === "lld" ||
 					(actualHostOs === "linux" &&
-						arg?.toolchain === "llvm" &&
-						arg?.linker === undefined)
+						flavor === "llvm" &&
+						expected.linker === undefined)
 				) {
-					linkerFlavor = "LLD" as const;
+					linkerFlavor = "LLD";
 				}
-				if (arg?.linker === "mold") {
-					linkerFlavor = "mold" as const;
-				}
-				const linkerFlavorArg =
-					linkerFlavor !== undefined ? { linkerFlavor } : {};
 
-				// Test C.
-				await assertCompiler({
-					flavor,
-					...linkerFlavorArg,
-					parameters: testCParameters,
-					proxiedLinker,
-					sdkEnv: env,
-					host: expected.host,
-					target,
-				});
-				if (proxiedLinker) {
-					// Test C with linker proxy bypass.
-					await assertCompiler({
+				// Run the same programs through the linker proxy and its passthrough mode.
+				const programs = [
+					testCParameters,
+					testCxxParameters,
+					testCxxAtomicParameters,
+				];
+				if (flavor === "gnu" && std.triple.os(target) === "linux") {
+					programs.push(testFortranParameters);
+				}
+				const passthrough = proxiedLinker
+					? await std.env.compose(env, { TANGRAM_LINKER_PASSTHROUGH: true })
+					: undefined;
+				for (const parameters of programs) {
+					const options: ProxyTestArg = {
 						flavor,
-						...linkerFlavorArg,
-						parameters: testCParameters,
-						proxiedLinker: false,
-						sdkEnv: await std.env.compose(env, {
-							TANGRAM_LINKER_PASSTHROUGH: true,
-						}),
 						host: expected.host,
-						target,
-					});
-				}
-
-				// Test C++.
-				await assertCompiler({
-					flavor,
-					...linkerFlavorArg,
-					parameters: testCxxParameters,
-					proxiedLinker,
-					sdkEnv: env,
-					host: expected.host,
-					target,
-				});
-				if (proxiedLinker) {
-					// Test C++ with linker proxy bypass.
-					await assertCompiler({
-						flavor,
-						...linkerFlavorArg,
-						parameters: testCxxParameters,
-						proxiedLinker: false,
-						sdkEnv: await std.env.compose(env, {
-							TANGRAM_LINKER_PASSTHROUGH: true,
-						}),
-						host: expected.host,
-						target,
-					});
-				}
-
-				// Test C++ atomic header.
-
-				await assertCompiler({
-					flavor,
-
-					...linkerFlavorArg,
-
-					parameters: testCxxAtomicParameters,
-
-					proxiedLinker,
-
-					sdkEnv: env,
-
-					host: expected.host,
-
-					target,
-				});
-
-				if (proxiedLinker) {
-					// Test C++ atomic with linker proxy bypass.
-					await assertCompiler({
-						flavor,
-						...linkerFlavorArg,
-						parameters: testCxxAtomicParameters,
-						proxiedLinker: false,
-						sdkEnv: await std.env.compose(env, {
-							TANGRAM_LINKER_PASSTHROUGH: true,
-						}),
-						host: expected.host,
-						target,
-					});
-				}
-
-				// Test Fortran.
-				if (
-					actualHostOs !== "darwin" &&
-					std.triple.os(target) !== "darwin" &&
-					arg?.toolchain !== "llvm"
-				) {
-					await assertCompiler({
-						flavor,
-						...linkerFlavorArg,
-						parameters: testFortranParameters,
+						...(linkerFlavor !== undefined ? { linkerFlavor } : {}),
+						parameters,
 						proxiedLinker,
 						sdkEnv: env,
-						host: expected.host,
 						target,
-					});
-					if (proxiedLinker) {
-						// Test Fortran with linker proxy bypass.
+					};
+					await assertCompiler(options);
+					if (passthrough !== undefined) {
 						await assertCompiler({
-							flavor,
-							...linkerFlavorArg,
-							parameters: testFortranParameters,
+							...options,
 							proxiedLinker: false,
-							sdkEnv: await std.env.compose(env, {
-								TANGRAM_LINKER_PASSTHROUGH: true,
-							}),
-							host: expected.host,
-							target,
+							sdkEnv: passthrough,
 						});
 					}
 				}
 			}),
 		);
 
-		const hostEnvironment = std.triple.environment(expected.host);
 		const isGlibc =
-			hostEnvironment === undefined || hostEnvironment.includes("gnu");
+			expectedHostEnvironment === undefined ||
+			expectedHostEnvironment === "gnu";
 		if (actualHostOs === "linux" && isGlibc && hasNativeCc && proxyLinker) {
 			await assertIconv(env, expected.host);
 		}
@@ -1911,82 +1823,133 @@ export async function testLinuxToDarwin() {
 }
 
 export async function testAllNativeProxied() {
-	await Promise.all(
-		(await allNativeProxiedArgs()).map(async (arg) => {
-			await sdk.assertValid(await sdk(arg), arg);
-		}),
-	);
-	return true;
+	return assertSdks(await allNativeProxiedArgs());
 }
 
 export async function allNativeProxiedArgs(): Promise<
 	Array<std.sdk.ArgObject>
 > {
-	const detectedHost = std.triple.host();
-	const detectedOs = std.triple.os(detectedHost);
-
-	if (detectedOs === "darwin") {
-		return [{}];
-	}
-
-	const hostGnu = sdk.canonicalTriple(detectedHost);
-
-	return [{}, { toolchain: "llvm" }, { linker: "mold" }];
+	return (await allSdkArgs()).filter(
+		(arg) => arg.target === undefined && arg.proxyLinker !== false,
+	);
 }
 
 export async function allSdkArgs(): Promise<Array<std.sdk.ArgObject>> {
-	const detectedHost = std.triple.host();
-	const detectedOs = std.triple.os(detectedHost);
+	return sdkTestArgs(std.triple.host());
+}
 
-	if (detectedOs === "darwin") {
+function sdkTestArgs(host: string): Array<sdk.ArgObject> {
+	if (std.triple.os(host) === "darwin") {
 		return [{}, { proxyLinker: false }];
 	}
 
-	const hostGnu = sdk.canonicalTriple(detectedHost);
+	const hostGnu = sdk.canonicalTriple(host);
 	const hostMusl = std.triple.create(hostGnu, { environment: "musl" });
-	const detectedHostArch = std.triple.arch(detectedHost);
-	const crossArch = detectedHostArch === "x86_64" ? "aarch64" : "x86_64";
+	const crossArch = std.triple.arch(host) === "x86_64" ? "aarch64" : "x86_64";
 	const crossGnu = std.triple.create(hostGnu, { arch: crossArch });
 	const crossMusl = std.triple.create(crossGnu, { environment: "musl" });
 
-	return [
+	// Test the default linker of each toolchain with and without the proxy.
+	const toolchains: Array<sdk.ArgObject> = [
 		{},
-		{ proxyLinker: false },
 		{ host: hostMusl },
-		{ host: hostMusl, proxyLinker: false },
+		{ host: std.triple.create(hostGnu, { environmentVersion: "2.37" }) },
 		{ host: hostGnu, target: crossGnu },
-		{ host: hostGnu, target: crossGnu, proxyLinker: false },
 		{ host: hostGnu, target: crossMusl },
-		{ host: hostGnu, target: crossMusl, proxyLinker: false },
 		{ host: hostMusl, target: crossMusl },
-		{ host: hostMusl, target: crossMusl, proxyLinker: false },
 		{ host: hostMusl, target: crossGnu },
-		{ host: hostMusl, target: crossGnu, proxyLinker: false },
-		{ host: hostGnu, target: crossGnu, toolchain: "llvm" },
-		{ host: hostGnu, target: crossGnu, toolchain: "llvm", proxyLinker: false },
-		{ linker: "mold" },
-		{ linker: "mold", proxyLinker: false },
 		{ toolchain: "llvm" },
-		{ toolchain: "llvm", proxyLinker: false },
-		{ toolchain: "llvm", linker: "mold" },
-		{ toolchain: "llvm", linker: "mold", proxyLinker: false },
-		{ toolchain: "llvm", linker: "bfd" },
-		{ toolchain: "llvm", linker: "bfd", proxyLinker: false },
+		{ host: hostMusl, toolchain: "llvm" },
+		{ host: hostGnu, target: crossGnu, toolchain: "llvm" },
+	];
+
+	// The proxy selects alternate linkers. Test their unwrapped outputs with TANGRAM_LINKER_PASSTHROUGH in assertValid.
+	return [
+		...toolchains.flatMap((arg) => [arg, { ...arg, proxyLinker: false }]),
+		{ linker: "mold" },
 		{ toolchain: "gnu", linker: "lld" },
-		{ toolchain: "gnu", linker: "lld", proxyLinker: false },
-		{ host: std.triple.create(detectedHost, { environmentVersion: "2.37" }) },
-		{
-			host: std.triple.create(detectedHost, { environmentVersion: "2.37" }),
-			proxyLinker: false,
-		},
+		{ toolchain: "llvm", linker: "mold" },
+		{ toolchain: "llvm", linker: "bfd" },
 	];
 }
 
+/** Validate the matrix on every supported host without building the toolchains. */
+export async function testSdkArgs() {
+	for (const host of std.triple.allHosts) {
+		const args = await Promise.all(
+			sdkTestArgs(host).map((arg) => sdk.arg({ host }, arg)),
+		);
+		const configurations = new Set<string>();
+		for (const arg of args) {
+			const key = JSON.stringify(arg);
+			tg.assert(!configurations.has(key), `duplicate SDK configuration ${key}`);
+			configurations.add(key);
+			tg.assert(
+				arg.linker === undefined || arg.proxyLinker,
+				`the alternate linker requires a proxy in ${key}`,
+			);
+		}
+		if (std.triple.os(host) === "linux") {
+			for (const proxyLinker of [true, false]) {
+				const native = args.filter(
+					(arg) => arg.host === arg.target && arg.proxyLinker === proxyLinker,
+				);
+				tg.assert(
+					native.some(
+						(arg) =>
+							arg.toolchain === "llvm" &&
+							std.triple.environment(arg.host) === "musl",
+					),
+					`the ${host} matrix is missing LLVM with musl and proxyLinker=${proxyLinker}`,
+				);
+				tg.assert(
+					native.some(
+						(arg) =>
+							std.triple.environment(arg.host) === "gnu" &&
+							std.triple.environmentVersion(arg.host) === "2.37",
+					),
+					`the ${host} matrix is missing glibc 2.37 and proxyLinker=${proxyLinker}`,
+				);
+			}
+		}
+	}
+	return true;
+}
+
 export async function testAllSdks() {
-	await Promise.all(
-		(await allSdkArgs()).map(async (arg) => {
-			await sdk.assertValid(await sdk(arg), arg);
-		}),
+	return assertSdks(await allSdkArgs());
+}
+
+async function assertSdks(args: Array<sdk.ArgObject>) {
+	const results = await Promise.allSettled(
+		args.map((arg) =>
+			tg.build(assertSdk, arg).named(`sdk ${JSON.stringify(arg)}`),
+		),
 	);
+	const failures: Array<string> = [];
+	const errors: Array<unknown> = [];
+	for (const [index, result] of results.entries()) {
+		if (result.status === "rejected") {
+			const error = result.reason;
+			const detail =
+				error instanceof tg.Error
+					? ((await error.values).id ?? (await error.message))
+					: String(error);
+			failures.push(`${JSON.stringify(args[index])} (${detail})`);
+			errors.push(error);
+		}
+	}
+	if (failures.length > 0) {
+		throw new AggregateError(
+			errors,
+			`the following SDK configurations failed:\n${failures.join("\n")}`,
+		);
+	}
+	return true;
+}
+
+/** Run a single configuration from the SDK matrix. */
+export async function assertSdk(arg: sdk.ArgObject) {
+	await sdk.assertValid(await sdk(arg), arg);
 	return true;
 }
