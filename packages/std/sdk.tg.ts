@@ -411,174 +411,118 @@ export namespace sdk {
 
 	///////// QUERIES
 
-	type ProvidesToolchainArg = {
-		env: std.env.EnvObject;
-		host?: string | null;
-		target?: string | null;
+	type CompilerInfo = {
+		directory: tg.Directory;
+		flavor: ToolchainFlavor;
+		targetPrefix: string;
 	};
 
-	function requiredCompilerComponents(os: string, flavor: "gnu" | "llvm") {
-		const cc = flavor === "llvm" ? "clang" : "gcc";
-		const cxx = flavor === "llvm" ? "clang++" : "g++";
-		const ld = os === "linux" && flavor === "llvm" ? "ld.lld" : "ld";
-		return [cc, cxx, ld];
+	const compilerNames = {
+		gnu: ["gcc", "g++"],
+		llvm: ["clang", "clang++"],
+	} as const;
+
+	function compilerPrefixes(host: string, target: string) {
+		return isCrossCompilation(host, target)
+			? [`${target}-`]
+			: ["", `${target}-`];
 	}
 
-	const requiredUtils = ["ar", "nm", "ranlib", "strip"];
+	/** Find the compiler pair and matching utilities for the requested target. */
+	async function findToolchain(
+		arg: ToolchainEnvArg,
+	): Promise<CompilerInfo | undefined> {
+		const { env } = arg;
+		const host = canonicalTriple(arg.host ?? std.triple.host());
+		const target = canonicalTriple(arg.target ?? host);
+		const flavors: ToolchainFlavor[] =
+			std.triple.os(host) === "darwin" ? ["llvm", "gnu"] : ["gnu", "llvm"];
 
-	/** Assert that an env provides an toolchain. */
-	export async function assertProvidesToolchain(arg: ProvidesToolchainArg) {
-		const { env, host: host_, target: target_ } = arg;
-
-		const llvm = await std.env.provides({ env, names: ["clang"] });
-
-		const host = canonicalTriple(host_ ?? std.triple.host());
-		const target = canonicalTriple(target_ ?? host);
-		const os = std.triple.os(target);
-		const isCross = host !== target;
-		const compilerComponents = requiredCompilerComponents(
-			os,
-			llvm ? "llvm" : "gnu",
-		);
-
-		// For cross-compilation, require prefixed tools from either flavor.
-		if (isCross) {
-			const targetPrefix = `${target}-`;
-			await std.env.assertProvides({
+		// A cross SDK can keep the raw Clang drivers for its shims without providing a native cc.
+		for (const targetPrefix of compilerPrefixes(host, target)) {
+			const driver = await std.env.whichArtifact({
 				env,
-				names: requiredUtils.map((name) => `${targetPrefix}${name}`),
+				name: `${targetPrefix}cc`,
 			});
-			await std.env.assertProvides({
+			for await (const [directory, bin] of std.env.dirsInVar({
 				env,
-				names: compilerComponents.map((name) => `${targetPrefix}${name}`),
-			});
-		} else {
-			// For native, try without prefix first, then with prefix
-			try {
-				await std.env.assertProvides({
-					env,
-					names: requiredUtils,
-				});
-				await std.env.assertProvides({
-					env,
-					names: compilerComponents,
-				});
-			} catch {
-				// If unprefixed fails, try with prefix
-				const targetPrefix = `${target}-`;
-				await std.env.assertProvides({
-					env,
-					names: requiredUtils.map((name) => `${targetPrefix}${name}`),
-				});
-				await std.env.assertProvides({
-					env,
-					names: compilerComponents.map((name) => `${targetPrefix}${name}`),
-				});
+				key: "PATH",
+			})) {
+				const entries = await bin.entries;
+				if (driver && !entries[`${targetPrefix}cc`]) continue;
+				if (
+					!targetPrefix &&
+					!driver &&
+					Object.keys(entries).some((name) => name.endsWith("-cc"))
+				) {
+					continue;
+				}
+				for (const flavor of flavors) {
+					const [cc, cxx] = compilerNames[flavor];
+					if (!entries[targetPrefix + cc] || !entries[targetPrefix + cxx])
+						continue;
+					const ld = getLinkerName(target, flavor);
+					const names = [ld, "ar", "nm", "ranlib", "strip"].map(
+						(name) => targetPrefix + name,
+					);
+					if (await std.env.provides({ env, names })) {
+						return { directory, flavor, targetPrefix };
+					}
+				}
 			}
 		}
+
+		return undefined;
+	}
+
+	async function requireToolchain(arg: ToolchainEnvArg): Promise<CompilerInfo> {
+		const info = await findToolchain(arg);
+		const target = arg.target ?? arg.host ?? std.triple.host();
+		tg.assert(
+			info,
+			`could not find a complete GNU or LLVM toolchain for ${target}`,
+		);
+		return info;
+	}
+
+	/** Assert that the environment provides a toolchain for the target. */
+	export async function assertProvidesToolchain(arg: ToolchainEnvArg) {
+		await requireToolchain(arg);
 		return true;
 	}
 
-	/** Determine whether an env provides an toolchain. */
+	/** Determine whether the environment provides a toolchain for the target. */
 	export async function providesToolchain(
-		arg: ProvidesToolchainArg,
+		arg: ToolchainEnvArg,
 	): Promise<boolean> {
-		const { env, host: host_, target: target_ } = arg;
-		const host = canonicalTriple(host_ ?? std.triple.host());
-		const target = canonicalTriple(target_ ?? host);
-		const os = std.triple.os(target);
-		const isCross = host !== target;
-		const llvm = await std.env.provides({ env, names: ["clang"] });
-
-		const compilerComponents = requiredCompilerComponents(
-			os,
-			llvm ? "llvm" : "gnu",
-		);
-
-		// For cross-compilation, require prefixed tools
-		if (isCross) {
-			const targetPrefix = `${target}-`;
-			return std.env.provides({
-				env,
-				names: compilerComponents.map((name) => `${targetPrefix}${name}`),
-			});
-		} else {
-			// For native, try without prefix first
-			const hasUnprefixed = await std.env.provides({
-				env,
-				names: compilerComponents,
-			});
-			if (hasUnprefixed) {
-				return true;
-			}
-
-			// Try with prefix as fallback
-			const targetPrefix = `${target}-`;
-			return std.env.provides({
-				env,
-				names: compilerComponents.map((name) => `${targetPrefix}${name}`),
-			});
-		}
+		return (await findToolchain(arg)) !== undefined;
 	}
 
 	/** Locate the C and C++ compilers, linker, and ld.so from a toolchain. */
 	export async function toolchainComponents(
 		arg?: ToolchainEnvArg,
 	): Promise<ToolchainComponents> {
-		const { env, host: host_, target: targetTriple } = arg ?? {};
-
-		if (env === undefined) {
-			throw new Error("No environment provided.");
-		}
-
-		// Make sure we have a toolchain.
-		await sdk.assertProvidesToolchain({
-			env,
-			host: host_ ?? null,
-			target: targetTriple ?? null,
-		});
-
-		const host = await determineToolchainHost({
-			env,
-			host: host_ ?? null,
-			target: targetTriple ?? null,
-		});
+		tg.assert(arg, "the toolchain query requires an environment");
+		const { env } = arg;
+		const compilerInfo = await requireToolchain(arg);
+		const host = await determineToolchainHost(arg);
 		const os = std.triple.os(host);
-		const target = targetTriple ?? host;
-		const detectedHost = std.triple.host();
-		const host__ = host_ ?? detectedHost;
-		const standardizedHost = std.sdk.canonicalTriple(host__);
+		const target = canonicalTriple(arg.target ?? host);
 		const isCross = isCrossCompilation(
-			standardizedHost,
-			std.sdk.canonicalTriple(target),
+			canonicalTriple(arg.host ?? host),
+			target,
 		);
+		const { directory } = compilerInfo;
+		const { cc, cxx, fortran } = await createCompilerSymlinks(compilerInfo);
 
-		// Detect compilers and determine flavor and prefix
-		const compilerInfo = await detectCompilers(env, os, target, isCross);
-
-		// Get toolchain directory and create symlinks
-		const directory = await getToolchainDirectory(
-			env,
-			compilerInfo,
-			compilerInfo.targetPrefix,
-		);
-		const { cc, cxx, fortran } = await createCompilerSymlinks(
-			directory,
-			compilerInfo,
-			compilerInfo.targetPrefix,
-		);
-
-		// Locate linker
+		// Locate the linker for the selected compiler.
 		const ld = await locateLinker(
 			directory,
 			env,
-			os,
-			std.triple.os(target),
-			compilerInfo.flavor,
-			compilerInfo.targetPrefix,
+			compilerInfo.targetPrefix + getLinkerName(target, compilerInfo.flavor),
 		);
 
-		// Locate dynamic interpreter and lib directory
+		// Locate the dynamic linker and the library directory.
 		const { ldso, libDir } = await locateDynamicComponents(
 			directory,
 			os,
@@ -586,10 +530,7 @@ export namespace sdk {
 			isCross,
 		);
 
-		// Locate strip utility
-		const stripName = compilerInfo.targetPrefix
-			? `${compilerInfo.targetPrefix}strip`
-			: "strip";
+		const stripName = `${compilerInfo.targetPrefix}strip`;
 		const strip = await std.env.which({ env, name: stripName });
 
 		return {
@@ -607,181 +548,20 @@ export namespace sdk {
 		};
 	}
 
-	type CompilerInfo = {
-		cc: tg.File | tg.Symlink;
-		cxx: tg.File | tg.Symlink;
-		fortran?: tg.File | tg.Symlink;
-		flavor: sdk.ToolchainFlavor;
-		targetPrefix: string;
-	};
-
 	function isCrossCompilation(
 		standardizedHost: string,
 		target: string,
 	): boolean {
-		return (
-			std.triple.arch(standardizedHost) !== std.triple.arch(target) ||
-			std.triple.os(standardizedHost) !== std.triple.os(target) ||
-			std.triple.environment(standardizedHost) !==
-				std.triple.environment(target)
-		);
+		return standardizedHost !== target;
 	}
 
-	async function detectCompilers(
-		env: any,
-		os: string,
-		target: string,
-		isCross: boolean,
-	): Promise<CompilerInfo> {
-		const preferredFlavor: "gnu" | "llvm" = os === "linux" ? "gnu" : "llvm";
-
-		// For cross-compilation, require prefixed tools, from either flavor.
-		if (isCross) {
-			const targetPrefix = `${target}-`;
-			const fallbackFlavor = preferredFlavor === "gnu" ? "llvm" : "gnu";
-			const result =
-				(await tryDetectCompilerFlavor(env, preferredFlavor, targetPrefix)) ??
-				(await tryDetectCompilerFlavor(env, fallbackFlavor, targetPrefix));
-			if (!result) {
-				throw new Error(
-					`No suitable cross-compiler found for ${target} (tried both GNU and LLVM toolchains)`,
-				);
-			}
-			return { ...result, targetPrefix };
-		}
-
-		// For native compilation, try without prefix first, then with prefix.
-		let result = await tryDetectCompilerFlavor(env, preferredFlavor, "");
-		if (result) {
-			return { ...result, targetPrefix: "" };
-		}
-
-		// Try with prefix.
-		const targetPrefix = `${target}-`;
-		result = await tryDetectCompilerFlavor(env, preferredFlavor, targetPrefix);
-		if (result) {
-			return { ...result, targetPrefix };
-		}
-
-		// Fall back to other flavor without prefix.
-		const fallbackFlavor: "gnu" | "llvm" =
-			preferredFlavor === "gnu" ? "llvm" : "gnu";
-		result = await tryDetectCompilerFlavor(env, fallbackFlavor, "");
-		if (result) {
-			return { ...result, targetPrefix: "" };
-		}
-
-		// Try fallback flavor with prefix.
-		result = await tryDetectCompilerFlavor(env, fallbackFlavor, targetPrefix);
-		if (result) {
-			return { ...result, targetPrefix };
-		}
-
-		// Try fallback with prefix.
-		result = await tryDetectCompilerFlavor(env, fallbackFlavor, targetPrefix);
-		if (result) {
-			return { ...result, targetPrefix };
-		}
-
-		throw new Error(
-			`No suitable compiler found (tried both GNU and LLVM toolchains)`,
-		);
-	}
-
-	async function tryDetectCompilerFlavor(
-		env: std.env.EnvObject,
-		flavor: "gnu" | "llvm",
-		targetPrefix: string,
-	): Promise<Omit<CompilerInfo, "targetPrefix"> | undefined> {
-		if (flavor === "gnu") {
-			return await tryDetectGnuCompilers(env, targetPrefix);
-		} else {
-			return await tryDetectLlvmCompilers(env, targetPrefix);
-		}
-	}
-
-	async function tryDetectGnuCompilers(
-		env: std.env.EnvObject,
-		targetPrefix: string,
-	): Promise<Omit<CompilerInfo, "targetPrefix"> | undefined> {
-		const gcc = await std.env.tryWhich({ env, name: `${targetPrefix}gcc` });
-		if (!gcc) {
-			return undefined;
-		}
-
-		const gxx = await std.env.tryWhich({ env, name: `${targetPrefix}g++` });
-		if (!gxx) {
-			throw new Error(`Found ${targetPrefix}gcc but not ${targetPrefix}g++.`);
-		}
-
-		const gfortran = await std.env.tryWhich({
-			env,
-			name: `${targetPrefix}gfortran`,
-		});
-
-		return {
-			cc: gcc,
-			cxx: gxx,
-			...(gfortran !== undefined ? { fortran: gfortran } : {}),
-			flavor: "gnu",
-		};
-	}
-
-	async function tryDetectLlvmCompilers(
-		env: std.env.EnvObject,
-		targetPrefix: string,
-	): Promise<Omit<CompilerInfo, "targetPrefix"> | undefined> {
-		const clang = await std.env.tryWhich({ env, name: `${targetPrefix}clang` });
-		if (!clang) {
-			return undefined;
-		}
-
-		const clangxx = await std.env.tryWhich({
-			env,
-			name: `${targetPrefix}clang++`,
-		});
-		if (!clangxx) {
-			throw new Error(
-				`Found ${targetPrefix}clang but not ${targetPrefix}clang++.`,
-			);
-		}
-
-		return {
-			cc: clang,
-			cxx: clangxx,
-			flavor: "llvm",
-		};
-	}
-
-	async function getToolchainDirectory(
-		env: std.env.EnvObject,
-		compilerInfo: CompilerInfo,
-		targetPrefix?: string,
-	): Promise<tg.Directory> {
-		const compilerName = compilerInfo.flavor === "gnu" ? "gcc" : "clang";
-
-		const directory = await std.env.whichArtifact({
-			name: `${targetPrefix}${compilerName}`,
-			env,
-		});
-		if (!directory) {
-			throw new Error("Unable to find toolchain directory.");
-		}
-
-		return directory;
-	}
-
-	async function createCompilerSymlinks(
-		directory: tg.Directory,
-		compilerInfo: CompilerInfo,
-		targetPrefix: string,
-	): Promise<{
+	async function createCompilerSymlinks(compilerInfo: CompilerInfo): Promise<{
 		cc: tg.Symlink;
 		cxx: tg.Symlink;
 		fortran?: tg.Symlink;
 	}> {
-		const [ccName, cxxName] =
-			compilerInfo.flavor === "gnu" ? ["gcc", "g++"] : ["clang", "clang++"];
+		const { directory, targetPrefix } = compilerInfo;
+		const [ccName, cxxName] = compilerNames[compilerInfo.flavor];
 		const compiler = `${targetPrefix}${ccName}`;
 		const cxxCompiler = `${targetPrefix}${cxxName}`;
 
@@ -789,7 +569,10 @@ export namespace sdk {
 		const cxx = await tg.symlink(tg`${directory}/bin/${cxxCompiler}`);
 
 		let fortran;
-		if (compilerInfo.fortran) {
+		if (
+			compilerInfo.flavor === "gnu" &&
+			(await directory.tryGet(`bin/${targetPrefix}gfortran`))
+		) {
 			fortran = await tg.symlink(tg`${directory}/bin/${targetPrefix}gfortran`);
 		}
 
@@ -799,20 +582,15 @@ export namespace sdk {
 	async function locateLinker(
 		directory: tg.Directory,
 		env: std.env.EnvObject,
-		hostOs: string,
-		targetOs: string,
-		flavor: sdk.ToolchainFlavor,
-		targetPrefix: string,
+		linkerName: string,
 	): Promise<tg.Symlink> {
-		const linkerName = getLinkerName(hostOs, targetOs, flavor, targetPrefix);
-
-		// Try to find linker in toolchain directory first
+		// Prefer the linker in the compiler's own directory.
 		const foundLd = await directory.tryGet(`bin/${linkerName}`);
 		if (foundLd) {
 			return await tg.symlink(tg`${directory}/bin/${linkerName}`);
 		}
 
-		// Fall back to PATH search
+		// Fall back to a linker supplied on PATH.
 		const ldDir = await std.env.whichArtifact({ env, name: linkerName });
 		if (ldDir) {
 			return await tg.symlink(tg`${ldDir}/bin/${linkerName}`);
@@ -821,22 +599,10 @@ export namespace sdk {
 		throw new Error(`Could not find ${linkerName}`);
 	}
 
-	function getLinkerName(
-		hostOs: string,
-		targetOs: string,
-		flavor: "gnu" | "llvm",
-		targetPrefix: string,
-	): string {
-		// The Linux-to-Darwin LLVM toolchain provides `ld64.lld` under the prefixed name.
-		if (hostOs === "linux" && targetOs === "darwin") {
-			return `${targetPrefix}ld`;
-		}
-
-		if (hostOs === "darwin") {
-			return "ld";
-		}
-
-		return flavor === "gnu" ? `${targetPrefix}ld` : "ld.lld";
+	function getLinkerName(target: string, flavor: ToolchainFlavor) {
+		return std.triple.os(target) === "linux" && flavor === "llvm"
+			? "ld.lld"
+			: "ld";
 	}
 
 	async function locateDynamicComponents(
@@ -858,9 +624,8 @@ export namespace sdk {
 		isCross: boolean,
 	): Promise<{ ldso?: tg.File; libDir: tg.Directory }> {
 		if (isCross && std.triple.os(target) === "linux") {
-			const sysroot = await directory
-				.get(`${target}/sysroot`)
-				.then(tg.Directory.expect);
+			const targetDir = tg.Directory.expect(await directory.get(target));
+			const sysroot = tg.Directory.expect(await targetDir.get("sysroot"));
 			const libDir = await sysroot.get(`lib`).then(tg.Directory.expect);
 
 			let ldso;
@@ -883,35 +648,28 @@ export namespace sdk {
 		target: string,
 		isCross: boolean,
 	): Promise<{ ldso?: tg.File; libDir: tg.Directory }> {
-		// The Linux-to-Darwin cross toolchain has no LDSO.
+		// A Linux-to-Darwin toolchain has no ELF interpreter.
 		if (isCross && std.triple.os(target) === "darwin") {
 			const libDir = tg.Directory.expect(await directory.tryGet("lib"));
 			return { libDir };
-		} else {
-			// All other toolchains will place their sysroot libdir and ldso in either the toplevel lib or triple-prefixed sysroot lib directory.
-			const ldsoPath = libc.interpreterName(target);
-
-			// Try the toplevel lib directory first
-			const libDir = await directory.tryGet("lib");
-			if (libDir && libDir instanceof tg.Directory) {
-				const ldso = await libDir.tryGet(ldsoPath);
-				if (ldso && ldso instanceof tg.File) {
-					return { ldso, libDir };
-				}
-			}
-
-			const sysrootLibDir = await directory.tryGet(`${target}/lib`);
-			tg.assert(
-				sysrootLibDir instanceof tg.Directory,
-				`failed to locate the toolchain sysroot libdir for ${target}`,
-			);
-			const ldso = await sysrootLibDir.tryGet(ldsoPath);
-			tg.assert(
-				ldso instanceof tg.File,
-				`failed to locate ${ldsoPath} in the toolchain sysroot libdir for ${target}`,
-			);
-			return { ldso, libDir: sysrootLibDir };
 		}
+
+		// A proxied SDK symlinks the target directory. Resolve it before descending into its libraries.
+		const targetDir = await directory.tryGet(target);
+		// The host and the target can use identically named loaders from different glibc releases.
+		const roots = isCross ? [targetDir, directory] : [directory, targetDir];
+		const ldsoPath = libc.interpreterName(target);
+		for (const root of roots) {
+			if (!(root instanceof tg.Directory)) continue;
+			const libDir = await root.tryGet("lib");
+			if (!(libDir instanceof tg.Directory)) continue;
+			const ldso = await libDir.tryGet(ldsoPath);
+			if (ldso instanceof tg.File) return { ldso, libDir };
+		}
+
+		throw new Error(
+			`could not find the dynamic linker ${ldsoPath} for ${target}`,
+		);
 	}
 
 	type ToolchainEnvArg = {
@@ -941,17 +699,8 @@ export namespace sdk {
 
 	/** Determine whether an SDK supports compiling for a specific target. */
 	export async function supportsTarget(arg: ToolchainEnvArg): Promise<boolean> {
-		const detectedHost = std.triple.host();
-		const target = arg.target ?? detectedHost;
-		if (
-			std.triple.os(detectedHost) === "darwin" &&
-			std.triple.os(target) === "darwin"
-		) {
-			return true;
-		}
-
-		const allTargets = await supportedTargets(arg.env);
-		return allTargets.some((t) => t === target);
+		const target = canonicalTriple(arg.target ?? arg.host ?? std.triple.host());
+		return (await supportedTargets(arg.env)).includes(target);
 	}
 
 	/** Obtain the host system for the compilers provided by this env. Throws an error if no compiler is found. */
@@ -959,44 +708,32 @@ export namespace sdk {
 		arg: ToolchainEnvArg,
 	): Promise<string> {
 		const { env: env_, host: host_, target: target_ } = arg;
-		let detectedHost = host_ ?? std.triple.host();
-		const target = target_ ?? detectedHost;
-		const isCross = detectedHost !== target;
+		let detectedHost = canonicalTriple(host_ ?? std.triple.host());
+		const target = canonicalTriple(target_ ?? detectedHost);
+		const isCross = isCrossCompilation(detectedHost, target);
 
 		if (std.triple.os(detectedHost) === "darwin") {
 			return detectedHost;
 		}
 
-		// Locate the C compiler using the CC variable if set, falling back to "cc" in PATH if not.
+		// Prefer the selected C driver over any raw Clang binary belonging to another target.
 		const targetString = isCross ? target : "";
-		const ccEnvVar = isCross ? `CC_${targetString.replace(/-/g, "_")}` : "CC";
+		const ccEnvVar = isCross
+			? `CC_${targetString.replace(/[.-]/g, "_")}`
+			: "CC";
 		let cmd = `$${ccEnvVar}`;
 		let foundCC = await std.env.tryGetArtifactByKey({
 			env: env_,
 			key: ccEnvVar,
 		});
-		const targetPrefix = isCross ? `${targetString}-` : "";
-		if (!foundCC) {
-			const clang = await std.env.tryWhich({ env: env_, name: "clang" });
-			if (clang) {
-				cmd = "clang";
-				foundCC = clang as tg.File | tg.Symlink;
-			} else {
-				const name = `${targetPrefix}cc`;
-				foundCC = await std.env.tryWhich({ env: env_, name });
-				cmd = name;
+		for (const prefix of compilerPrefixes(detectedHost, target)) {
+			for (const name of ["cc", "gcc", "clang"]) {
+				if (foundCC) break;
+				cmd = prefix + name;
+				foundCC = await std.env.tryWhich({ env: env_, name: cmd });
 			}
 		}
-
-		// If we couldn't locate a file or symlink at either CC or `cc` in $PATH, we can't determine the host.
-		if (
-			!foundCC ||
-			!(foundCC instanceof tg.File || foundCC instanceof tg.Symlink)
-		) {
-			throw new Error(
-				`Could not find a valid file or symlink via CC or looking up ${targetPrefix}cc in PATH`,
-			);
-		}
+		tg.assert(foundCC, `could not find a C compiler for ${target}`);
 
 		// If the file is a symlink, resolve it.
 		if (foundCC instanceof tg.Symlink) {
@@ -1027,25 +764,32 @@ export namespace sdk {
 				.env(env_)
 				.host(std.triple.archAndOs(detectedHost))
 				.then(tg.File.expect);
-			const host = (await output.text).trim();
-			std.triple.assert(host);
-			return host;
+			return canonicalTriple((await output.text).trim());
 		}
 	}
 
-	/** Retreive the full range of targets an SDK supports. */
+	/** Discover the native driver and the target-prefixed compilers in the environment. */
 	export async function supportedTargets(
-		sdk: std.env.EnvObject,
+		env: std.env.EnvObject,
 	): Promise<Array<string>> {
-		// Collect all available `*cc` binaries.
-		const foundTargets: Set<string> = new Set();
+		const foundTargets = new Set<string>();
 
-		for await (const [name, _] of std.env.binsInPath({
-			env: sdk,
+		for await (const [name] of std.env.binsInPath({
+			env,
 			predicate: (name) => name.endsWith("-cc"),
 		})) {
 			const triple = name.slice(0, -3);
-			foundTargets.add(triple);
+			if (
+				triple.split("-").every(Boolean) &&
+				std.triple.tryComponents(triple)
+			) {
+				foundTargets.add(canonicalTriple(triple));
+			}
+		}
+
+		// Ask the native compiler which libc it targets, since the process host omits it on Linux.
+		if (await std.env.tryWhich({ env, name: "cc" })) {
+			foundTargets.add(await determineToolchainHost({ env }));
 		}
 
 		return Array.from(foundTargets);
@@ -1306,28 +1050,23 @@ export namespace sdk {
 			);
 		}
 
-		// Include the native compiler even when it has no prefixed alias.
-		const allTargets = new Set(await sdk.supportedTargets(env));
+		const allTargets = await sdk.supportedTargets(env);
 		const hasNativeCc =
 			(await std.env.tryWhich({ env, name: "cc" })) !== undefined;
-		if (hasNativeCc) {
-			allTargets.add(actualHost);
-		}
 		const requestedTarget = canonicalTriple(expected.target);
 		tg.assert(
-			Array.from(allTargets).some(
-				(target) => canonicalTriple(target) === requestedTarget,
-			),
+			allTargets.includes(requestedTarget),
 			`the SDK does not provide the requested target ${requestedTarget}`,
 		);
-		const flavor = (await std.env.provides({ env, name: "clang" }))
-			? "llvm"
-			: "gnu";
 		await Promise.all(
-			Array.from(allTargets, async (target) => {
+			allTargets.map(async (target) => {
+				const { flavor } = await requireToolchain({
+					env,
+					host: expected.host,
+					target,
+				});
 				// The linker proxy only wraps the target selected for this SDK.
-				const proxiedLinker =
-					proxyLinker && canonicalTriple(target) === requestedTarget;
+				const proxiedLinker = proxyLinker && target === requestedTarget;
 
 				// Check the linker signature for the linkers that record it in the executable.
 				let linkerFlavor: ProxyTestArg["linkerFlavor"];

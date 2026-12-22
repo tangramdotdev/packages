@@ -538,6 +538,77 @@ async function testTransitiveDependencyArgs() {
 	);
 }
 
+/** Exercise discovery without building either of the toolchains. */
+export async function testToolchainQueries() {
+	const native = std.bootstrap.toolchainTriple();
+	const host = std.sdk.canonicalTriple(native);
+	const arch = std.triple.arch(host) === "aarch64" ? "x86_64" : "aarch64";
+	const short = `${arch}-linux`;
+	const target = std.sdk.canonicalTriple(short);
+	const driver = await tg.file(`#!/bin/sh\necho ${native}\n`, {
+		executable: true,
+	});
+	const tools = (prefix: string, names: Array<string>) =>
+		Object.fromEntries(names.map((name) => [prefix + name, driver]));
+	const utils = ["ar", "nm", "ranlib", "strip"];
+	const clang = await tg.directory({
+		bin: tools("", ["cc", "clang", "clang++", "ld", "ld.lld", ...utils]),
+	});
+	const loader = std.sdkModule.gnu.gcc.interpreterName(target);
+	const sysroot = await tg.directory({ [`lib/${loader}`]: driver });
+	const targetDir =
+		std.triple.os(host) === "darwin"
+			? await tg.directory({ sysroot })
+			: sysroot;
+	const gcc = await tg.directory({
+		bin: {
+			...tools(`${target}-`, ["cc", "gcc", "g++", "ld", ...utils]),
+			[`${short}-cc`]: driver,
+			"unrelated-cc": driver,
+		},
+		[target]: tg.symlink(
+			tg`${tg.directory({ [target]: targetDir })}/${target}`,
+		),
+	});
+
+	const nativeEnv = await std.env.compose(clang);
+	const nativeTargets = await std.sdk.supportedTargets(nativeEnv);
+	tg.assert(nativeTargets.length === 1 && nativeTargets[0] === host);
+	tg.assert(!(await std.sdk.supportsTarget({ env: nativeEnv, host, target })));
+
+	// A cross SDK can retain unprefixed Clang binaries for its own drivers.
+	const crossOnly = await std.env.compose(
+		tg.directory(gcc, {
+			bin: tools("", ["clang", "clang++", "ld", "ld.lld", ...utils]),
+		}),
+	);
+	tg.assert(!(await std.sdk.providesToolchain({ env: crossOnly, host })));
+	tg.assert(!(await std.sdk.supportsTarget({ env: crossOnly, host })));
+
+	for (const env of [
+		await std.env.compose(clang, gcc),
+		await std.env.compose(gcc, clang),
+	]) {
+		const targets = await std.sdk.supportedTargets(env);
+		tg.assert(
+			targets.length === 2 &&
+				targets.includes(host) &&
+				targets.includes(target),
+		);
+		tg.assert(await std.sdk.providesToolchain({ env, host }));
+		for (const spelling of [short, target]) {
+			const query = { env, host, target: spelling };
+			tg.assert(await std.sdk.providesToolchain(query));
+			tg.assert(await std.sdk.supportsTarget(query));
+			const result = await std.sdk.toolchainComponents(query);
+			tg.assert(result.flavor === "gnu" && result.target === target);
+			tg.assert(result.ldso?.id === driver.id);
+		}
+	}
+
+	return true;
+}
+
 async function testKindSubdirectoryFiltering() {
 	const resolved = await std.packages.applyArgs<MockDepsArg>({
 		build: "x86_64-unknown-linux-gnu",
