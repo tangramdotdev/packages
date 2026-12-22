@@ -43,7 +43,10 @@ export async function prepare(arg: ResolvedArg, env: std.env.EnvObject) {
 		),
 		stderrFilter: restore ? `-newermt ${targetTime} ` : "",
 		install: arg.keepTargetDir
-			? 'find "$CARGO_TARGET_DIR" -type d -name incremental -prune -exec rm -rf {} +\nmv "$CARGO_TARGET_DIR" "$TANGRAM_OUTPUT/target"'
+			? `find "$CARGO_TARGET_DIR" -type d -name incremental -prune -exec rm -rf {} +
+				mv "$CARGO_TARGET_DIR" "$TANGRAM_OUTPUT/target"
+				printf %s "$CARGO_TARGET_DIR" > "$work/.tangram-path"
+				mv "$work/.tangram-path" "$TANGRAM_OUTPUT/target/"`
 			: null,
 		async finish(output: tg.Directory) {
 			if (!arg.keepTargetDir) return output;
@@ -80,6 +83,7 @@ async function restoreTarget(
 		"\n",
 		tg`cp ${flags} ${directory}/. "$CARGO_TARGET_DIR"`,
 		'chmod -R u+w "$CARGO_TARGET_DIR"',
+		relocateSearchPaths,
 		// The store renders links to other artifacts relative to the saved target. Keep local links relative and point external links back into the store.
 		tg`find ${directory} -type l -lname "../*" -exec sh -ec '
 			root=$1
@@ -98,6 +102,34 @@ async function restoreTarget(
 			: null,
 	);
 }
+
+// Cargo relocates paths inside OUT_DIR, but a build script can also link a library elsewhere in the target, as V8 does.
+const relocateSearchPaths = tg`if [ -f "$CARGO_TARGET_DIR/.tangram-path" ]; then
+	previous=$(cat "$CARGO_TARGET_DIR/.tangram-path")
+	rm -f "$CARGO_TARGET_DIR/.tangram-path"
+	if [ -n "$previous" ] && [ "$previous" != "$CARGO_TARGET_DIR" ]; then
+		previous="$previous" find "$CARGO_TARGET_DIR" -type f \\( -path "*/build/*/run/stdout" -o -path "*/build/*/output" \\) -exec sh -ec '
+			script=$1
+			temp=$2
+			shift 2
+			for file do
+				test -f "\${file%/*}/root-output" || continue
+				grep -Fq -- "$previous" "$file" || continue
+				awk -f "$script" "$file" > "$temp"
+				mv "$temp" "$file"
+			done
+		' sh ${tg.file`
+			/^cargo::?rustc-link-search=/ {
+				match($0, /^cargo::?rustc-link-search=([a-z]+=)?/)
+				path = substr($0, RLENGTH + 1)
+				old = ENVIRON["previous"]
+				if (path == old || index(path, old "/") == 1)
+					$0 = substr($0, 1, RLENGTH) ENVIRON["CARGO_TARGET_DIR"] substr(path, length(old) + 1)
+			}
+			{ print }
+		`} "$work/relocated" {} +
+	fi
+fi`;
 
 /** Find the paths of the files in a source that differ from an earlier source. A removal from a directory adds the manifest of the package that contains the directory, so that Cargo runs the package's build script again when the script does not name the files that it reads. */
 async function changedSourcePaths(

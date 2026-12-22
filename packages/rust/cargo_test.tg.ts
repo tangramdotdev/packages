@@ -35,6 +35,7 @@ export async function test() {
 		testUnproxiedWorkspaceCross(),
 		testVendorDependencies(),
 		testWarmEnvironment(),
+		testWarmSearchPath(),
 		testWarmTargetDir(),
 		testWarmTargetSymlink(),
 	]);
@@ -398,6 +399,64 @@ export async function testUnwrappedHostTargets() {
 	}
 
 	return output;
+}
+
+/** Cargo must still find a library outside OUT_DIR after the target moves. */
+export async function testWarmSearchPath() {
+	const fixture = await tests.get("hello-file-dep").then(tg.Directory.expect);
+	const source = await tg.directory(fixture, {
+		"build.rs": tg.file`
+			use std::{env, fs, path::PathBuf, process::Command};
+			fn main() {
+				println!("cargo:rerun-if-changed=build.rs");
+				let path = PathBuf::from(env::var_os("CARGO_TARGET_DIR").unwrap()).join("shared libraries");
+				fs::create_dir_all(&path).unwrap();
+				fs::write(path.join("answer.c"), "int answer(void) { return 42; }").unwrap();
+				let status = Command::new("sh").current_dir(&path).args(["-ec", "cc -c answer.c && ar rcs libanswer.a answer.o"]).status().unwrap();
+				assert!(status.success());
+				println!("cargo:rustc-link-search=native={}", path.display());
+				println!("cargo:rustc-link-lib=static=answer");
+			}
+		`,
+		"src/main.rs": tg.file("fn main() {}"),
+	});
+	// Move the target even on hosts where the sandbox always uses the same temporary directory.
+	const options = {
+		captureStderr: true,
+		env: { CARGO_TERM_VERBOSE: "true" },
+		phases: {
+			prepare: {
+				pre: 'export TMPDIR="${TMPDIR:-/tmp}/$BUILD_ROOT"\nmkdir -p "$TMPDIR"',
+			},
+		},
+		profile: "dev",
+		proxy: false,
+	};
+	const first = await build(options, {
+		env: { BUILD_ROOT: "first" },
+		keepTargetDir: true,
+		source,
+	});
+	const result = await build(options, {
+		env: { BUILD_ROOT: "second" },
+		source: tg.directory(source, {
+			"src/main.rs": tg.file`
+				extern "C" { fn answer() -> i32; }
+				fn main() { println!("{}", unsafe { answer() }); }
+			`,
+		}),
+		warmTargetDir: first.get("target").then(tg.Directory.expect),
+	});
+	const stdout = await $`${result}/bin/hello-file-dep > ${tg.output}`.then(
+		tg.File.expect,
+	);
+	tg.assert((await stdout.text).trim() === "42");
+	const log = await result.get("cargo-stderr.log").then(tg.File.expect);
+	tg.assert(
+		(await log.text).match(/^ *Running \`/gm)?.length === 1,
+		"Cargo should relink the crate without running the build script again",
+	);
+	return true;
 }
 
 /** A build script's link to a store directory must still resolve when Cargo recompiles the crate without running the script again. */

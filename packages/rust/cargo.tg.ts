@@ -262,6 +262,7 @@ export {
 	testUnwrappedProxy,
 	testVendorDependencies,
 	testWarmEnvironment,
+	testWarmSearchPath,
 	testWarmTargetDir,
 	testWarmTargetSymlink,
 } from "./cargo_test.tg.ts";
