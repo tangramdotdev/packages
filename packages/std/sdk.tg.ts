@@ -89,89 +89,55 @@ export async function sdkInner(...args: tg.Args<sdk.ResolvedArg>) {
 	});
 	const hostOs = std.triple.os(host);
 
-	// Determine host toolchain.
-	let toolchain: tg.Directory | undefined = undefined;
+	// Build the compiler or use the supplied directory.
+	let toolchain: tg.Directory;
 	if (toolchain_ === "gnu") {
-		if (hostOs === "darwin") {
-			throw new Error(`The GCC toolchain is not available on macOS`);
-		}
 		toolchain = await tg
 			.build(gnu.toolchain, { host, target })
 			.named("gnu toolchain");
 	} else if (toolchain_ === "llvm") {
-		let arg: llvm.LLVMArg = { host, target };
-		toolchain = await tg.build(llvm.toolchain, arg).named("llvm toolchain");
-
-		// Clang searches beside the driver before PATH, so only supply the default linker name when the proxy is disabled.
-		if (
-			!proxyLinker &&
-			hostOs === "linux" &&
-			std.triple.os(target) === "linux"
-		) {
-			const prefix = host === target ? "" : `${target}-`;
-			toolchain = await tg.directory(toolchain, {
-				[`bin/${prefix}ld`]: tg.symlink("ld.lld"),
-			});
-		}
+		toolchain = await tg
+			.build(llvm.toolchain, { host, target })
+			.named("llvm toolchain");
 	} else {
 		toolchain = toolchain_;
 	}
-	tg.assert(toolchain);
 
-	const { flavor } = await std.sdk.toolchainComponents({
-		env: await std.env.compose(toolchain),
-		host,
-		target,
-	});
-
-	// Swap linker if requested.
-	let linkerExe: tg.File | tg.Symlink | tg.Template | undefined = undefined;
-	if (linker) {
-		if (linker instanceof tg.Symlink || linker instanceof tg.File) {
-			linkerExe = linker;
+	// Resolve explicit linkers by name, since a supplied toolchain can already use a different linker.
+	const prefix = host === target ? "" : `${target}-`;
+	let linkerExe: proxy.Arg["linkerExe"];
+	if (typeof linker !== "string") {
+		linkerExe = linker;
+	} else if (std.triple.os(target) === "linux") {
+		const path = `bin/${prefix}ld.${linker}`;
+		if (await toolchain.tryGet(path)) {
+			linkerExe = await tg`${toolchain}/${path}`;
+		} else if (linker === "bfd") {
+			const tools = await tg
+				.build(binutils, { host, target })
+				.named("binutils");
+			linkerExe = tg.File.expect(await tools.get(`bin/${prefix}ld`));
+		} else if (linker === "lld") {
+			linkerExe = await llvm.lld({ host });
 		} else {
-			switch (linker) {
-				case "bfd": {
-					if (flavor === "llvm") {
-						const binutilsDir = await tg
-							.build(binutils, { host })
-							.named("binutils");
-						linkerExe = tg.File.expect(await binutilsDir.get("bin/ld"));
-					}
-					break;
-				}
-				case "lld": {
-					if (flavor === "gnu") {
-						linkerExe = await llvm.lld({ host });
-					}
-					break;
-				}
-				case "mold": {
-					const moldArtifact = await tg.build(mold, { host }).named("mold");
-					linkerExe = tg.File.expect(await moldArtifact.get("bin/mold"));
-					break;
-				}
-			}
+			const tools = await tg.build(mold, { host }).named("mold");
+			linkerExe = tg.File.expect(await tools.get("bin/mold"));
 		}
 	}
 
 	// Proxy the host toolchain.
-	let proxyArg: proxy.Arg = {
+	const proxyArg: proxy.Arg = {
+		build: host,
 		compiler: proxyCompiler,
 		...(embedWrapper !== undefined ? { embedWrapper } : {}),
+		host: target,
 		installNameTool: proxyInstallNameTool,
 		linker: proxyLinker,
+		...std.args.optional("linkerExe", linkerExe),
+		...(typeof linker === "string" ? { linkerName: linker } : {}),
 		strip: proxyStrip,
-		toolchain: toolchain,
-		build: host,
-		host: target,
+		toolchain,
 	};
-	if (linkerExe) {
-		proxyArg = { ...proxyArg, linkerExe };
-	}
-	if (linker === "mold") {
-		proxyArg = { ...proxyArg, linkerName: "mold" };
-	}
 	const proxiedSdk = await tg.build(proxy.env, proxyArg).named("proxy sdk");
 	if (hostOs !== "darwin") {
 		return proxiedSdk;
@@ -317,7 +283,7 @@ export namespace sdk {
 		proxyStrip?: boolean;
 		/** The machine this SDK produces executables for. */
 		target?: string | null;
-		/** Env containing the compiler. If not provided, will default to a native GCC toolchain. */
+		/** Select a compiler or provide its directory. The default is GCC on Linux and Clang when building on or targeting macOS. */
 		toolchain?: sdk.ToolchainKind | null;
 	};
 
@@ -361,7 +327,9 @@ export namespace sdk {
 			target = host;
 		}
 
-		validateCrossTarget({ host, target });
+		if (hostOs === "darwin" && toolchain_ === "gnu") {
+			throw new Error("The GCC toolchain is not available on macOS.");
+		}
 
 		// A Linux host targets macOS only with the LLVM toolchain and produces unwrapped Mach-O outputs, because Tangram cannot yet wrap Mach-O outputs on a Linux build machine. The proxies are therefore always off.
 		if (hostOs === "linux" && std.triple.os(target) === "darwin") {
@@ -394,6 +362,14 @@ export namespace sdk {
 		if (toolchain_ === "gnu" || toolchain_ === "llvm") {
 			host = sdk.canonicalTriple(host);
 			target = sdk.canonicalTriple(target);
+			// Reject an unavailable cross sysroot before starting a compiler build.
+			if (
+				toolchain_ === "llvm" &&
+				host !== target &&
+				std.triple.os(target) === "linux"
+			) {
+				llvm.linuxSysrootChecksum(target);
+			}
 		}
 
 		return {
@@ -804,9 +780,9 @@ export namespace sdk {
 	}
 
 	type ProxyTestArg = {
-		// Only the lld and mold linkers leave comments in the binary we can search for.
 		flavor: sdk.ToolchainFlavor;
-		linkerFlavor?: "LLD" | "mold";
+		fuseLd?: string;
+		linkerFlavor?: "bfd" | "LLD" | "mold";
 		parameters: ProxyTestParameters;
 		proxiedLinker?: boolean;
 		sdkEnv: std.env.Arg;
@@ -853,8 +829,11 @@ export namespace sdk {
 		} else {
 			throw new Error(`Unexpected language ${lang}.`);
 		}
-		if (flavor === "llvm" && !hasPrefixedCc) {
+		if (flavor === "llvm" && isCross && !hasPrefixedCc) {
 			cmd = `${cmd} -target ${sdk.canonicalTriple(expectedTarget)}`;
+		}
+		if (arg.fuseLd) {
+			cmd += ` -fuse-ld=${arg.fuseLd}`;
 		}
 		tg.assert(cmd);
 
@@ -871,10 +850,31 @@ export namespace sdk {
 				SDKROOT: tg`${bootstrap.macOsSdk(undefined, expectedHost)}/MacOSX.sdk`,
 			});
 		}
+		// Exercise the compile-only drivers with warnings as errors before linking the objects.
+		const separate = arg.parameters === testClangParameters;
+		const input = separate ? "main.o hello.o" : tg`-x${langStr} ${testProgram}`;
+		const compile = tg`${cmd} -v ${input} -o ${tg.output}`;
+		// BFD does not leave a signature in the ELF comment. Ask it for its version during the link.
+		const invocation =
+			linkerFlavor === "bfd"
+				? tg`
+			version=$(${compile} -Wl,-v)
+			case "$version" in
+				*"GNU ld "*) ;;
+				*) echo "expected GNU ld, got $version" >&2; exit 1 ;;
+			esac`
+				: compile;
 		const compiledProgram = await std
 			.build(std.shBootstrap`echo "testing ${title}, proxied linker: ${proxiedLinker.toString()}"
-				set -x
-				${cmd} -v -x${langStr} ${testProgram} -o ${tg.output}`)
+				set -ex
+				${
+					separate
+						? tg`
+					${targetPrefix}cc -Werror -c -xc ${testClangCSource} -o hello.o
+					${cmd} -Werror -c -xc++ ${testProgram} -o main.o`
+						: ""
+				}
+				${invocation}`)
 			.env(std.env.compose(...env))
 			.host(std.triple.archAndOs(expectedHost))
 			.then(tg.File.expect);
@@ -913,8 +913,15 @@ export namespace sdk {
 				metadata.needed?.includes(expectedLibc),
 				`Expected libc dependency ${expectedLibc}, got ${metadata.needed?.join(", ") ?? "none"}`,
 			);
-			if (linkerFlavor) {
-				await assertComment(executable, arg.sdkEnv, linkerFlavor);
+			if (separate) {
+				const runtime = isCross ? "libstdc++.so.6" : "libc++.so.1";
+				tg.assert(
+					metadata.needed?.includes(runtime),
+					`expected ${runtime} for ${expectedTarget}`,
+				);
+			}
+			if (linkerFlavor && linkerFlavor !== "bfd") {
+				await assertComment(executable, arg.sdkEnv, linkerFlavor, targetPrefix);
 			}
 		} else if (metadata.format === "mach-o") {
 			tg.assert(
@@ -1070,8 +1077,8 @@ export namespace sdk {
 
 				// Check the linker signature for the linkers that record it in the executable.
 				let linkerFlavor: ProxyTestArg["linkerFlavor"];
-				if (expected.linker === "mold") {
-					linkerFlavor = "mold";
+				if (expected.linker === "mold" || expected.linker === "bfd") {
+					linkerFlavor = expected.linker;
 				} else if (
 					expected.linker === "lld" ||
 					(actualHostOs === "linux" &&
@@ -1084,7 +1091,9 @@ export namespace sdk {
 				// Run the same programs through the linker proxy and its passthrough mode.
 				const programs = [
 					testCParameters,
-					testCxxParameters,
+					expected.toolchain === "llvm" && std.triple.os(target) === "linux"
+						? testClangParameters
+						: testCxxParameters,
 					testCxxAtomicParameters,
 				];
 				if (flavor === "gnu" && std.triple.os(target) === "linux") {
@@ -1098,8 +1107,17 @@ export namespace sdk {
 					? await std.env.compose(env, { TANGRAM_LINKER_PASSTHROUGH: true })
 					: undefined;
 				for (const parameters of programs) {
+					// Exercise the selected linker both implicitly and by its build-system flag.
+					const fuseLd =
+						parameters === testCxxAtomicParameters &&
+						typeof expected.linker === "string" &&
+						actualHostOs === "linux" &&
+						std.triple.os(target) === "linux"
+							? expected.linker
+							: undefined;
 					const options: ProxyTestArg = {
 						flavor,
+						...std.args.optional("fuseLd", fuseLd),
 						host: expected.host,
 						...(linkerFlavor !== undefined ? { linkerFlavor } : {}),
 						parameters,
@@ -1189,37 +1207,6 @@ export namespace sdk {
 	}
 }
 
-/** Check whether Tangram supports building a cross compiler from the host to the target. */
-type ValidateCrossTargetArg = {
-	host: string;
-	target: string;
-};
-
-function validateCrossTarget(arg: ValidateCrossTargetArg) {
-	const { host, target } = arg;
-
-	// All triples can compile for themselves.
-	if (host === target) {
-		return true;
-	}
-
-	const hostOs = std.triple.os(host);
-	const targetOs = std.triple.os(target);
-
-	// Darwin supports cross-compiling.
-	if (hostOs === "darwin") {
-		return true;
-	}
-
-	// Linux supports cross compiling to other linux or darwin architectures.
-	if (hostOs === "linux" && (targetOs === "linux" || targetOs === "darwin")) {
-		return true;
-	}
-
-	// Otherwise, we don't support cross-compiling.
-	return false;
-}
-
 /** Merge all lib and lib64 directories into a single lib directory, leaving a symlink. */
 export async function mergeLibDirs(dir: tg.Directory) {
 	for await (const [name, artifact] of dir) {
@@ -1261,15 +1248,23 @@ export async function assertComment(
 	exe: tg.File,
 	toolchain: std.env.Arg,
 	textToMatch: string,
+	targetPrefix = "",
 ) {
+	const env = await std.env.compose(toolchain);
+	const readelf =
+		targetPrefix &&
+		(await std.env.provides({ env, name: `${targetPrefix}readelf` }))
+			? `${targetPrefix}readelf`
+			: "readelf";
 	const elfComment = await std
-		.build(
-			std.shBootstrap`readelf -p .comment ${exe} | grep ${textToMatch} > ${tg.output}`,
-		)
-		.env(toolchain, bootstrap.sdk.prepareBootstrapUtils())
+		.build(std.shBootstrap`${readelf} -p .comment ${exe} > ${tg.output}`)
+		.env(env)
 		.then(tg.File.expect);
 	const text = await elfComment.text;
-	tg.assert(text.includes(textToMatch));
+	tg.assert(
+		text.includes(textToMatch),
+		`expected ${textToMatch} in the ELF comment, got ${text}`,
+	);
 }
 
 //////// TESTS
@@ -1317,6 +1312,24 @@ const testCxxParameters: ProxyTestParameters = {
 			return 0;
 		}`,
 	title: "c++-hello",
+};
+
+const testClangCSource = tg.file`
+	#include <stdio.h>
+	void hello(void) { puts("hello"); }
+`;
+
+const testClangParameters: ProxyTestParameters = {
+	expectedOutput: "hello",
+	lang: "c++",
+	testProgram: tg.file`
+		#include <stdexcept>
+		extern "C" void hello(void);
+		int main() {
+			try { throw std::runtime_error("hello"); }
+			catch (const std::exception &) { hello(); }
+		}`,
+	title: "clang-exceptions",
 };
 
 const testCxxAtomicParameters: ProxyTestParameters = {
@@ -1495,6 +1508,107 @@ export async function testLLVMBfd() {
 	return bfdSdk;
 }
 
+/** Check that each prefixed driver finds its own sysroot in both orders on PATH. */
+export async function testLinuxCrossDrivers() {
+	const host = std.triple.host();
+	const arch =
+		std.triple.os(host) === "darwin" || std.triple.arch(host) === "x86_64"
+			? "aarch64"
+			: "x86_64";
+	const gnu = `${arch}-unknown-linux-gnu`;
+	const musl = `${arch}-unknown-linux-musl`;
+	for (const proxyLinker of [true, false]) {
+		const args = { proxyLinker, toolchain: "llvm" as const };
+		const [gnuSdk, muslSdk] = await Promise.all([
+			sdk({ ...args, target: gnu }),
+			sdk({ ...args, target: musl }),
+		]);
+		for (const order of [
+			[gnuSdk, muslSdk],
+			[muslSdk, gnuSdk],
+		]) {
+			const env = await std.env.compose(...order);
+			for (const target of [gnu, musl]) {
+				await sdk.assertCompiler({
+					flavor: "llvm",
+					host,
+					parameters: testClangParameters,
+					proxiedLinker: proxyLinker,
+					sdkEnv: env,
+					target,
+				});
+			}
+		}
+	}
+	return true;
+}
+
+/** Check that an explicit linker overrides the supplied directory's default. */
+export async function testSuppliedLinker() {
+	if (std.triple.os(std.triple.host()) !== "linux") {
+		console.log("skipped sdk.tg.ts#testSuppliedLinker: requires Linux");
+		return null;
+	}
+	const options = { proxyLinker: false, proxyStrip: false };
+	for (const toolchain of ["gnu", "llvm"] as const) {
+		const directory = await sdk({ ...options, toolchain, linker: "mold" });
+		await assertSdk({
+			...options,
+			toolchain: directory,
+			linker: toolchain === "gnu" ? "bfd" : "lld",
+		});
+	}
+
+	// A raw LLVM distribution may provide only ld.lld.
+	const host = sdk.canonicalTriple(std.triple.host());
+	const raw = await tg.build(llvm.toolchain, { host, target: host });
+	await assertSdk({
+		...options,
+		toolchain: await tg.directory(raw, { "bin/ld": null }),
+		linker: "lld",
+	});
+	return true;
+}
+
+/** Check that an explicit linker runs even when every proxy is disabled. */
+export async function testCustomLinker() {
+	if (std.triple.os(std.triple.host()) !== "linux") {
+		console.log("skipped sdk.tg.ts#testCustomLinker: requires Linux");
+		return null;
+	}
+	const raw = await sdk({ proxyLinker: false, proxyStrip: false });
+	const linker = await tg.file(
+		'#!/bin/sh\nset -e\n: > "$MARKER"\nexec "$REAL_LD" "$@"\n',
+		{ executable: true },
+	);
+	for (const toolchain of ["gnu", "llvm"] as const) {
+		for (const proxyLinker of [true, false]) {
+			const directory = await sdk({
+				linker,
+				proxyLinker,
+				proxyStrip: false,
+				toolchain,
+			});
+			const executable = await std
+				.build(std.shBootstrap`
+				set -e
+				echo 'int main(void) { return 0; }' | MARKER=linked cc -xc - -o ${tg.output}
+				test -f linked
+				MARKER=direct ld -v
+				test -f direct
+			`)
+				.env(directory, { REAL_LD: tg`${raw}/bin/ld` })
+				.then(tg.File.expect);
+			const manifest = await std.wrap.Manifest.read(executable);
+			tg.assert(
+				(manifest !== undefined) === proxyLinker,
+				`unexpected wrapper for ${toolchain} with a custom linker and proxyLinker=${proxyLinker}`,
+			);
+		}
+	}
+	return true;
+}
+
 export async function testExplicitGlibcVersion() {
 	const host = std.triple.host();
 	if (std.triple.os(host) !== "linux") {
@@ -1604,20 +1718,23 @@ export async function testDarwinToLinux() {
 				);
 				return [target, null] as const;
 			}
-			await assertDarwinToLinux(target);
+			await Promise.all([
+				assertDarwinToLinux(target),
+				assertDarwinToLinux(target, false),
+			]);
 			return [target, true] as const;
 		}),
 	);
 	return Object.fromEntries(results);
 }
 
-export async function assertDarwinToLinux(target: string) {
+export async function assertDarwinToLinux(target: string, proxyLinker = true) {
 	const host = std.triple.host();
 	if (std.triple.os(host) !== "darwin") {
 		throw new Error(`This test is only valid on Darwin`);
 	}
 
-	const sdkArg = { host, target };
+	const sdkArg = { host, target, proxyLinker };
 	const env = await sdk(sdkArg);
 	await sdk.assertValid(env, sdkArg);
 	return env;
@@ -1659,17 +1776,23 @@ export async function allSdkArgs(): Promise<Array<std.sdk.ArgObject>> {
 }
 
 function sdkTestArgs(host: string): Array<sdk.ArgObject> {
+	const crossArch = std.triple.arch(host) === "x86_64" ? "aarch64" : "x86_64";
 	if (std.triple.os(host) === "darwin") {
-		return [{}, { proxyLinker: false }];
+		const target = `${crossArch}-apple-darwin`;
+		return [
+			{},
+			{ proxyLinker: false },
+			{ target },
+			{ target, proxyLinker: false },
+		];
 	}
 
 	const hostGnu = sdk.canonicalTriple(host);
 	const hostMusl = std.triple.create(hostGnu, { environment: "musl" });
-	const crossArch = std.triple.arch(host) === "x86_64" ? "aarch64" : "x86_64";
 	const crossGnu = std.triple.create(hostGnu, { arch: crossArch });
 	const crossMusl = std.triple.create(crossGnu, { environment: "musl" });
 
-	// Test the default linker of each toolchain with and without the proxy.
+	// Exercise the built-in drivers with and without the linker proxy.
 	const toolchains: Array<sdk.ArgObject> = [
 		{},
 		{ host: hostMusl },
@@ -1681,20 +1804,45 @@ function sdkTestArgs(host: string): Array<sdk.ArgObject> {
 		{ toolchain: "llvm" },
 		{ host: hostMusl, toolchain: "llvm" },
 		{ host: hostGnu, target: crossGnu, toolchain: "llvm" },
+		{ host: hostGnu, target: crossMusl, toolchain: "llvm" },
+		{ host: hostMusl, target: crossGnu, toolchain: "llvm" },
+		// Omit musl to cross-architecture musl until the musl-host LLD can read compressed debug sections.
+		{ host: hostGnu, target: hostMusl, toolchain: "llvm" },
+		{ host: hostMusl, target: hostGnu, toolchain: "llvm" },
 	];
 
-	// The proxy selects alternate linkers. Test their unwrapped outputs with TANGRAM_LINKER_PASSTHROUGH in assertValid.
-	return [
-		...toolchains.flatMap((arg) => [arg, { ...arg, proxyLinker: false }]),
-		{ linker: "mold" },
-		{ toolchain: "gnu", linker: "lld" },
-		{ toolchain: "llvm", linker: "mold" },
-		{ toolchain: "llvm", linker: "bfd" },
-	];
+	// Check each named linker on the native host and a different architecture.
+	for (const toolchain of ["gnu", "llvm"] as const) {
+		for (const linker of ["bfd", "lld", "mold"] as const) {
+			toolchains.push(
+				{ linker, toolchain },
+				{ linker, target: crossGnu, toolchain },
+			);
+		}
+	}
+	return toolchains.flatMap((arg) => [arg, { ...arg, proxyLinker: false }]);
 }
 
 /** Validate the matrix on every supported host without building the toolchains. */
 export async function testSdkArgs() {
+	// The prebuilt cross sysroots have no versioned glibc targets. A supplied toolchain can provide its own.
+	const versioned = {
+		host: "aarch64-linux",
+		target: "x86_64-unknown-linux-gnu2.37",
+	};
+	let message;
+	try {
+		await sdk.arg({ ...versioned, toolchain: "llvm" });
+	} catch (error) {
+		if (!(error instanceof Error)) throw error;
+		message = error.message;
+	}
+	tg.assert(
+		message?.includes(versioned.target),
+		"expected a diagnostic naming the unavailable LLVM sysroot",
+	);
+	await sdk.arg({ ...versioned, toolchain: await tg.directory() });
+
 	for (const host of std.triple.allHosts) {
 		const args = await Promise.all(
 			sdkTestArgs(host).map((arg) => sdk.arg({ host }, arg)),
@@ -1704,34 +1852,48 @@ export async function testSdkArgs() {
 			const key = JSON.stringify(arg);
 			tg.assert(!configurations.has(key), `duplicate SDK configuration ${key}`);
 			configurations.add(key);
+		}
+		// Every configuration must have a matching row with the linker proxy toggled.
+		for (const arg of args) {
+			const other = { ...arg, proxyLinker: !arg.proxyLinker };
 			tg.assert(
-				arg.linker === undefined || arg.proxyLinker,
-				`the alternate linker requires a proxy in ${key}`,
+				configurations.has(JSON.stringify(other)),
+				`missing the other proxy setting for ${JSON.stringify(arg)}`,
 			);
 		}
-		if (std.triple.os(host) === "linux") {
-			for (const proxyLinker of [true, false]) {
-				const native = args.filter(
-					(arg) => arg.host === arg.target && arg.proxyLinker === proxyLinker,
-				);
-				tg.assert(
-					native.some(
-						(arg) =>
-							arg.toolchain === "llvm" &&
-							std.triple.environment(arg.host) === "musl",
-					),
-					`the ${host} matrix is missing LLVM with musl and proxyLinker=${proxyLinker}`,
-				);
-				tg.assert(
-					native.some(
-						(arg) =>
-							std.triple.environment(arg.host) === "gnu" &&
-							std.triple.environmentVersion(arg.host) === "2.37",
-					),
-					`the ${host} matrix is missing glibc 2.37 and proxyLinker=${proxyLinker}`,
-				);
-			}
+		const enabled = args.filter((arg) => arg.proxyLinker);
+		const native = enabled.filter((arg) => arg.host === arg.target);
+		const cross = enabled.filter((arg) => arg.host !== arg.target);
+		if (std.triple.os(host) === "darwin") {
+			tg.assert(
+				native.length === 1 && cross.length === 1,
+				`expected native and cross SDKs for ${host}`,
+			);
+			continue;
 		}
+		// Each compiler has three named linkers, in addition to the default runtime combinations.
+		for (const group of [native, cross]) {
+			const names = group
+				.filter((arg) => arg.linker)
+				.map((arg) => `${arg.toolchain}-${arg.linker}`);
+			tg.assert(
+				new Set(names).size === 6,
+				`missing a compiler and linker pair for ${host}`,
+			);
+		}
+		tg.assert(
+			native.some(
+				(arg) =>
+					arg.toolchain === "llvm" &&
+					std.triple.environment(arg.host) === "musl",
+			),
+			`missing native musl Clang for ${host}`,
+		);
+		tg.assert(
+			native.some((arg) => std.triple.environmentVersion(arg.host) === "2.37"),
+			`missing glibc 2.37 for ${host}`,
+		);
+		tg.assert(cross.length === 15, `incomplete cross SDK matrix for ${host}`);
 	}
 	return true;
 }

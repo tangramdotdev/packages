@@ -24,7 +24,7 @@ export type Arg = {
 	linker?: boolean;
 	/** Optional linker to use. If omitted, the linker provided by the toolchain matching the requested arguments will be used. */
 	linkerExe?: tg.File | tg.Symlink | tg.Template | null;
-	/** The name that `-fuse-ld` selects the linker by, such as `mold`. A GCC toolchain then also provides the ld proxy as `ld.<name>`, so that a build that selects the linker by name, such as with the rustflags in a user's Cargo configuration, uses the proxy. */
+	/** The name that `-fuse-ld` selects the linker by, such as `mold`. A GCC toolchain then also provides the selected linker as `ld.<name>`, so that a build that selects the linker by name, such as with the rustflags in a user's Cargo configuration, uses the proxy. */
 	linkerName?: string;
 	/** The triple of the computer the toolchain being proxied produces binaries for. */
 	host?: string | null;
@@ -70,75 +70,58 @@ export async function env(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		);
 	}
 
-	if (!proxyCompiler && !proxyLinker && !proxyStrip && !proxyInstallNameTool) {
+	const configureLinker = proxyLinker || arg.linkerExe != null;
+	if (
+		!proxyCompiler &&
+		!configureLinker &&
+		!proxyStrip &&
+		!proxyInstallNameTool
+	) {
 		return buildToolchainDir;
 	}
 
-	if (!proxyLinker && arg.linkerExe !== undefined) {
-		throw new Error(
-			"Received a linkerExe argument, but linker is not being proxied",
-		);
-	}
-
-	const {
-		cc: cc_,
-		cxx: cxx_,
-		fortran,
-		directory,
-		flavor,
-		ld,
-		ldso,
-		libDir,
-		strip,
-	} = await std.sdk.toolchainComponents({
-		env: buildToolchain,
-		host: build,
-		target: host,
-	});
-
-	let cc: tg.File | tg.Symlink = cc_;
-	let cxx: tg.File | tg.Symlink = cxx_;
-	const isLlvm = flavor === "llvm";
+	const { cc, cxx, fortran, directory, flavor, ld, ldso, libDir, strip } =
+		await std.sdk.toolchainComponents({
+			env: buildToolchain,
+			host: build,
+			target: host,
+		});
 
 	const originalBinDir = tg.Directory.expect(
 		await buildToolchainDir.get("bin"),
 	);
-	let replacements: Record<string, tg.Unresolved<tg.Artifact | null>> = {};
+	const replacements: Record<string, tg.Unresolved<tg.Artifact | null>> = {};
 
-	if (proxyLinker) {
+	if (configureLinker) {
 		const isCross = build !== host;
 		const prefix = isCross ? `${host}-` : ``;
 
-		// Construct the ld proxy.
-		const ldProxyArtifact = await ldProxy({
-			buildToolchain: buildToolchainDir,
-			build,
-			...(arg?.embedWrapper !== undefined
-				? { embedWrapper: arg.embedWrapper }
-				: {}),
-			linker:
-				arg.linkerExe ??
-				(os === "linux" && isLlvm ? await tg`${directory}/bin/ld.lld` : ld),
-			...(ldso !== undefined
-				? { interpreter: ldso, interpreterLibraryPath: libDir }
-				: {}),
-			host,
-		});
-		if (isLlvm) {
-			cc = tg.File.expect(await directory.get(`bin/${prefix}clang`));
-			cxx = isCross
-				? tg.File.expect(await directory.get(`bin/${prefix}clang++`))
-				: cc;
-		}
+		// Select the linker independently of whether its outputs are wrapped.
+		const linker =
+			arg.linkerExe ??
+			(os === "linux" && flavor === "llvm"
+				? await tg`${directory}/bin/ld.lld`
+				: ld);
+		const selected = proxyLinker
+			? await ldProxy({
+					buildToolchain: buildToolchainDir,
+					build,
+					...(arg?.embedWrapper !== undefined
+						? { embedWrapper: arg.embedWrapper }
+						: {}),
+					linker,
+					...(ldso !== undefined
+						? { interpreter: ldso, interpreterLibraryPath: libDir }
+						: {}),
+					host,
+				})
+			: await tg.symlink(linker);
 
-		// Construct wrappers that always pass the ld proxy.
-		let wrappedCC;
-		let wrappedCXX;
-		let wrappedGFortran;
+		// Route the compiler drivers through the selected linker.
 		switch (flavor) {
 			case "gnu": {
-				const ldProxyDir = tg.directory({
-					ld: ldProxyArtifact,
+				const linkerDir = tg.directory({
+					ld: selected,
 					...(arg.linkerName !== undefined
 						? { [`ld.${arg.linkerName}`]: tg.symlink("ld") }
 						: {}),
@@ -148,43 +131,38 @@ export async function env(...args: tg.Args<Arg>): Promise<tg.Directory> {
 					target: host,
 					toolchainDir: directory,
 				});
-				wrappedCC = await std.wrap(cc, {
-					args: [tg`-B${ldProxyDir}`, ...(ccArgs ?? [])],
-					buildToolchain: buildToolchainDir,
-					host: build,
-				});
-				wrappedCXX = await std.wrap(cxx, {
-					args: [tg`-B${ldProxyDir}`, ...(cxxArgs ?? [])],
-					buildToolchain: buildToolchainDir,
-					host: build,
-				});
+				// GCC searches -B directories in order. Put the selected linker before any inherited ones.
+				const linkerArgs = tg.Mutation.prepend<tg.Template.Arg[]>([
+					tg`-B${linkerDir}`,
+				]);
+				const wrapCompiler = (
+					compiler: tg.Symlink,
+					args: tg.Args<tg.Template.Arg>,
+				) =>
+					std.wrap(
+						compiler,
+						{ args, buildToolchain: buildToolchainDir, host: build },
+						{ args: linkerArgs },
+					);
+				replacements[`${prefix}gcc`] = wrapCompiler(cc, ccArgs);
+				replacements[`${prefix}g++`] = wrapCompiler(cxx, cxxArgs);
 				if (fortran) {
-					wrappedGFortran = await std.wrap(fortran, {
-						args: [tg`-B${ldProxyDir}`, ...(fortranArgs ?? [])],
-						buildToolchain: buildToolchainDir,
-						host: build,
-					});
+					replacements[`${prefix}gfortran`] = wrapCompiler(
+						fortran,
+						fortranArgs,
+					);
 				}
-
-				if (isCross) {
-					replacements[`${host}-cc`] = tg.symlink(`${prefix}gcc`);
-					replacements[`${host}-c++`] = tg.symlink(`${prefix}g++`);
-					replacements[`${host}-gcc`] = wrappedCC;
-					replacements[`${host}-g++`] = wrappedCXX;
-					if (fortran) {
-						replacements[`${host}-gfortran`] = wrappedGFortran ?? null;
-					}
-				} else {
-					replacements.cc = tg.symlink("gcc");
+				if (arg.linkerExe != null) {
+					replacements[`${prefix}ld`] = selected;
+				}
+				replacements[`${prefix}cc`] = tg.symlink(`${prefix}gcc`);
+				replacements[`${prefix}c++`] = tg.symlink(`${prefix}g++`);
+				if (!isCross) {
 					replacements[`${host}-cc`] = tg.symlink("gcc");
-					replacements["c++"] = tg.symlink("g++");
 					replacements[`${host}-c++`] = tg.symlink("g++");
-					replacements.gcc = wrappedCC;
 					replacements[`${host}-gcc`] = tg.symlink("gcc");
-					replacements["g++"] = wrappedCXX;
 					replacements[`${host}-g++`] = tg.symlink("g++");
 					if (fortran) {
-						replacements.gfortran = wrappedGFortran ?? null;
 						replacements[`${host}-gfortran`] = tg.symlink("gfortran");
 					}
 				}
@@ -196,26 +174,22 @@ export async function env(...args: tg.Args<Arg>): Promise<tg.Directory> {
 					target: host,
 					toolchainDir: directory,
 				});
-				const darwinCross = isCross && std.triple.os(build) === "darwin";
-				// Select the ld proxy in a configuration file beside it, because clang does not report an argument from a configuration file as unused, so that a compile-only invocation with -Werror succeeds.
-				const ldConfig = darwinCross
-					? await tg.directory({
-							"clang.cfg": tg.file("--ld-path=<CFGDIR>/ld\n"),
-							ld: ldProxyArtifact,
-						})
-					: undefined;
+				// A Clang configuration keeps link-only options out of compile-only diagnostics.
+				const ldConfig =
+					isCross || os === "linux"
+						? await tg.directory({
+								"clang.cfg": tg.file("--ld-path=<CFGDIR>/ld\n"),
+								ld: selected,
+							})
+						: undefined;
 				const wrapCompiler = async (
-					compiler: tg.File | tg.Symlink,
-					name: string,
+					compiler: tg.Symlink,
 					args: tg.Args<tg.Template.Arg>,
 				) => {
-					// Run the raw driver so frontend invocations do not reenter the wrapper.
-					const executable = darwinCross
-						? await tg.symlink({
-								artifact: directory,
-								path: `bin/${prefix}${name}`,
-							})
-						: compiler;
+					// Only native macOS needs the raw compiler to avoid reentering the wrapper.
+					const executable = ldConfig
+						? compiler
+						: tg.File.expect(await cc.resolve());
 					return std.wrap(executable, {
 						args: [
 							...args,
@@ -226,26 +200,16 @@ export async function env(...args: tg.Args<Arg>): Promise<tg.Directory> {
 						buildToolchain: buildToolchainDir,
 						env,
 						host: build,
-						...(darwinCross ? { interpreter: null } : {}),
+						...(ldConfig ? { interpreter: null } : {}),
 						// On Linux, do not wrap in place.
 						merge: os === "darwin",
 					});
 				};
-				wrappedCC = wrapCompiler(cc, "clang", clangArgs);
-				wrappedCXX = wrapCompiler(cxx, "clang++", clangxxArgs);
-				if (isCross) {
-					replacements[`${host}-clang`] = wrappedCC;
-					replacements[`${host}-clang++`] = wrappedCXX;
-					replacements[`${host}-cc`] = tg.symlink(`${host}-clang`);
-					replacements[`${host}-c++`] = tg.symlink(`${host}-clang++`);
-					replacements[`${host}-ld`] = ldProxyArtifact;
-				} else {
-					replacements.clang = wrappedCC;
-					replacements["clang++"] = wrappedCXX;
-					replacements.cc = tg.symlink("clang");
-					replacements["c++"] = tg.symlink("clang++");
-					replacements["ld"] = ldProxyArtifact;
-				}
+				replacements[`${prefix}clang`] = wrapCompiler(cc, clangArgs);
+				replacements[`${prefix}clang++`] = wrapCompiler(cxx, clangxxArgs);
+				replacements[`${prefix}cc`] = tg.symlink(`${prefix}clang`);
+				replacements[`${prefix}c++`] = tg.symlink(`${prefix}clang++`);
+				replacements[`${prefix}ld`] = selected;
 			}
 		}
 	}
