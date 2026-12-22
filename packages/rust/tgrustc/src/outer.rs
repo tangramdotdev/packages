@@ -683,7 +683,8 @@ pub(crate) async fn process_output_or_exit(
 			&& let Ok(object) = output.clone().try_unwrap_object()
 			&& let Ok(output_dir) = object.try_unwrap_directory()
 		{
-			forward_logs(&output_dir, &[], false).await?;
+			// A failed compilation has no new metadata to report. Cargo may already have received the early notification.
+			forward_logs(&output_dir, &[], true).await?;
 		}
 		eprintln!(
 			"tgrustc: {label} exited {}. tangram log {process_id}",

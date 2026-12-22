@@ -240,7 +240,10 @@ async fn attach_source(
 		.build()?;
 	file.store().await?;
 
-	// Check out the file over the path.
+	// Rustc can still read the metadata while it builds the library. Replace the file atomically so the path never disappears.
+	let temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())
+		.map_err(|error| tg::error!(!error, "failed to create a temporary file"))?
+		.into_temp_path();
 	let artifact = tg::Artifact::from(file);
 	let referent = artifact.to_referent();
 	let arg = tg::checkout::Arg {
@@ -249,9 +252,12 @@ async fn attach_source(
 		force: true,
 		lock: Some(tg::checkout::Lock::Attr),
 		nodes: vec![referent.clone().map(Into::into)],
-		path: Some(path.to_owned()),
+		path: Some(temporary.to_path_buf()),
 	};
 	tg::checkout(arg).await?;
+	temporary
+		.persist(path)
+		.map_err(|error| tg::error!(!error, "failed to replace the compiler output"))?;
 
 	Ok(referent)
 }
