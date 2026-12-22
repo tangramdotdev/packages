@@ -260,6 +260,14 @@ export async function toolchain(...args: tg.Args<LLVMArg>) {
 		}
 	}
 
+	// The stage 2 binaries name the sysroot's dynamic linker by its store path. The musl wrapper needs this dependency to find the exact loader.
+	await sysroot.store();
+	const withSysroot = (file: tg.File) =>
+		tg.file(file, {
+			executable: true,
+			dependencies: { [sysroot.id]: sysroot },
+		});
+
 	// Wrap all ELF binaries in the bin directory, except clang-XX which has
 	// $ORIGIN RPATH and must not be wrapped to preserve /proc/self/exe for -cc1.
 	const majorVersion = llvmMajorVersion();
@@ -269,7 +277,7 @@ export async function toolchain(...args: tg.Args<LLVMArg>) {
 		if (artifact instanceof tg.File && name !== clangBinaryName) {
 			const { format } = await std.file.executableMetadata(artifact);
 			if (format === "elf") {
-				const unwrapped = binDir.get(name).then(tg.File.expect);
+				const unwrapped = isMusl ? withSysroot(artifact) : artifact;
 				const wrapped = std.wrap(unwrapped, {
 					libraryPaths,
 				});
@@ -280,14 +288,10 @@ export async function toolchain(...args: tg.Args<LLVMArg>) {
 		}
 	}
 
-	// The unwrapped clang binary names the sysroot's dynamic linker by its store path. Reference the sysroot so that the dynamic linker is present wherever clang runs.
-	await sysroot.store();
+	// Keep the loader available to the unwrapped compiler too.
 	const clangBinary = await binDir.get(clangBinaryName).then(tg.File.expect);
 	llvmArtifact = await tg.directory(llvmArtifact, {
-		[`bin/${clangBinaryName}`]: tg.file(clangBinary, {
-			executable: true,
-			dependencies: { [sysroot.id]: sysroot },
-		}),
+		[`bin/${clangBinaryName}`]: withSysroot(clangBinary),
 	});
 
 	// Replace clang and clang++ with shell scripts that exec the unwrapped clang binary.
