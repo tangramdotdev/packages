@@ -141,6 +141,7 @@ const testTiers: Record<string, Tier> = {
 	"process.tg.ts#testBuildTemplate": "sdk",
 	"process.tg.ts#testDollar": "sdk",
 	"sdk.tg.ts#testDefault": "sdk",
+	"sdk.tg.ts#testSdkArgs": "bootstrap",
 	"sdk/gnu/toolchain.tg.ts#testCanadianCross": "sdk",
 	"sdk/gnu/toolchain.tg.ts#testCompilerEnv": "bootstrap",
 	"sdk/llvm.tg.ts#testLinuxSysroot": "bootstrap",
