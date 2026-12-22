@@ -2532,6 +2532,7 @@ dependencies = [
  "futures",
  "proxy",
  "rustix",
+ "serde_json",
  "tangram_client",
  "tempfile",
  "tokio",

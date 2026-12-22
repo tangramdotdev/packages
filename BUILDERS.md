@@ -50,6 +50,10 @@ Set `channel` to `"stable"` (the package’s pinned release), `"beta"`, `"nightl
 
 Fully proxied builds default to 256 Cargo jobs on the host and in a sandbox so Tangram can schedule compilation. Workspace passthrough and builds without the proxy keep Cargo's default. Use `parallelJobs` for a build, `CARGO_BUILD_JOBS` in the environment, or Cargo's `--jobs` on the command line.
 
+Sandboxed Cargo builds request a 1 GiB minimum and a 4 GiB maximum by default. Building the compiler proxy itself or Nushell reserves the full 4 GiB. Use `memory` to override the Cargo sandbox's bounds and `proxyMemory` to set bounds for each proxied compiler and build script. Both accept byte counts for a maximum, `{ min, max }` with either bound optional, or `null` for the runner's defaults.
+
+Cargo keeps its minimum while waiting for child processes. Leave enough capacity for at least one child when setting `proxyMemory`. The proxy requests no additional minimum by default. For example, `cargo.build({ source, proxyMemory: { min: 256 * 1024 ** 2 } })` reserves 256 MiB for each proxied process.
+
 Offline builds use `--frozen`. A host build can fetch missing dependencies while preserving the existing lockfile with `cargo.build({ source: ".", network: true, locked: true })`. With network access and no `locked` option, Cargo can update the lockfile. Bootstrap leaves these choices to the caller.
 
 By default the Cargo wrapper proxies the workspace and dependencies. With `TGRUSTC_PASSTHROUGH=1` it leaves workspace crates and build scripts local for incremental development. Use `passthrough: true` or `false` to override the variable for one packaged build. Older Cargo layouts can fall back to local compilation. Use `proxy: false` to disable the compiler proxy. The selected linker still controls executable wrapping. Use `unwrapped` for an explicit native export. A host build with `unwrapped` cannot request passthrough.

@@ -15,6 +15,7 @@ export async function test() {
 	await Promise.all([
 		testProjectChannel(),
 		testTargetSelection(),
+		testMemory(),
 		testDependencyOverrides(),
 		testConfig(),
 		testDevelopmentOverrides(),
@@ -1253,6 +1254,28 @@ export async function testDependencyOverrides() {
 	tg.assert(replaced.dependencies.pcre2 === undefined);
 	const cleared = await arg(base, { dependencies: tg.Mutation.unset() });
 	tg.assert(cleared.dependencies === undefined);
+}
+
+/** Reserve memory for sandboxed Cargo independently of its compiler processes. */
+export async function testMemory() {
+	const source = await tg.directory();
+	const options = await arg({ source });
+	tg.assert(typeof options.memory === "object" && options.memory !== null);
+	tg.assert(options.memory.min === 1024 ** 3);
+	tg.assert(options.memory.max === 4 * 1024 ** 3);
+	tg.assert(options.proxyMemory === undefined);
+	tg.assert((await arg({ source: "." })).memory === undefined);
+
+	const memory = 2 * 1024 ** 3;
+	const proxyMemory = { min: 256 * 1024 ** 2 };
+	const custom = await arg(options, { memory, proxyMemory });
+	tg.assert(custom.memory === memory);
+	tg.assert(
+		typeof custom.proxyMemory === "object" &&
+			custom.proxyMemory?.min === proxyMemory.min,
+	);
+	const cleared = await arg(custom, { memory: null, proxyMemory: null });
+	tg.assert(cleared.memory === null && cleared.proxyMemory === null);
 }
 
 /** Validate source and target ownership before installing a toolchain. */

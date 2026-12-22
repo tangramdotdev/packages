@@ -34,7 +34,10 @@ export function source() {
 export type Arg = cargo.Arg;
 
 export async function self(...args: tg.Args<Arg>) {
-	const arg = await cargo.arg({ source: source() }, ...args);
+	const arg = await cargo.arg(
+		{ source: source(), memory: { min: 4 * 1024 ** 3, max: 4 * 1024 ** 3 } },
+		...args,
+	);
 	return cargo.build(arg, std.args.optional("env", await bindgenEnv(arg)));
 }
 

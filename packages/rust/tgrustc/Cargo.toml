@@ -24,6 +24,7 @@ result_large_err = "allow"
 futures = { version = "0.3", default-features = false, features = ["alloc"] }
 proxy = { path = "../../std/packages/proxy" }
 rustix = { version = "1", features = ["stdio"] }
+serde_json = "1"
 tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "672b46bdb65c78725b211b17a9db077a37d8fc14" }
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = ["fs", "rt", "sync"] }

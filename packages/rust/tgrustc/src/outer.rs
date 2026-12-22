@@ -91,7 +91,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		.crate_name
 		.as_deref()
 		.map_or_else(|| "rustc".to_owned(), |c| format!("rustc {c}"));
-	let process_arg = sandbox(name, executable, spawn_args, env);
+	let process_arg = sandbox(name, executable, spawn_args, env)?;
 
 	// Everything up to here is preparation: the source and driver check-ins,
 	// and the arg and env rewriting.
@@ -233,12 +233,18 @@ pub(crate) fn sandbox(
 	executable: tg::command::Executable,
 	args: tg::value::Array,
 	env: tg::value::Map,
-) -> tg::process::Arg {
-	tg::process::Arg {
+) -> tg::Result<tg::process::Arg> {
+	let memory = match std::env::var_os("TGRUSTC_MEMORY") {
+		Some(value) => serde_json::from_slice(value.as_encoded_bytes())
+			.map_err(|error| tg::error!(!error, "invalid TGRUSTC_MEMORY"))?,
+		None => None,
+	};
+	Ok(tg::process::Arg {
 		args,
 		env,
 		executable: Some(executable),
 		host: Some(tg::host::current().to_owned()),
+		memory,
 		name: Some(name),
 		retry: std::env::var("TGRUSTC_RETRY").is_ok_and(|value| value == "1"),
 		sandbox: Some(tg::process::SandboxArg::Bool(true)),
@@ -246,7 +252,7 @@ pub(crate) fn sandbox(
 		stdin: tg::process::Stdio::Null,
 		stdout: tg::process::Stdio::Log,
 		..Default::default()
-	}
+	})
 }
 
 // Spawn a single process with its complete environment. Read early metadata only while a new compilation runs.

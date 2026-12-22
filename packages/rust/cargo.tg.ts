@@ -33,6 +33,8 @@ export type Arg = ToolchainArg &
 		passthrough?: boolean;
 		/** Fully proxied builds default to 256 jobs. */
 		parallelJobs?: number;
+		/** Memory bounds in bytes for each proxied compiler or build script. */
+		proxyMemory?: number | tg.Sandbox.Resource | null;
 		/** Declare variables here to pass them to every proxied compilation. */
 		env?: std.env.Arg;
 		deps?: std.deps.ConfigArg;
@@ -56,7 +58,7 @@ export type ResolvedArg = Arg & {
 /** Build with the selected toolchain and package only the artifacts Cargo reports. */
 export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 	const options = await arg(...args);
-	const { memory = { max: 4 * 1024 ** 3 }, unwrapped } = options;
+	const { unwrapped } = options;
 	const host = rustTriple(options.build);
 	const target = rustTriple(options.target ?? options.host);
 	const { tools, env } = await buildEnv(options, host, target);
@@ -74,7 +76,7 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 			checksum: options.checksum ?? null,
 			debug: options.debug ?? false,
 			env,
-			memory,
+			memory: options.memory ?? null,
 			network: options.network ?? false,
 			phases: [phases, options.phases ?? []].flat(),
 			processName: options.processName ?? null,
@@ -135,6 +137,11 @@ export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
 		sandbox || !(merged.unwrapped && merged.passthrough),
 		"an unwrapped host build does not support passthrough",
 	);
+	// Reserve memory for Cargo even when the runner reduces the maximum under load.
+	if (sandbox && merged.memory === undefined)
+		merged.memory = { min: 1024 ** 3, max: 4 * 1024 ** 3 };
+	if (merged.proxyMemory !== undefined && merged.proxyMemory !== null)
+		merged.proxyMemory = tg.Sandbox.Resource.from(merged.proxyMemory);
 	const host = merged.host ?? std.triple.host();
 	return {
 		...merged,
