@@ -34,6 +34,8 @@ export async function proxy(...args: tg.Args<cargo.Arg>) {
 		{
 			source: source(),
 			manifestSubdir: "rust/tgrustc",
+			// Cargo compiles the proxy and its dependencies in this sandbox.
+			memory: { min: 4 * 1024 ** 3, max: 4 * 1024 ** 3 },
 			proxy: false,
 			profile: "dev",
 			useCargoVendor: true,
@@ -59,6 +61,8 @@ export async function buildEnv(arg: cargo.ResolvedArg) {
 			);
 		}
 	}
+	if (arg.proxyMemory !== undefined)
+		settings.TGRUSTC_MEMORY = JSON.stringify(arg.proxyMemory);
 	if (arg.passthrough !== undefined)
 		settings.TGRUSTC_PASSTHROUGH = arg.passthrough ? "1" : "0";
 	return settings;
@@ -120,6 +124,7 @@ export async function testCodegen() {
 
 	const result = await cargo.build({
 		source,
+		proxyMemory: { min: 256 * 1024 ** 2, max: 1024 ** 3 },
 	});
 	console.log("testCodegen result", result.id);
 

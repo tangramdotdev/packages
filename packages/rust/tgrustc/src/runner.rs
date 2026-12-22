@@ -73,7 +73,7 @@ pub async fn run() -> tg::Result<()> {
 	let mut args = vec![tg::Value::Template(script_template)];
 	args.extend(extra_args.map(tg::Value::from));
 	let name = format!("build-script {crate_name}");
-	let process_arg = outer::sandbox(name, executable, args, env);
+	let process_arg = outer::sandbox(name, executable, args, env)?;
 	let outer::Spawned {
 		cached,
 		command_id,
