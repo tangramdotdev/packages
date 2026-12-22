@@ -1,6 +1,6 @@
 use crate::{
 	args::{self, Args},
-	caller, checkout, driver, early, launcher, record, source,
+	checkout, driver, early, launcher, record, source,
 };
 use futures::{FutureExt as _, StreamExt as _, future};
 use std::{
@@ -87,14 +87,6 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	)
 	.await?;
 
-	// Only a compilation that writes a depfile can report which variables it reads.
-	let excluded = if args.emits_dep_info() {
-		let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
-		caller::exclude_env(&mut env, out_dir.as_deref())?
-	} else {
-		tg::value::Map::new()
-	};
-
 	let name = args
 		.crate_name
 		.as_deref()
@@ -121,7 +113,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		command_id,
 		outcome,
 		process_id,
-	} = spawn_excluding(process_arg, excluded, env_deps, early.as_ref()).await?;
+	} = spawn(process_arg, early.as_ref()).await?;
 	timing.spawn = spawn_start.elapsed();
 	let display_name = display_crate_name(args.crate_name.as_deref());
 
@@ -176,12 +168,9 @@ impl Early {
 		self.reported.lock().unwrap().clone()
 	}
 
-	// Materialize the metadata that the driver reported and report it to Cargo, unless the proxy has reported the metadata already or will spawn the compilation again with variables that it left out, which can change the metadata.
-	async fn report(&self, report: early::Report, excluded: &tg::value::Map) -> tg::Result<()> {
+	// Tell Cargo as soon as the metadata is ready.
+	async fn report(&self, report: early::Report) -> tg::Result<()> {
 		if self.reported.lock().unwrap().is_some() {
-			return Ok(());
-		}
-		if !caller::needed(excluded, report.env.as_ref(), false).is_empty() {
 			return Ok(());
 		}
 		let artifact = tg::Artifact::with_referent(report.artifact);
@@ -203,12 +192,7 @@ impl Early {
 	}
 
 	// Read the reports on the stdout of a running process until the process finishes.
-	async fn read(
-		&self,
-		process: &tg::Process,
-		excluded: &tg::value::Map,
-		mut finished: tokio::sync::oneshot::Receiver<()>,
-	) {
+	async fn read(&self, process: &tg::Process, mut finished: tokio::sync::oneshot::Receiver<()>) {
 		let options = tg::process::stdio::read::Options {
 			streams: vec![tg::process::stdio::Stream::Stdout],
 			..Default::default()
@@ -232,7 +216,7 @@ impl Early {
 				else {
 					continue;
 				};
-				if let Err(error) = self.report(report, excluded).await {
+				if let Err(error) = self.report(report).await {
 					eprintln!(
 						"tgrustc: failed to report the metadata early: {}",
 						error.trace()
@@ -265,45 +249,11 @@ pub(crate) fn sandbox(
 	}
 }
 
-// Spawn again with any excluded variables the process reports reading.
-// Count a cache hit only when every spawn was cached.
-pub(crate) async fn spawn_excluding(
-	mut arg: tg::process::Arg,
-	mut excluded: tg::value::Map,
-	read: impl AsyncFn(&tg::process::Outcome) -> tg::Result<Option<BTreeSet<String>>>,
-	early: Option<&Early>,
-) -> tg::Result<Spawned> {
-	let mut cached = true;
-	loop {
-		let early = early.map(|early| (early, &excluded));
-		let mut spawned = spawn_with(arg.clone(), early).boxed().await?;
-		append_spawn_log(&spawned.process_id);
-		cached &= spawned.cached;
-		spawned.cached = cached;
-		if excluded.is_empty() {
-			return Ok(spawned);
-		}
-		let read = read(&spawned.outcome).await?;
-		let failed = spawned.outcome.exit != 0;
-		let names = caller::needed(&excluded, read.as_ref(), failed);
-		if names.is_empty() {
-			return Ok(spawned);
-		}
-		for name in names {
-			if let Some(value) = excluded.remove(&name) {
-				arg.env.insert(name, value);
-			}
-		}
-	}
-}
-
-// Spawn a process and wait for it, getting its command while it runs, and read the reports of its metadata while it runs, unless it is a cache hit, whose outputs are all ready.
-async fn spawn_with(
-	arg: tg::process::Arg,
-	early: Option<(&Early, &tg::value::Map)>,
-) -> tg::Result<Spawned> {
-	let process: tg::Process =
-		tg::Process::spawn(arg, tg::process::spawn::Options::default()).await?;
+// Spawn a single process with its complete environment. Read early metadata only while a new compilation runs.
+pub(crate) async fn spawn(arg: tg::process::Arg, early: Option<&Early>) -> tg::Result<Spawned> {
+	let process: tg::Process = tg::Process::spawn(arg, tg::process::spawn::Options::default())
+		.boxed()
+		.await?;
 	let process_id = process.id().unwrap_right().clone();
 	let cached = process.cached().unwrap_or(false);
 	let wait = future::try_join(
@@ -311,14 +261,14 @@ async fn spawn_with(
 		process.wait(tg::process::wait::Options::default()),
 	);
 	let (command, outcome) = match early.filter(|_| !cached) {
-		Some((early, excluded)) => {
+		Some(early) => {
 			let (finished, receiver) = tokio::sync::oneshot::channel();
 			let wait = async move {
 				let output = wait.await;
 				let _ = finished.send(());
 				output
 			};
-			let (output, ()) = future::join(wait, early.read(&process, excluded, receiver)).await;
+			let (output, ()) = future::join(wait, early.read(&process, receiver)).await;
 			output?
 		},
 		None => wait.await?,
@@ -327,6 +277,7 @@ async fn spawn_with(
 		tg::Either::Left(command) => command.id()?,
 		tg::Either::Right(command) => command.id(),
 	};
+	append_spawn_log(&process_id);
 	let spawned = Spawned {
 		cached,
 		command_id,
@@ -389,13 +340,8 @@ async fn build_env(
 	rustc: &str,
 	source: &source::Source,
 ) -> tg::Result<(tg::value::Map, tg::Artifact, Vec<(String, PathBuf)>)> {
-	// Preserve typed inputs, but use the live values so shell overrides take effect.
-	let mut env = tg::process::env::env()?;
-	remove_denied_strings(&mut env);
-	let variables = env
-		.keys()
-		.filter(|name| *name != "OUT_DIR" && !name.starts_with("CARGO_MANIFEST_"))
-		.filter_map(|name| Some((name.clone(), std::env::var(name).ok()?)));
+	let mut env = environment()?;
+	let variables = live_variables(&env);
 	let values = future::try_join_all(variables.map(|(name, raw)| async move {
 		let value = proxy::environment_value(&name, &raw, template_from_path).await?;
 		Ok::<_, tg::Error>((name, value))
@@ -438,8 +384,6 @@ async fn build_env(
 		prepend_sdk_to_path(&mut env, sdk);
 	}
 
-	// A shell override can replace an artifact with a host path.
-	env.retain(|key, value| value.is_template() || (value.is_string() && !is_denied_host_env(key)));
 	env.insert("TGRUSTC_DRIVER".to_owned(), "1".to_owned().into());
 	Ok((env, toolchain_artifact, files))
 }
@@ -453,13 +397,24 @@ pub(crate) async fn checkin_source_files(
 	};
 	let mut files = Vec::new();
 	for (name, value) in env.iter_mut() {
-		let tg::Value::String(string) = value else {
-			continue;
-		};
-		if is_denied_host_env(name) || is_test_executable(name) {
+		if is_test_executable(name) || name == "CARGO_MANIFEST_PATH" || has_secret(value) {
 			continue;
 		}
-		let path = PathBuf::from(&*string);
+		// A path into a source in the store has already become a template of the entire source.
+		// Use the original path to check in only the named file, as for a live workspace.
+		let path = match value {
+			tg::Value::String(string) => PathBuf::from(&*string),
+			tg::Value::Template(_) => {
+				let Some(path) = std::env::var_os(name).map(PathBuf::from) else {
+					continue;
+				};
+				if !path.starts_with(&source_dir) {
+					continue;
+				}
+				path
+			},
+			_ => continue,
+		};
 		let Some((artifact, subpath)) = source::checkin_file(&path, &source_dir).await? else {
 			continue;
 		};
@@ -515,44 +470,6 @@ fn append_spawn_log(process_id: &tg::process::Id) {
 	}
 }
 
-// Read the names of the variables that a compilation reads from the dependency information in its output, whether or not it succeeded, or return nothing if the output holds none.
-async fn env_deps(outcome: &tg::process::Outcome) -> tg::Result<Option<BTreeSet<String>>> {
-	let Some(output) = outcome
-		.output
-		.clone()
-		.and_then(|output| output.try_unwrap_object().ok())
-		.and_then(|object| object.try_unwrap_directory().ok())
-	else {
-		return Ok(None);
-	};
-	let Some(build) = output
-		.try_get("build")
-		.await?
-		.and_then(|artifact| artifact.try_unwrap_directory().ok())
-	else {
-		return Ok(None);
-	};
-	let mut names = None;
-	for (name, artifact) in build.entries().await? {
-		if Path::new(&name)
-			.extension()
-			.is_none_or(|extension| extension != "d")
-		{
-			continue;
-		}
-		let Ok(file) = artifact.try_unwrap_file() else {
-			continue;
-		};
-		let Some(dep_info) = source::parse_dep_info(&file.text().await?) else {
-			return Ok(None);
-		};
-		names
-			.get_or_insert_with(BTreeSet::new)
-			.extend(dep_info.env.into_iter().map(|(name, _)| name));
-	}
-	Ok(names)
-}
-
 async fn materialize_outputs(
 	output_dir: &tg::Directory,
 	out_dir: &Path,
@@ -565,7 +482,7 @@ async fn materialize_outputs(
 		.try_unwrap_directory()
 		.map_err(|_| tg::error!("expected build/ to be a directory"))?;
 
-	// Leave the metadata that the proxy reported in place, because Cargo has started the crate's dependents, which can be reading it. Replace it if the output holds other metadata, as when the proxy spawned a failed compilation again with the variables that it left out, so that the metadata matches the library beside it.
+	// Leave the reported metadata in place while dependents read it unless the final artifact differs.
 	let mut stale = None;
 	let materialized = match reported {
 		Some((name, artifact)) => {
@@ -766,7 +683,8 @@ pub(crate) async fn process_output_or_exit(
 			&& let Ok(object) = output.clone().try_unwrap_object()
 			&& let Ok(output_dir) = object.try_unwrap_directory()
 		{
-			forward_logs(&output_dir, &[], false).await?;
+			// A failed compilation has no new metadata to report. Cargo may already have received the early notification.
+			forward_logs(&output_dir, &[], true).await?;
 		}
 		eprintln!(
 			"tgrustc: {label} exited {}. tangram log {process_id}",
@@ -784,47 +702,54 @@ pub(crate) async fn process_output_or_exit(
 	Ok(output_dir)
 }
 
-// Proxy settings belong to this invocation. Typed tool paths can cross into the sandbox.
-fn remove_denied_strings(env: &mut tg::value::Map) {
-	env.retain(|key, value| {
-		!is_denied_host_env(key) || (value.is_template() && !key.starts_with("TGRUSTC_"))
-	});
+// Both rustc and the build script inherit the environment Cargo supplied. Each sandbox provides its own Tangram connection, working directory and temporary directory.
+pub(crate) fn environment() -> tg::Result<tg::value::Map> {
+	let mut env = tg::process::env::env()?;
+	let host = crate::host_cargo();
+	env.retain(|name, value| inherited(name, value, host));
+	Ok(env)
 }
 
-pub(crate) fn is_denied_host_env(key: &str) -> bool {
-	if matches!(
-		key,
-		// Shell / process identity — varies per host, no rustc effect.
-		"HOME" | "USER" | "LOGNAME" | "SHELL" | "SHLVL" | "PWD" | "OLDPWD"
-		| "MAIL" | "HOSTNAME" | "TMPDIR" | "TMP" | "TEMP"
-		// The ID of the systemd unit or scope that runs the process, which differs in every run.
-		| "INVOCATION_ID"
-		// The sandbox replaces these for each process, and the outer process's values embed its own sandbox id and token.
-		| "TANGRAM_CONFIG" | "TANGRAM_DIRECTORY" | "TANGRAM_MODE" | "TANGRAM_OUTPUT"
-		| "TANGRAM_TOKEN" | "TANGRAM_TRACING" | "TANGRAM_URL"
-		// Jobserver fds — tangram does not propagate them.
-		| "CARGO_MAKEFLAGS" | "MAKEFLAGS"
-		// Cargo's job limit — it does not affect a single compilation, and the runner's driver sets `NUM_JOBS` for a build script from its own sandbox's CPUs.
-		| "CARGO_BUILD_JOBS" | "NUM_JOBS"
-		// Host-side cargo / rustup state — host paths absent in the sandbox.
-		| "CARGO_HOME" | "CARGO_TARGET_DIR"
-		| "RUSTUP_HOME" | "RUSTUP_TOOLCHAIN"
-		| "RUSTC" | "RUSTC_BOOTSTRAP" | "RUSTC_WORKSPACE_WRAPPER"
-		// Per-invocation paths embedding the outer cargo sandbox's pid.
-		| "TARGET_DIR" | "LD_LIBRARY_PATH" | "DYLD_FALLBACK_LIBRARY_PATH"
-		// Locale — varies per host, would destabilise the cache key.
-		| "LANG" | "LC_ALL" | "LC_CTYPE" | "LC_MESSAGES"
-		| "LC_COLLATE" | "LC_NUMERIC" | "LC_TIME" | "LC_MONETARY"
-	) {
-		return true;
+fn inherited(name: &str, value: &tg::Value, host: bool) -> bool {
+	if name.starts_with("TGRUSTC_") || name.starts_with("TANGRAM_ENV_") {
+		return false;
 	}
-	// Exclude nextest's per-run variables, but keep the values its build script exports to rustc.
-	(key.starts_with("NEXTEST") && !key.starts_with("NEXTEST_BUILD_"))
-		|| key.starts_with("TANGRAM_ENV_")
-		|| key.starts_with("TGRUSTC_")
-		|| key.starts_with("SSH_")
-		|| key.starts_with("GPG_")
-		|| key.starts_with("XDG_")
+	match name {
+		"TANGRAM_CONFIG" | "TANGRAM_DIRECTORY" | "TANGRAM_MODE" | "TANGRAM_OUTPUT"
+		| "TANGRAM_START" | "TANGRAM_TOKEN" | "TANGRAM_TRACING" | "TANGRAM_URL" | "TMPDIR" => false,
+		// A sandbox cannot use the parent process's jobserver file descriptors.
+		"CARGO_MAKEFLAGS" | "MAKEFLAGS" => {
+			!matches!(value, tg::Value::String(flags) if flags.split_ascii_whitespace().any(|flag| flag.starts_with("--jobserver-auth=") || flag.starts_with("--jobserver-fds=")))
+		},
+		// The outer sandbox creates these private paths for each build. Keep the caller's paths when Cargo runs on the host.
+		"CARGO_HOME" | "CARGO_TARGET_DIR" | "PWD" | "OLDPWD" => host || !value.is_string(),
+		_ => true,
+	}
+}
+
+// Use live shell overrides when recovering artifact paths. Keep Tangram secrets as references so the command does not record their values.
+pub(crate) fn live_variables(env: &tg::value::Map) -> impl Iterator<Item = (String, String)> {
+	env.iter().filter_map(|(name, value)| {
+		if matches!(
+			name.as_str(),
+			"OUT_DIR" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
+		) || has_secret(value)
+		{
+			return None;
+		}
+		Some((name.clone(), std::env::var(name).ok()?))
+	})
+}
+
+fn has_secret(value: &tg::Value) -> bool {
+	match value {
+		tg::Value::Secret(_) => true,
+		tg::Value::Template(template) => template
+			.components
+			.iter()
+			.any(tg::template::Component::is_secret),
+		_ => false,
+	}
 }
 
 // If the variable `key` is a host-path string pointing at a directory, checkin

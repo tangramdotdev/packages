@@ -1,5 +1,5 @@
 use {
-	crate::args::Args,
+	crate::{args::Args, checkout},
 	std::{os::unix::process::CommandExt as _, path::Path},
 	tangram_client::prelude::*,
 };
@@ -39,6 +39,11 @@ pub fn exec(args: &Args) -> tg::Result<()> {
 	}
 	command.args(&args.passthrough);
 	if let Some(out_dir) = &args.out_dir {
+		// A local compilation bypasses the checkout that normally links the store for Cargo.
+		if crate::host_cargo() && args.source().is_some() && args.emits_executable() {
+			let store = checkout::executable_store()?;
+			checkout::link_output_store(&store, Path::new(out_dir))?;
+		}
 		command.arg("--out-dir").arg(out_dir);
 	}
 	let err = command.exec();

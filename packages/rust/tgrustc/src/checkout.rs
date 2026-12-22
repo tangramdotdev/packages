@@ -16,15 +16,15 @@ pub async fn entries(
 	target: &Path,
 	replace: bool,
 ) -> tg::Result<PathBuf> {
-	// Copy the outputs only when Cargo runs on the host, where another user can run the server.
-	if crate::host_cargo() {
+	// Copy a build script's OUT_DIR so its artifact links point to the store instead of a nested checkout that the saved target omits. Also copy host outputs because the server can run as another user.
+	if replace || crate::host_cargo() {
 		let store = copy_entries(directory, target, replace).await?;
 		return Ok(store);
 	}
 
 	// Check out the outputs in Cargo's sandbox, whose store holds the executable of this process.
 	let store = executable_store()?;
-	check_out_entries(directory, target, replace).await?;
+	check_out_entries(directory, target).await?;
 
 	Ok(store)
 }
@@ -50,29 +50,28 @@ pub(crate) fn store(path: &Path) -> Option<&Path> {
 	})
 }
 
-// Check out the entries of a cached output to a directory through the server.
-async fn check_out_entries(
-	directory: &tg::Directory,
-	target: &Path,
-	replace: bool,
-) -> tg::Result<()> {
-	let entries: Vec<(tg::Artifact, PathBuf)> = if replace {
-		vec![(directory.clone().into(), target.to_owned())]
-	} else {
-		fs::create_dir_all(target)
-			.map_err(|error| tg::error!(!error, "failed to create the output directory"))?;
-		directory
-			.entries()
-			.await?
-			.into_iter()
-			.map(|(name, artifact)| (artifact, target.join(name)))
-			.collect()
-	};
+// Link the store beside the executable and where Cargo copies it, so that the wrapper can find it in either location.
+pub(crate) fn link_output_store(store: &Path, output: &Path) -> tg::Result<()> {
+	link_store(store, output)?;
+
+	// Cargo omits CACHEDIR.TAG when the target directory already exists. In that case, link the store in the profile directory.
+	if let Some(directory) = target_root(output).or_else(|| profile_directory(output)) {
+		link_store(store, directory)?;
+	}
+
+	Ok(())
+}
+
+// Check out the compiler outputs without replacing the shared output directory.
+async fn check_out_entries(directory: &tg::Directory, target: &Path) -> tg::Result<()> {
+	fs::create_dir_all(target)
+		.map_err(|error| tg::error!(!error, "failed to create the output directory"))?;
 	let mut set = tokio::task::JoinSet::new();
-	for (artifact, path) in entries {
+	for (name, artifact) in directory.entries().await? {
+		let path = target.join(name);
 		set.spawn(async move {
 			let arg = tg::checkout::Arg {
-				dependencies: replace,
+				dependencies: false,
 				extension: None,
 				force: true,
 				lock: None,
@@ -137,14 +136,9 @@ fn install(source: &Path, target: &Path, store: &Path, replace: bool) -> tg::Res
 	}
 	copy(source, target, source, store)?;
 
-	// Link the store beside the outputs of a compilation, so that an executable that runs from this directory finds a store at a custom path. Do not link it in an `OUT_DIR`, because a checkin of a directory also reads every entry of the store that the directory links.
+	// Keep the store out of a build script's OUT_DIR because a checkin would read every entry in the linked store.
 	if !replace {
-		link_store(store, target)?;
-
-		// Link the store at the root of Cargo's target directory too, because Cargo copies an executable from the compilation's output directory to a directory such as `target/debug`, whose ancestors the executable searches for a store. Link it in the profile directory if the root is not known, which is the case in a target directory that existed before Cargo used it, where Cargo writes no `CACHEDIR.TAG`.
-		if let Some(directory) = target_root(target).or_else(|| profile_directory(target)) {
-			link_store(store, directory)?;
-		}
+		link_output_store(store, target)?;
 	}
 
 	Ok(())

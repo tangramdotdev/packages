@@ -76,10 +76,6 @@ export async function configure(...args: tg.Args<ToolchainArg>) {
 		env.TGRUSTC_SANDBOX_SDK = sdk;
 		env.TGRUSTC_SANDBOX_TOOLCHAIN = rust;
 		env.TGRUSTC_HOST_CARGO = await tg.Mutation.setIfUnset("1");
-		env.TGRUSTC_BUILD_ENV = await tg.Mutation.prefix(
-			Object.keys(env).join(" "),
-			" ",
-		);
 	} else if (direct) {
 		env.RUSTC_WRAPPER = await tg.Mutation.setIfUnset(direct);
 	}

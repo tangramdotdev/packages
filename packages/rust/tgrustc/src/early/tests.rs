@@ -1,5 +1,5 @@
 use super::{Report, is_metadata_notification, metadata_notification, notification};
-use std::{collections::BTreeSet, path::Path};
+use std::path::Path;
 use tangram_client::prelude::*;
 
 #[test]
@@ -44,35 +44,21 @@ fn the_proxy_writes_a_notification_that_it_reads() {
 fn reports_round_trip() {
 	let artifact = tg::Artifact::from(tg::File::with_contents("metadata")).id();
 	let artifact = tg::Referent::with_node(artifact);
-	for env in [
-		None,
-		Some(BTreeSet::new()),
-		Some(BTreeSet::from(["A".to_owned(), "B_C".to_owned()])),
-	] {
-		let report = Report {
-			artifact: artifact.clone(),
-			env,
-			name: "liba-1.rmeta".to_owned(),
-		};
-		let line = report.line().unwrap();
-		assert_eq!(Report::parse(&line), Some(report));
-	}
-	let unknown = Report {
-		artifact: artifact.clone(),
-		env: Some(BTreeSet::from(["A B".to_owned()])),
+	let report = Report {
+		artifact,
 		name: "liba-1.rmeta".to_owned(),
 	};
-	assert_eq!(Report::parse(&unknown.line().unwrap()).unwrap().env, None);
+	let line = report.line().unwrap();
+	assert_eq!(Report::parse(&line).as_ref(), Some(&report));
 	let nested = Report {
-		artifact,
-		env: None,
 		name: "deps/liba-1.rmeta".to_owned(),
+		..report
 	};
 	assert_eq!(nested.line(), None);
 	for line in [
 		"",
 		"tgrustc-metadata",
-		"tgrustc-other\ta\tb\t?",
+		"tgrustc-other\ta\tb",
 		"rustc output",
 	] {
 		assert_eq!(Report::parse(line), None);

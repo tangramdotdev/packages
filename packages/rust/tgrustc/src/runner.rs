@@ -1,7 +1,6 @@
-use crate::{caller, checkout, driver, outer, source};
+use crate::{checkout, driver, outer, source};
 use futures::future;
 use std::{
-	collections::BTreeSet,
 	os::unix::process::CommandExt as _,
 	path::{Path, PathBuf},
 	time::Instant,
@@ -66,12 +65,11 @@ pub async fn run() -> tg::Result<()> {
 		.into_owned();
 	let source_template = tg::Template::builder().artifact(source_artifact).build();
 
-	let (executable, (mut env, files)) = future::try_join(
+	let (executable, (env, files)) = future::try_join(
 		outer::driver(),
 		build_env(source_template, &manifest_subpath),
 	)
 	.await?;
-	let excluded = caller::exclude_env(&mut env, None)?;
 	let mut args = vec![tg::Value::Template(script_template)];
 	args.extend(extra_args.map(tg::Value::from));
 	let name = format!("build-script {crate_name}");
@@ -81,7 +79,7 @@ pub async fn run() -> tg::Result<()> {
 		command_id,
 		outcome,
 		process_id,
-	} = outer::spawn_excluding(process_arg, excluded, rerun_env, None).await?;
+	} = outer::spawn(process_arg, None).await?;
 	let elapsed_ms = start.elapsed().as_millis();
 	eprintln!(
 		"runner_complete crate_name={crate_name} cached={cached} elapsed_ms={elapsed_ms} process_id={process_id} command_id={command_id}"
@@ -181,14 +179,12 @@ async fn build_env(
 	source_template: tg::Template,
 	manifest_subpath: &str,
 ) -> tg::Result<(tg::value::Map, Vec<(String, PathBuf)>)> {
-	// Skip the variables that the driver sets again from the sandbox's paths.
-	let variables = std::env::vars().filter(|(name, _)| {
-		!outer::is_denied_host_env(name)
-			&& !matches!(
-				name.as_str(),
-				"OUT_DIR" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
-			)
-	});
+	// The driver sets these paths relative to its own sandbox.
+	let mut env = outer::environment()?;
+	for name in ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"] {
+		env.remove(name);
+	}
+	let variables = outer::live_variables(&env);
 	let values = future::try_join_all(variables.map(|(name, raw)| async move {
 		// Check in a path that a dependency's build script exported from outside of the store, such as an include directory in its `OUT_DIR`.
 		let value = if is_exported_path(&name, &raw)? {
@@ -206,7 +202,7 @@ async fn build_env(
 		outer::checkin_env_artifact("TGRUSTC_SANDBOX_SDK"),
 	)
 	.await?;
-	let mut env: tg::value::Map = values.into_iter().collect();
+	env.extend(values);
 
 	let files = outer::checkin_source_files(&mut env).await?;
 
@@ -270,8 +266,12 @@ pub fn run_driver() -> tg::Result<()> {
 		.ok_or_else(|| tg::error!("expected build script binary path as argument"))?;
 	let extra_args = std::env::args().skip(2);
 
-	// Give the build script the job limit that Cargo would, from this sandbox's CPUs. The outer process removes Cargo's own value so that it does not vary the cache key, and some build scripts, such as those that use the `cmake` crate, build serially without one.
-	let jobs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+	// Respect Cargo's job limit up to the number of CPUs available in this sandbox.
+	let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+	let jobs = std::env::var("NUM_JOBS")
+		.ok()
+		.and_then(|jobs| jobs.parse::<usize>().ok())
+		.map_or(cpus, |jobs| jobs.min(cpus));
 
 	let output = std::process::Command::new(&script_binary)
 		.args(extra_args)
@@ -331,27 +331,6 @@ fn replace_rerun_paths(stdout: &str, source_dir: &str) -> String {
 			}
 		})
 		.collect()
-}
-
-// Read the names of the variables that a build script reports reading with `cargo::rerun-if-env-changed` from the stdout in its output, whether or not it succeeded, or return nothing if the output holds none.
-async fn rerun_env(outcome: &tg::process::Outcome) -> tg::Result<Option<BTreeSet<String>>> {
-	let Some(output) = outcome
-		.output
-		.clone()
-		.and_then(|output| output.try_unwrap_object().ok())
-		.and_then(|object| object.try_unwrap_directory().ok())
-	else {
-		return Ok(None);
-	};
-	let Some(stdout) = output
-		.try_get("log/stdout")
-		.await?
-		.and_then(|artifact| artifact.try_unwrap_file().ok())
-	else {
-		return Ok(None);
-	};
-	let names = caller::rerun_env_names(&stdout.bytes().await?);
-	Ok(Some(names))
 }
 
 // Whether a build script runs directly because its package is named in `TGRUSTC_RUNNER_PASSTHROUGH`, for a build script that writes outside of `OUT_DIR`.

@@ -60,7 +60,7 @@ export CARGO_TARGET_DIR="$target"`;
 }
 
 /** Read only Cargo's top-level artifacts. Dependencies and build scripts live below deps and build. */
-export function buildScript(options: Options) {
+export function buildScript(options: Options & { sandbox?: boolean }) {
 	const { targetDir, profile = "release" } = options;
 	const args = [
 		"--profile",
@@ -77,9 +77,13 @@ export function buildScript(options: Options) {
 	for (const name of options.packages ?? []) args.push("--package", name);
 	if (options.timings) args.push("--timings");
 
+	// Cargo records absolute paths in its fingerprints. Each sandbox has a private temporary directory, so its builds can use the same paths.
+	const work = options.sandbox
+		? 'work="${TMPDIR:-/tmp}/cargo-build"\nmkdir "$work"'
+		: `work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT`;
 	const prepare = `mkdir -p "$TANGRAM_OUTPUT/bin"
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+${work}
 ${targetDir === true ? "" : typeof targetDir === "string" ? `export CARGO_TARGET_DIR=${quote(targetDir)}` : 'export CARGO_TARGET_DIR="$work/target"'}
 ${options.network ? "" : "export CARGO_NET_OFFLINE=true"}`;
 

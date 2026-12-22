@@ -41,15 +41,6 @@ if [ -z "$proxy" ] || [ -n "${RUSTC_WRAPPER+set}" ]; then
 	exec "$cargo" "$@"
 fi
 
-# Record the host shell once, before Cargo sets any crate-specific variables.
-if [ "$TGRUSTC_HOST_CARGO" = 1 ]; then
-	if TGRUSTC_CALLER_ENV=$("$proxy" caller-env 2>/dev/null) && [ -n "$TGRUSTC_CALLER_ENV" ]; then
-		export TGRUSTC_CALLER_ENV
-	else
-		unset TGRUSTC_CALLER_ENV
-	fi
-fi
-
 # A packaged build already knows the source root. Local compilation needs the actual workspace.
 if [ -z "${TGRUSTC_SOURCE_DIR:-}" ] || [ "${TGRUSTC_PASSTHROUGH:-0}" = 1 ]; then
 	if path=$("$cargo" locate-project --workspace --message-format plain ${manifest:+"--manifest-path=$manifest"} 2>/dev/null); then

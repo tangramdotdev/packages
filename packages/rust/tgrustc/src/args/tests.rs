@@ -1,8 +1,8 @@
 use super::Args;
 
 fn parse(args: &[&str]) -> Args {
-	let argv = std::iter::once("rustc").chain(args.iter().copied());
-	Args::parse(argv.map(str::to_owned)).unwrap()
+	let args = std::iter::once("rustc").chain(args.iter().copied());
+	Args::parse(args.map(str::to_owned)).unwrap()
 }
 
 #[test]
@@ -24,17 +24,18 @@ fn is_build_script_requires_an_executable() {
 }
 
 #[test]
-fn emits_dep_info_requires_the_output_directory() {
+fn emits_executable_requires_a_linked_binary_or_test() {
 	for (passthrough, expected) in [
-		(&["--emit=dep-info,metadata,link"][..], true),
-		(&["--emit", "metadata,dep-info"], true),
-		(&["--emit=dep-info=/tmp/crate.d,link"], false),
-		(&["--emit=metadata,link"], false),
-		(&["-", "--print=file-names"], false),
-		(&["--emit"], false),
+		(&["--crate-type", "bin", "--emit=dep-info,link"][..], true),
+		(&["--crate-type=bin", "--emit=metadata"][..], false),
+		(&["--crate-type=lib", "--test", "--emit=link"][..], true),
+		(&["--crate-type=lib", "--emit=link"][..], false),
+		(&["--crate-type=proc-macro"][..], false),
+		(&["--emit=link=/tmp/app"][..], false),
+		(&["src/main.rs"][..], true),
 	] {
 		let args = parse(passthrough);
-		assert_eq!(args.emits_dep_info(), expected, "{passthrough:?}");
+		assert_eq!(args.emits_executable(), expected, "{passthrough:?}");
 	}
 }
 
