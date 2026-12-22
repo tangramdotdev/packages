@@ -86,6 +86,7 @@ export async function build(...args: tg.Args<Arg>) {
 	const target = target_ ?? host;
 	const isCross = host !== target;
 	const hostEnvironment = std.triple.environment(host);
+	const targetEnvironment = std.triple.environment(target);
 
 	// Assert the triples don't conflict with the requested configuratiion.
 	if (variant === "stage1_limited") {
@@ -141,8 +142,16 @@ export async function build(...args: tg.Args<Arg>) {
 					"--with-newlib",
 					"--without-headers",
 				];
-				if (hostEnvironment === "gnu") {
-					args.push(`--with-glibc-version=${defaultGlibcVersion}`);
+
+				// Tell the initial compiler the requested glibc version before the target headers exist.
+				const glibcVersion =
+					targetEnvironment === "gnu"
+						? std.triple.environmentVersion(target)
+						: undefined;
+				if (glibcVersion || hostEnvironment === "gnu") {
+					args.push(
+						`--with-glibc-version=${glibcVersion ?? defaultGlibcVersion}`,
+					);
 				}
 				return args;
 			}
@@ -179,7 +188,6 @@ export async function build(...args: tg.Args<Arg>) {
 
 	// For Musl targets, disable libsanitizer. See https://wiki.musl-libc.org/open-issues.html
 	// NOTE - the stage1_bootstrap variant already includes this flag.
-	const targetEnvironment = std.triple.environment(target);
 	if (targetEnvironment === "musl" && variant !== "stage1_bootstrap") {
 		configureArgs.push("--disable-libsanitizer");
 	}

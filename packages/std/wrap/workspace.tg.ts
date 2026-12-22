@@ -261,8 +261,8 @@ export async function rust(
 		map: async (a) => a,
 		reduce: {},
 	});
-	const host = standardizeTriple(host_ ?? std.triple.host());
-	const target = standardizeTriple(target_ ?? host);
+	const host = wrapperSrc.standardizeTriple(host_ ?? std.triple.host());
+	const target = wrapperSrc.standardizeTriple(target_ ?? host);
 	const hostSystem = std.triple.archAndOs(host);
 
 	// Download and parse the Rust manifest for the selected version.
@@ -393,9 +393,9 @@ export async function build(unresolved: tg.Unresolved<BuildArg>) {
 	const release = arg.release ?? true;
 	const source = arg.source;
 	let host = arg.host ?? std.triple.host();
-	const standardizedHost = standardizeTriple(host);
+	const standardizedHost = wrapperSrc.standardizeTriple(host);
 	let target = arg.target ?? standardizedHost;
-	const standardizedTarget = standardizeTriple(target);
+	const standardizedTarget = wrapperSrc.standardizeTriple(target);
 	const system = std.triple.archAndOs(standardizedHost);
 	const hostOs = std.triple.os(system);
 	let verbose = arg.verbose;
@@ -673,27 +673,6 @@ async function mimalloc(arg: MimallocArg): Promise<tg.File> {
 			processName: "compile mimalloc",
 		})
 		.then(tg.File.expect);
-}
-
-/* Ensure the passed triples are what we expect, musl on linux and standard for macOS. */
-function standardizeTriple(triple: string): string {
-	const components = std.triple.components(triple);
-	const os = components.os;
-
-	if (os === "darwin") {
-		return std.triple.create({
-			...components,
-			vendor: "apple",
-		});
-	} else if (os === "linux") {
-		return std.triple.create({
-			...components,
-			vendor: "unknown",
-			environment: "musl",
-		});
-	} else {
-		return tg.unreachable();
-	}
 }
 
 function tripleToEnvVar(triple: string, upcase?: boolean) {

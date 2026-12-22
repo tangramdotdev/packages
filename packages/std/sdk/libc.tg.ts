@@ -6,6 +6,8 @@ import * as musl from "./libc/musl.tg.ts";
 export type LibCArg = {
 	build?: string;
 	env?: std.env.Arg;
+	/** Select the deployment libc independently of the compiler's target triple. */
+	glibcVersion?: glibc.GlibcVersion;
 	host?: string;
 	sdk?: std.sdk.Arg;
 	source?: tg.Directory;
@@ -92,20 +94,19 @@ export async function linkerFlags(arg: LinkerFlagArg) {
 export async function constructSysroot(unresolvedArg: tg.Unresolved<LibCArg>) {
 	const arg = await tg.resolve(unresolvedArg);
 	const host = arg.host ?? std.triple.host();
-	const strippedHost = std.triple.stripVersions(host);
 	const linuxHeaders =
 		arg.linuxHeaders ??
 		(await tg.directory({
-			include: kernelHeaders({ ...arg, host: strippedHost }),
+			include: kernelHeaders({ ...arg, host: std.triple.stripVersions(host) }),
 		}));
 	const cLibrary = await libc({ ...arg, linuxHeaders });
 	const cLibInclude = await cLibrary
-		.get(`${strippedHost}/include`)
+		.get(`${host}/include`)
 		.then(tg.Directory.expect);
 	const hostLinuxInclude = linuxHeaders
 		.get("include")
 		.then(tg.Directory.expect);
 	return tg.directory(cLibrary, {
-		[`${strippedHost}/include`]: tg.directory(cLibInclude, hostLinuxInclude),
+		[`${host}/include`]: tg.directory(cLibInclude, hostLinuxInclude),
 	});
 }
