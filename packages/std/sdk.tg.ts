@@ -1673,6 +1673,19 @@ export async function testLLVMMusl() {
 	const sdkArg = { host: muslHost, toolchain: "llvm" as const };
 	const env = await sdk(sdkArg);
 	await sdk.assertValid(env, sdkArg);
+
+	// Check that a native musl program can load the zlib shipped with LLVM.
+	const source = await tg.file`
+		extern const char *zlibVersion(void);
+		int main(void) { return zlibVersion()[0] == 0; }
+	`;
+	await std
+		.build(std.shBootstrap`
+		cc -xc ${source} -lz -o test-zlib
+		./test-zlib > ${tg.output}
+	`)
+		.env(env);
+
 	return env;
 }
 
@@ -1806,7 +1819,7 @@ function sdkTestArgs(host: string): Array<sdk.ArgObject> {
 		{ host: hostGnu, target: crossGnu, toolchain: "llvm" },
 		{ host: hostGnu, target: crossMusl, toolchain: "llvm" },
 		{ host: hostMusl, target: crossGnu, toolchain: "llvm" },
-		// Omit musl to cross-architecture musl until the musl-host LLD can read compressed debug sections.
+		{ host: hostMusl, target: crossMusl, toolchain: "llvm" },
 		{ host: hostGnu, target: hostMusl, toolchain: "llvm" },
 		{ host: hostMusl, target: hostGnu, toolchain: "llvm" },
 	];
@@ -1893,7 +1906,7 @@ export async function testSdkArgs() {
 			native.some((arg) => std.triple.environmentVersion(arg.host) === "2.37"),
 			`missing glibc 2.37 for ${host}`,
 		);
-		tg.assert(cross.length === 15, `incomplete cross SDK matrix for ${host}`);
+		tg.assert(cross.length === 16, `incomplete cross SDK matrix for ${host}`);
 	}
 	return true;
 }
