@@ -18,16 +18,16 @@ export const metadata = {
 	homepage: "https://llvm.org/",
 	name: "llvm",
 	license:
-		"https://github.com/llvm/llvm-project/blob/llvmorg-23.1.6/LICENSE.TXT",
+		"https://github.com/llvm/llvm-project/blob/llvmorg-23.1.8/LICENSE.TXT",
 	repository: "https://github.com/llvm/llvm-project/",
-	version: "23.1.6",
-	tag: "llvm/23.1.6",
+	version: "23.1.8",
+	tag: "llvm/23.1.8",
 };
 
 export async function source() {
 	const { name, version } = metadata;
 	const checksum =
-		"sha256:d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da";
+		"sha256:3c29e3e3f31b01df916fabbbf3590bb1901e6e88f96daa1891f9722a33916433";
 	const owner = name;
 	const repo = "llvm-project";
 	const tag = `llvmorg-${version}`;
