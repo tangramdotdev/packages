@@ -226,10 +226,7 @@ async fn attach_source(path: &Path, source: &tg::Artifact) -> tg::Result<tg::art
 	let executable = file.executable().await?;
 	let reference = tg::Reference::with_object(source.id().into());
 	let object = tg::Object::from(source.clone());
-	let dependency = tg::file::Dependency(tg::Referent::new(
-		Some(object),
-		tg::referent::Options::default(),
-	));
+	let dependency = tg::file::Dependency(tg::Referent::with_node(Some(object)));
 	let file = tg::File::builder()
 		.contents(contents)
 		.executable(executable)
