@@ -32,7 +32,7 @@ pedantic = { level = "warn", priority = -1 }
 result_large_err = "allow"
 
 [workspace.dependencies]
-anstream = "1.0"
+anstream = "1"
 bytes = { version = "1", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.29"
@@ -43,7 +43,7 @@ itertools = "0.16"
 num = "0.4"
 paste = "1"
 regex = "1"
-rustix = { version = "1.1", features = ["all-apis"] }
+rustix = { version = "1", features = ["all-apis"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shlex = "2"
@@ -51,7 +51,7 @@ tangram_client = { default-features = false, git = "https://github.com/tangramdo
 tangram_either = { git = "https://github.com/tangramdotdev/tangram", rev = "648ebf3987961c5ea0bb551a78bac6999fca28b5" }
 tangram_serialize = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "648ebf3987961c5ea0bb551a78bac6999fca28b5" }
 tempfile = "3"
-tokio = { version = "1.55", default-features = false, features = [
+tokio = { version = "1", default-features = false, features = [
   "rt",
   "macros",
   "fs",
