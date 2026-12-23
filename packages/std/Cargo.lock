@@ -2549,7 +2549,7 @@ dependencies = [
 [[package]]
 name = "tangram_client"
 version = "0.0.0"
-source = "git+https://github.com/tangramdotdev/tangram?rev=648ebf3987961c5ea0bb551a78bac6999fca28b5#648ebf3987961c5ea0bb551a78bac6999fca28b5"
+source = "git+https://github.com/tangramdotdev/tangram?rev=b5f10d3dc9176c94e14a868af8519faa304f0631#b5f10d3dc9176c94e14a868af8519faa304f0631"
 dependencies = [
  "async-broadcast",
  "async-channel",
@@ -2609,7 +2609,7 @@ dependencies = [
 [[package]]
 name = "tangram_either"
 version = "0.0.0"
-source = "git+https://github.com/tangramdotdev/tangram?rev=648ebf3987961c5ea0bb551a78bac6999fca28b5#648ebf3987961c5ea0bb551a78bac6999fca28b5"
+source = "git+https://github.com/tangramdotdev/tangram?rev=b5f10d3dc9176c94e14a868af8519faa304f0631#b5f10d3dc9176c94e14a868af8519faa304f0631"
 dependencies = [
  "serde",
  "serde_with",
@@ -2619,7 +2619,7 @@ dependencies = [
 [[package]]
 name = "tangram_futures"
 version = "0.0.0"
-source = "git+https://github.com/tangramdotdev/tangram?rev=648ebf3987961c5ea0bb551a78bac6999fca28b5#648ebf3987961c5ea0bb551a78bac6999fca28b5"
+source = "git+https://github.com/tangramdotdev/tangram?rev=b5f10d3dc9176c94e14a868af8519faa304f0631#b5f10d3dc9176c94e14a868af8519faa304f0631"
 dependencies = [
  "dashmap",
  "futures",
@@ -2633,7 +2633,7 @@ dependencies = [
 [[package]]
 name = "tangram_http"
 version = "0.0.0"
-source = "git+https://github.com/tangramdotdev/tangram?rev=648ebf3987961c5ea0bb551a78bac6999fca28b5#648ebf3987961c5ea0bb551a78bac6999fca28b5"
+source = "git+https://github.com/tangramdotdev/tangram?rev=b5f10d3dc9176c94e14a868af8519faa304f0631#b5f10d3dc9176c94e14a868af8519faa304f0631"
 dependencies = [
  "bytes",
  "derive_more",
@@ -2665,7 +2665,7 @@ dependencies = [
 [[package]]
 name = "tangram_pool"
 version = "0.0.0"
-source = "git+https://github.com/tangramdotdev/tangram?rev=648ebf3987961c5ea0bb551a78bac6999fca28b5#648ebf3987961c5ea0bb551a78bac6999fca28b5"
+source = "git+https://github.com/tangramdotdev/tangram?rev=b5f10d3dc9176c94e14a868af8519faa304f0631#b5f10d3dc9176c94e14a868af8519faa304f0631"
 dependencies = [
  "futures",
  "tangram_futures",
@@ -2675,7 +2675,7 @@ dependencies = [
 [[package]]
 name = "tangram_serialize"
 version = "0.0.0"
-source = "git+https://github.com/tangramdotdev/tangram?rev=648ebf3987961c5ea0bb551a78bac6999fca28b5#648ebf3987961c5ea0bb551a78bac6999fca28b5"
+source = "git+https://github.com/tangramdotdev/tangram?rev=b5f10d3dc9176c94e14a868af8519faa304f0631#b5f10d3dc9176c94e14a868af8519faa304f0631"
 dependencies = [
  "bytes",
  "num",
@@ -2686,7 +2686,7 @@ dependencies = [
 [[package]]
 name = "tangram_serialize_macro"
 version = "0.0.0"
-source = "git+https://github.com/tangramdotdev/tangram?rev=648ebf3987961c5ea0bb551a78bac6999fca28b5#648ebf3987961c5ea0bb551a78bac6999fca28b5"
+source = "git+https://github.com/tangramdotdev/tangram?rev=b5f10d3dc9176c94e14a868af8519faa304f0631#b5f10d3dc9176c94e14a868af8519faa304f0631"
 dependencies = [
  "itertools",
  "proc-macro2",
@@ -2697,7 +2697,7 @@ dependencies = [
 [[package]]
 name = "tangram_uri"
 version = "0.0.0"
-source = "git+https://github.com/tangramdotdev/tangram?rev=648ebf3987961c5ea0bb551a78bac6999fca28b5#648ebf3987961c5ea0bb551a78bac6999fca28b5"
+source = "git+https://github.com/tangramdotdev/tangram?rev=b5f10d3dc9176c94e14a868af8519faa304f0631#b5f10d3dc9176c94e14a868af8519faa304f0631"
 dependencies = [
  "derive_more",
  "http",
@@ -2712,7 +2712,7 @@ dependencies = [
 [[package]]
 name = "tangram_util"
 version = "0.0.0"
-source = "git+https://github.com/tangramdotdev/tangram?rev=648ebf3987961c5ea0bb551a78bac6999fca28b5#648ebf3987961c5ea0bb551a78bac6999fca28b5"
+source = "git+https://github.com/tangramdotdev/tangram?rev=b5f10d3dc9176c94e14a868af8519faa304f0631#b5f10d3dc9176c94e14a868af8519faa304f0631"
 dependencies = [
  "bytes",
  "data-encoding",
