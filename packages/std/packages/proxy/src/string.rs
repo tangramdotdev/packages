@@ -28,7 +28,7 @@ pub fn is_artifact_path(path: &Path) -> tg::Result<bool> {
 }
 
 /// Recover embedded Tangram references without interpreting the surrounding text.
-/// Checkin supplies identity, context, and authorization for each occurrence.
+/// Checkin supplies the artifact ID and path context for each occurrence.
 pub async fn template_from_string(
 	raw: &str,
 	mut template_from_path: impl AsyncFnMut(&str) -> tg::Result<tg::Template>,

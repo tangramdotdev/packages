@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use tangram_client::prelude::*;
 
 mod env;
@@ -10,31 +9,24 @@ pub use string::{is_artifact_path, template_from_string};
 
 pub mod options;
 
-/// Interpret server-provided context; never extract artifact IDs from store paths.
-pub fn artifact_path(
-	referent: &tg::Referent<tg::artifact::Id>,
-) -> tg::Result<(tg::Artifact, Option<PathBuf>)> {
-	let (id, path) = if let Some(id) = &referent.options.id {
-		let id = tg::artifact::Id::try_from(id.clone())
-			.map_err(|_| tg::error!("expected an artifact root in checkin referent"))?;
-		(id, referent.options.path.clone())
-	} else {
-		(referent.node.clone(), None)
-	};
-	let artifact = tg::Artifact::with_referent(referent.clone().map(|_| id));
-	Ok((artifact, path.filter(|path| !path.is_empty())))
+/// Preserve the path from the ancestor when checking out a nested artifact.
+#[must_use]
+pub fn checkout_node(artifact: &tg::Artifact) -> tg::node::Arg {
+	tg::node::Arg::new(artifact.id().into(), artifact.state().ancestors())
 }
 
-/// Build a template from checkin's authorized root and optional subpath.
-pub fn template_from_referent(
-	referent: &tg::Referent<tg::artifact::Id>,
-) -> tg::Result<tg::Template> {
-	let (artifact, subpath) = artifact_path(referent)?;
-	let mut template = tg::Template::builder().artifact(artifact);
-	if let Some(path) = subpath {
+/// Use the store entry and its subpath for a store checkin, or the checked-in artifact for a local path.
+#[must_use]
+pub fn template_from_checkin(output: tg::checkin::Output) -> tg::Template {
+	let (id, path) = match output.source {
+		tg::checkin::Source::Path { .. } => (output.artifact, None),
+		tg::checkin::Source::Store { id, path } => (id, path),
+	};
+	let mut template = tg::Template::builder().artifact(tg::Artifact::with_id(id));
+	if let Some(path) = path.filter(|path| !path.is_empty()) {
 		template = template.string(format!("/{}", path.display()));
 	}
-	Ok(template.build())
+	template.build()
 }
 
 #[cfg(test)]

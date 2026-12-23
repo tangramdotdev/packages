@@ -32,14 +32,14 @@ pedantic = { level = "warn", priority = -1 }
 result_large_err = "allow"
 
 [workspace.dependencies]
-anstream = "0.6"
+anstream = "1"
 bytes = { version = "1", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-crossterm = "0.28"
+crossterm = "0.29"
 fnv = "1"
 futures = "0.3"
-goblin = "0.9"
-itertools = "0.14"
+goblin = "0.10"
+itertools = "0.16"
 num = "0.4"
 paste = "1"
 regex = "1"
@@ -47,9 +47,9 @@ rustix = { version = "1", features = ["all-apis"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shlex = "2"
-tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "672b46bdb65c78725b211b17a9db077a37d8fc14" }
-tangram_either = { git = "https://github.com/tangramdotdev/tangram", rev = "672b46bdb65c78725b211b17a9db077a37d8fc14" }
-tangram_serialize = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "672b46bdb65c78725b211b17a9db077a37d8fc14" }
+tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "b5f10d3dc9176c94e14a868af8519faa304f0631" }
+tangram_either = { git = "https://github.com/tangramdotdev/tangram", rev = "b5f10d3dc9176c94e14a868af8519faa304f0631" }
+tangram_serialize = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "b5f10d3dc9176c94e14a868af8519faa304f0631" }
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = [
   "rt",

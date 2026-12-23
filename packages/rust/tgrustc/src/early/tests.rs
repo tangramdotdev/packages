@@ -43,7 +43,6 @@ fn the_proxy_writes_a_notification_that_it_reads() {
 #[test]
 fn reports_round_trip() {
 	let artifact = tg::Artifact::from(tg::File::with_contents("metadata")).id();
-	let artifact = tg::Referent::with_node(artifact);
 	let report = Report {
 		artifact,
 		name: "liba-1.rmeta".to_owned(),

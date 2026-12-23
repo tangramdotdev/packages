@@ -126,23 +126,32 @@ async fn serialized_manifests_restore_missing_dependencies() {
 }
 
 #[test]
-fn serialized_manifests_omit_location() {
-	for manifest in manifests() {
-		let expected = serde_json::to_vec(&manifest.to_data()).unwrap();
-		for dependency in manifest.dependencies().values().flatten() {
-			dependency
-				.0
-				.node
-				.as_ref()
-				.unwrap()
-				.state()
-				.set_location(Some(tg::Location::Remote(tg::location::Remote {
-					name: "test".into(),
-					region: None,
-				})));
-		}
-		assert_eq!(serde_json::to_vec(&manifest.to_data()).unwrap(), expected);
-	}
+fn serialized_manifests_omit_module_locations_and_ancestors() {
+	let source = tg::module::Source::Path("tangram.ts".into());
+	let mut module = tg::Module {
+		kind: tg::module::Kind::TypeScript,
+		referent: tg::Referent::with_node(source),
+	};
+	let expected = module.to_data();
+	let remote = tg::location::Remote {
+		name: "test".into(),
+		region: None,
+	};
+	module.referent.options.ancestors = vec![tg::directory::Id::new(b"root").into()];
+	module.referent.options.location = Some(tg::Location::Remote(remote));
+	let manifest = Manifest {
+		args: None,
+		env: Some(tg::Mutation::Set {
+			value: Box::new(tg::Value::Module(module)),
+		}),
+		executable: Executable::Content(tg::Template::from("echo")),
+		interpreter: None,
+	};
+
+	let Some(tg::mutation::Data::Set { value }) = manifest.to_data().env else {
+		panic!("expected an environment mutation");
+	};
+	assert_eq!(*value, tg::value::Data::Module(expected));
 }
 
 fn template(name: &str) -> tg::Template {

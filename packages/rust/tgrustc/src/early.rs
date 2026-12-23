@@ -15,7 +15,7 @@ const PREFIX: &str = "tgrustc-metadata";
 // The metadata that a compilation wrote.
 #[derive(Debug, PartialEq)]
 pub struct Report {
-	pub artifact: tg::Referent<tg::artifact::Id>,
+	pub artifact: tg::artifact::Id,
 	pub name: String,
 }
 
