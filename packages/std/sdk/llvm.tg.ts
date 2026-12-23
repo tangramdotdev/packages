@@ -186,11 +186,18 @@ export async function toolchain(...args: tg.Args<LLVMArg>) {
 		],
 	};
 
-	// Support musl sysroots.
+	// Use a musl build of zlib for both the second-stage linker and the installed libraries.
 	const isMusl = std.triple.environment(host) === "musl";
+	const stage2Zlib = isMusl ? dependencies.zlib.build({ host }) : zlibArtifact;
 	if (isMusl) {
-		configure.args.push("-DLIBCXX_HAS_MUSL_LIBC=On");
-		configure.args.push("-DBOOTSTRAP_LIBCXX_HAS_MUSL_LIBC=On");
+		// LLD needs zlib to read compressed debug sections in the target's startup objects.
+		configure.args.push(
+			"-DBOOTSTRAP_LLVM_ENABLE_ZLIB=FORCE_ON",
+			tg`-DBOOTSTRAP_ZLIB_INCLUDE_DIR=${stage2Zlib}/include`,
+			tg`-DBOOTSTRAP_ZLIB_LIBRARY=${stage2Zlib}/lib/libz.a`,
+			"-DLIBCXX_HAS_MUSL_LIBC=On",
+			"-DBOOTSTRAP_LIBCXX_HAS_MUSL_LIBC=On",
+		);
 	}
 
 	// Add additional flags from the target args.
@@ -217,7 +224,7 @@ export async function toolchain(...args: tg.Args<LLVMArg>) {
 	});
 
 	// Merge zlib libraries into the artifact so $ORIGIN-based RPATH can find them.
-	const zlibLibDir = await zlibArtifact
+	const zlibLibDir = await stage2Zlib
 		.then(tg.Directory.expect)
 		.then((dir) => dir.get("lib"))
 		.then(tg.Directory.expect);
