@@ -948,8 +948,12 @@ export namespace sdk {
 			);
 		}
 
-		// Run native wrapped executables without the SDK environment.
-		if (!isCross && proxiedLinker) {
+		// Run wrapped programs without the SDK environment, including targets that change only the libc or its version.
+		if (
+			proxiedLinker &&
+			std.triple.archAndOs(expectedHost) ===
+				std.triple.archAndOs(expectedTarget)
+		) {
 			const testOutput = await std
 				.build(std.shBootstrap`${compiledProgram} > ${tg.output}`)
 				.env({ TANGRAM_WRAPPER_TRACING: "true" })
@@ -1802,6 +1806,7 @@ function sdkTestArgs(host: string): Array<sdk.ArgObject> {
 
 	const hostGnu = sdk.canonicalTriple(host);
 	const hostMusl = std.triple.create(hostGnu, { environment: "musl" });
+	const olderGnu = std.triple.create(hostGnu, { environmentVersion: "2.37" });
 	const crossGnu = std.triple.create(hostGnu, { arch: crossArch });
 	const crossMusl = std.triple.create(crossGnu, { environment: "musl" });
 
@@ -1809,7 +1814,11 @@ function sdkTestArgs(host: string): Array<sdk.ArgObject> {
 	const toolchains: Array<sdk.ArgObject> = [
 		{},
 		{ host: hostMusl },
-		{ host: std.triple.create(hostGnu, { environmentVersion: "2.37" }) },
+		{ host: olderGnu },
+		{ host: hostGnu, target: olderGnu },
+		{ host: hostGnu, target: std.triple.create(olderGnu, { arch: crossArch }) },
+		{ host: hostGnu, target: hostMusl },
+		{ host: hostMusl, target: hostGnu },
 		{ host: hostGnu, target: crossGnu },
 		{ host: hostGnu, target: crossMusl },
 		{ host: hostMusl, target: crossMusl },
@@ -1906,7 +1915,7 @@ export async function testSdkArgs() {
 			native.some((arg) => std.triple.environmentVersion(arg.host) === "2.37"),
 			`missing glibc 2.37 for ${host}`,
 		);
-		tg.assert(cross.length === 16, `incomplete cross SDK matrix for ${host}`);
+		tg.assert(cross.length === 20, `incomplete cross SDK matrix for ${host}`);
 	}
 	return true;
 }
