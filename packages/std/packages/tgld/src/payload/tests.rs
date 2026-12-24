@@ -2,15 +2,15 @@ use super::*;
 
 #[test]
 fn inline_artifact_contents_remain_available() {
-	let parsed = args(r#"[tg.template([tg.file("inline payload")])]"#).unwrap();
+	let parsed = args(r#"[tg.template(tg.file("inline payload"))]"#).unwrap();
 	let mut objects = parsed[0].objects();
 	for value in [
 		r#"tg.file("inline payload")"#,
-		r#"tg.template([tg.file("inline payload")])"#,
+		r#"tg.template(tg.file("inline payload"))"#,
 		r#"tg.mutation({"kind":"set","value":tg.file("inline payload")})"#,
 		r#"tg.mutation({"kind":"set_if_unset","value":tg.file("inline payload")})"#,
-		r#"tg.mutation({"kind":"prefix","template":tg.template([tg.file("inline payload")])})"#,
-		r#"tg.mutation({"kind":"suffix","template":tg.template([tg.file("inline payload")])})"#,
+		r#"tg.mutation({"kind":"prefix","template":tg.template(tg.file("inline payload"))})"#,
+		r#"tg.mutation({"kind":"suffix","template":tg.template(tg.file("inline payload"))})"#,
 	] {
 		let parsed = env(&format!(
 			"tg.mutation({{\"kind\":\"set\",\"value\":{{\"FILE\":{value}}}}})"
@@ -42,7 +42,7 @@ fn inline_artifact_contents_remain_available() {
 #[test]
 fn repeated_artifacts_share_one_manifest_dependency() {
 	let id = tg::File::with_contents("payload").id();
-	let raw = format!(r#"[tg.template([tg.file("payload"),"/subpath"]),tg.template([{id}])]"#);
+	let raw = format!(r#"[tg.template(tg.file("payload"),"/subpath"),tg.template({id})]"#);
 	let args = args(&raw).unwrap();
 	let env = env(&format!(
 		r#"tg.mutation({{"kind":"set","value":{{"ARTIFACT":{id}}}}})"#
@@ -79,8 +79,8 @@ fn repeated_artifacts_share_one_manifest_dependency() {
 fn complete_payloads_and_runtime_types() {
 	for text in [
 		"[]",
-		" \t\r\n[tg.template([\"hello, world=1\"])]\r\n",
-		r#"[tg.template(["quote\"\\])}"])]"#,
+		" \t\r\n[tg.template(\"hello, world=1\")]\r\n",
+		r#"[tg.template("quote\"\\])}")]"#,
 	] {
 		assert!(args(text).is_ok(), "{text}");
 	}
@@ -91,18 +91,18 @@ fn complete_payloads_and_runtime_types() {
 		"[] marker",
 		"[]\u{a0}",
 		"[\"string\"]",
-		"[tg.template([1])]",
-		r#"[tg.template([tg.placeholder("unresolved")])]"#,
-		r#"[tg.template([tg.secret("group/secrets/key")])]"#,
-		"[tg.template([\"unterminated])]",
+		"[tg.template(1)]",
+		r#"[tg.template(tg.placeholder("unresolved"))]"#,
+		r#"[tg.template(tg.secret("group/secrets/key"))]"#,
+		"[tg.template(\"unterminated)]",
 	] {
 		assert!(args(text).is_err(), "{text}");
 	}
 	for text in [
 		r#"tg.mutation({"kind":"unset"})"#,
 		r#"tg . mutation ( {"kind":"set","value":{}} )"#,
-		r#"tg.mutation({"kind":"set","value":{"A":null,"B":true,"C":1,"D":"s","E":tg.template(["t"])}})"#,
-		r#"tg.mutation({"kind":"set","value":{"A":tg.mutation({"kind":"set_if_unset","value":"a"}),"B":tg.mutation({"kind":"append","values":["a","b"]}),"C":tg.mutation({"kind":"prepend","values":[]}),"D":tg.mutation({"kind":"prefix","template":tg.template(["p"])}),"E":tg.mutation({"kind":"suffix","template":tg.template(["s"]),"separator":":"}),"F":tg.mutation({"kind":"unset"})}})"#,
+		r#"tg.mutation({"kind":"set","value":{"A":null,"B":true,"C":1,"D":"s","E":tg.template("t")}})"#,
+		r#"tg.mutation({"kind":"set","value":{"A":tg.mutation({"kind":"set_if_unset","value":"a"}),"B":tg.mutation({"kind":"append","values":["a","b"]}),"C":tg.mutation({"kind":"prepend","values":[]}),"D":tg.mutation({"kind":"prefix","template":tg.template("p")}),"E":tg.mutation({"kind":"suffix","template":tg.template("s"),"separator":":"}),"F":tg.mutation({"kind":"unset"})}})"#,
 	] {
 		assert!(env(text).is_ok(), "{text}");
 	}
@@ -112,10 +112,10 @@ fn complete_payloads_and_runtime_types() {
 		"tg.mutation({\"kind\":\"merge\",\"value\":{}})",
 		"tg.mutation({\"kind\":\"append\",\"values\":[1]})",
 		"tg.mutation({\"kind\":\"set\",\"value\":[]})",
-		r#"tg.template([tg.placeholder("unresolved")])"#,
+		r#"tg.template(tg.placeholder("unresolved"))"#,
 		r#"tg.secret("group/secrets/key")"#,
-		r#"tg.template([tg.secret("group/secrets/key")])"#,
-		r#"tg.mutation({"kind":"suffix","template":tg.template([tg.placeholder("unresolved")])})"#,
+		r#"tg.template(tg.secret("group/secrets/key"))"#,
+		r#"tg.mutation({"kind":"suffix","template":tg.template(tg.placeholder("unresolved"))})"#,
 	] {
 		assert!(
 			env(&format!(

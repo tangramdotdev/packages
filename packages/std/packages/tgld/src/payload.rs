@@ -3,7 +3,6 @@ use tangram_client::prelude::*;
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub fn args(raw: &str) -> Result<Vec<tg::Template>> {
-	let raw = frame(raw)?;
 	let value = raw
 		.parse::<tg::Value>()
 		.map_err(|_| "a Tangram array of templates")?;
@@ -22,7 +21,6 @@ pub fn args(raw: &str) -> Result<Vec<tg::Template>> {
 }
 
 pub fn env(raw: &str) -> Result<tg::Mutation> {
-	let raw = frame(raw)?;
 	let value = raw
 		.parse::<tg::Value>()
 		.map_err(|_| "a Tangram environment mutation")?;
@@ -42,44 +40,6 @@ pub fn env(raw: &str) -> Result<tg::Mutation> {
 		_ => return Err("an outer set or unset environment mutation"),
 	}
 	Ok(mutation)
-}
-
-// The pinned value parser accepts a prefix; check framing locally before delegating its grammar.
-fn frame(raw: &str) -> Result<&str> {
-	let raw = raw.trim_matches([' ', '\t', '\r', '\n']);
-	let mut depth = 0_usize;
-	let mut quoted = false;
-	let mut escaped = false;
-	for (offset, byte) in raw.bytes().enumerate() {
-		if quoted {
-			if escaped {
-				escaped = false;
-			} else if byte == b'\\' {
-				escaped = true;
-			} else if byte == b'"' {
-				quoted = false;
-			}
-			continue;
-		}
-		match byte {
-			b'"' => quoted = true,
-			b'(' | b'[' | b'{' => depth += 1,
-			b')' | b']' | b'}' => {
-				depth = depth
-					.checked_sub(1)
-					.ok_or("a payload with balanced delimiters")?;
-				if depth == 0 {
-					return if offset + 1 == raw.len() {
-						Ok(raw)
-					} else {
-						Err("a single complete payload without trailing tokens")
-					};
-				}
-			},
-			_ => {},
-		}
-	}
-	Err("a complete payload with terminated strings and balanced delimiters")
 }
 
 fn validate_value(value: &mut tg::Value) -> Result<()> {
