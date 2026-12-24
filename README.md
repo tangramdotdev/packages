@@ -4,7 +4,7 @@ This repository contains a collection of community maintained Tangram packages. 
 
 See the [builder guide](BUILDERS.md) for interactive environments, packaged builds, host tools and Cargo target reuse.
 
-The [home examples](examples/home/) show how to run tools, load a profile at startup and switch environments on directory changes.
+The [home examples](examples/home/) show how to run tools, activate an environment, and try dotfiles in a writable sandbox.
 
 ## Scripts
 
