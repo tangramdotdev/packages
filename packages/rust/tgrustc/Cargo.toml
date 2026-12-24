@@ -25,7 +25,7 @@ futures = { version = "0.3", default-features = false, features = ["alloc"] }
 proxy = { path = "../../std/packages/proxy" }
 rustix = { version = "1", features = ["stdio"] }
 serde_json = "1"
-tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "b5f10d3dc9176c94e14a868af8519faa304f0631" }
+tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "a88ffbbb2cc76ffd7faf188872d1c7ec49e8e2a9" }
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = ["fs", "rt", "sync"] }
 which = "8"

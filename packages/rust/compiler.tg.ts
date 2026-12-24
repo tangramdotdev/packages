@@ -1,7 +1,7 @@
 import * as std from "std" with { source: "../std" };
 import zlib from "zlib-ng" with { source: "../zlib-ng.tg.ts" };
 
-export const VERSION = "1.100.1" as const;
+export const VERSION = "1.101.0" as const;
 
 /** Use the pinned stable release by default. A date selects an archived channel manifest. */
 export function distribution(channel: string) {
@@ -14,7 +14,7 @@ export function distribution(channel: string) {
 	const url = `https://static.rust-lang.org/dist/${date ? date + "/" : ""}channel-rust-${release}.toml`;
 	const checksum: tg.Checksum =
 		channel === "stable"
-			? "sha256:5b7037aed7436905b9c8ebc5af92554df9e045408a294a8f08f216ff7687d273"
+			? "sha256:b750ac42a1da37e4f7cb272b27926dccfd7832a5c502ec5706a4bb9c6e1f441f"
 			: "sha256:any";
 	return { url, checksum };
 }
