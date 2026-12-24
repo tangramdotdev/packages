@@ -87,7 +87,9 @@ ${work}
 ${targetDir === true ? "" : typeof targetDir === "string" ? `export CARGO_TARGET_DIR=${quote(targetDir)}` : 'export CARGO_TARGET_DIR="$work/target"'}
 ${options.network ? "" : "export CARGO_NET_OFFLINE=true"}`;
 
-	const config = options.vendorConfig ? ' --config "$CARGO_HOME/config.toml"' : "";
+	const config = options.vendorConfig
+		? ' --config "$CARGO_HOME/config.toml"'
+		: "";
 	const command = `cargo build ${args.map(quote).join(" ")}${config} > "$work/messages"`;
 	const build = options.captureStderr
 		? `status=0

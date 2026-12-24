@@ -96,23 +96,31 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 
 /** Resolve paths once, relative to the live workspace or the caller's working directory. */
 export async function arg(...args: tg.Args<Arg>): Promise<ResolvedArg> {
-	const merged = await tg.Args.apply<Arg, tg.ValueOrMaybeMutationMap<Arg>, Arg>({
-		args,
-		map: (arg) => arg,
-		reduce: {
-			dependencies: "merge",
-			env: (a, b) => std.env.compose(a ?? null, b ?? null),
-			features: "append",
-			// Keep the hooks and mutations until the build supplies the phase bodies.
-			phases: (a, b) => [a ?? [], b ?? []].flat(),
-			sdk: std.sdk.mergeArg,
-			subtreeEnv: (a, b) => std.env.compose(a ?? null, b ?? null),
-			subtreeSdk: std.sdk.mergeArg,
-			targets: "append",
+	const merged = await tg.Args.apply<Arg, tg.ValueOrMaybeMutationMap<Arg>, Arg>(
+		{
+			args,
+			map: (arg) => arg,
+			reduce: {
+				dependencies: "merge",
+				env: (a, b) => std.env.compose(a ?? null, b ?? null),
+				features: "append",
+				// Keep the hooks and mutations until the build supplies the phase bodies.
+				phases: (a, b) => [a ?? [], b ?? []].flat(),
+				sdk: std.sdk.mergeArg,
+				subtreeEnv: (a, b) => std.env.compose(a ?? null, b ?? null),
+				subtreeSdk: std.sdk.mergeArg,
+				targets: "append",
+			},
 		},
-	});
-	tg.assert(merged.source, "provide a source directory or a live workspace path");
-	tg.assert(merged.targetDir !== "", "the target directory path cannot be empty");
+	);
+	tg.assert(
+		merged.source,
+		"provide a source directory or a live workspace path",
+	);
+	tg.assert(
+		merged.targetDir !== "",
+		"the target directory path cannot be empty",
+	);
 	const source =
 		typeof merged.source === "string"
 			? tg.path.join(tg.process.cwd, merged.source)
