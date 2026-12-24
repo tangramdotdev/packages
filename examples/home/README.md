@@ -29,6 +29,9 @@ Open a directory and follow its README. Each example stands alone. To copy one e
 | [Minimal](minimal/) | Run one command, activate an environment or use it at startup. |
 | [Project](project/) | Switch tools automatically when you enter a directory. |
 | [Rust](rust/) | Use a project toolchain and return to rustup when you leave. |
+| [Editor](editor/) | Give Helix its own settings without changing other apps. |
+| [XDG](xdg/) | Keep Tealdeer settings in the profile and pages in your home. |
+| [Git](git/) | Keep your Git identity and add an alias and pager. |
 
 ## Check the examples
 
@@ -36,7 +39,7 @@ From the repository root, run the local tests.
 
 ```sh
 tg check ./examples/home/*/
-for example in minimal project rust; do
+for example in minimal project rust editor xdg git; do
     tg build --local "./examples/home/$example#test" || break
 done
 ```
