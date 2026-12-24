@@ -34,6 +34,7 @@ Open a directory and follow its README. Each example stands alone. To copy one e
 | [Git](git/) | Keep your Git identity and add an alias and pager. |
 | [Writable home](sandbox/) | Edit disposable dotfiles and run a command from `~/.local/bin`. |
 | [Secret](secret/) | Give one command a disposable secret. |
+| [Full profile](full/) | Combine tools and dotfiles, and try them on a sample project. |
 
 ## Check the examples
 
@@ -41,7 +42,7 @@ From the repository root, run the local tests. [Secret](secret/) has a separate 
 
 ```sh
 tg check ./examples/home/*/
-for example in minimal project rust editor xdg git sandbox; do
+for example in minimal project rust editor xdg git sandbox full; do
     tg build --local "./examples/home/$example#test" || break
 done
 ```
