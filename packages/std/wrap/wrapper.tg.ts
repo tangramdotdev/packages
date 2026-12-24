@@ -7,6 +7,7 @@ import * as std from "../tangram.ts";
 import * as wrapWorkspace from "./workspace.tg.ts";
 import source from "../packages/wrapper";
 import workspaceSrc from "../" with { type: "directory" };
+import auxvSource from "./test/auxv.c" with { type: "file" };
 import dependencySource from "./test/libdependency.c" with { type: "file" };
 import innerSource from "./test/inner.c" with { type: "file" };
 import outerSource from "./test/outer.c" with { type: "file" };
@@ -659,6 +660,55 @@ export async function testStripPreservesManifest() {
 		text === "stripped: ok\nstripped: ok\n",
 		`unexpected output ${JSON.stringify(text)}`,
 	);
+	return true;
+}
+
+/** Run a dynamically linked program with the auxiliary vectors used by Rosetta and QEMU. */
+export async function testAuxiliaryVector() {
+	const host = std.triple.host();
+	if (std.triple.os(host) !== "linux") {
+		console.log(
+			"skipped wrap/wrapper.tg.ts#testAuxiliaryVector: requires Linux",
+		);
+		return null;
+	}
+
+	const toolchain = await bootstrap.sdk.env(host);
+	const program = tg.file`
+		#include <sys/auxv.h>
+		int main(void) { return getauxval(AT_BASE) == 0; }
+	`;
+	const executable = await std
+		.run(std.shBootstrap`gcc -xc ${program} -o ${tg.output}`)
+		.env(toolchain)
+		.then(tg.File.expect);
+	const entry = Number((await elf.parse(executable)).header.e_entry);
+	const loader = await toolchain.get("lib/libc.so").then(tg.File.expect);
+	await loader.store();
+	const manifest = tg.file({
+		contents: JSON.stringify({
+			executable: { kind: "address", value: entry },
+			interpreter: {
+				kind: "ld-musl",
+				path: { components: [{ kind: "artifact", value: loader.id }] },
+			},
+		}),
+		dependencies: { [loader.id]: loader },
+	});
+
+	await std
+		.run(std.shBootstrap`
+			gcc -xc ${auxvSource} -I${source}/src -I${source}/include -o wrapper \
+				-nolibc -nostdlib -ffreestanding -fPIC -Os -static-pie \
+				-fno-asynchronous-unwind-tables -fno-stack-protector -fno-tree-loop-distribute-patterns
+			${wrapWorkspace.wrap({ host })} embed ${executable} \
+				--manifest ${manifest} --wrapper-exe wrapper -o wrapped
+			./wrapped missing-base
+			./wrapped phdr-first
+			touch ${tg.output}
+		`)
+		.env(toolchain);
+
 	return true;
 }
 

@@ -207,7 +207,7 @@ int main (int argc, char** argv) {
 	}
 
 	// Check that we have space to write the new program header table and number of entries later.
-	ABORT_IF(!nphdr || nentry < 0, "missing AT_PHDR or AT_ENTRY");
+	ABORT_IF(nphdr < 0 || nphnum < 0 || nentry < 0, "missing AT_PHDR, AT_PHNUM, or AT_ENTRY");
 
 	// Get the entrypoint.
 	void* entrypoint = NULL;
@@ -226,10 +226,18 @@ int main (int argc, char** argv) {
 			trace("created interpreter\n");
 		}
 
-		// Update the AT_BASE entry of the aux vector.
-		if (nbase >= 0) {
-			stack.auxv[nbase].a_un.a_val = interpreter.base_address;
+		// Some emulators omit AT_BASE for an executable without PT_INTERP.
+		// Insert it before AT_NULL without writing past the original vector.
+		if (nbase < 0) {
+			Elf64_auxv_t* auxv = ALLOC_N(&arena, stack.auxc + 1, Elf64_auxv_t);
+			memcpy(auxv, stack.auxv, stack.auxc * sizeof(*auxv));
+			nbase = stack.auxc - 1;
+			auxv[stack.auxc] = auxv[nbase];
+			auxv[nbase].a_type = AT_BASE;
+			stack.auxv = auxv;
+			stack.auxc++;
 		}
+		stack.auxv[nbase].a_un.a_val = interpreter.base_address;
 
 		// Set the entrypoint as the interpreter.
 		entrypoint = (void*)(interpreter.base_address + interpreter.entry);
