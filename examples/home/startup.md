@@ -123,3 +123,5 @@ New terminals now use the updated tag. In each open terminal, run `tg env reload
 Remove the activation line from your startup file. Keep the integration for manual activation and directory switching. In an open terminal, run `tg env deactivate --force ~/dotfiles#env` or `tg env deactivate --force my-home#env`, matching the reference you used.
 
 If you no longer need the tag, remove it with `tg tag delete --local my-home`. Your checkout stays in place.
+
+Keep [aliases and key bindings](settings/) in your shell's startup file.

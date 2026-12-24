@@ -1,0 +1,4 @@
+format = '${env_var.ENV_NAME}$all'
+
+[env_var.ENV_NAME]
+format = '[\[$env_value\]](bold cyan) '
