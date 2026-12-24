@@ -3,9 +3,8 @@
 # Can a client with an empty cache run the demo package without building anything?
 #
 # A fresh server whose only remote is Tangram Cloud stands in for the cold machine. The demo package
-# imports std, jq, and ripgrep by tag, so everything it needs must come from that remote. The oracle
-# is the per-child `cached` flag on the fresh server's process record: any child it executed itself
-# is a miss.
+# imports std, jq, and ripgrep by tag, so everything it needs must come from that remote. Check the
+# `cached` flag from `tangram process children` to find the children the fresh server executed.
 #
 # The script only reads from the remote unless `--publish` is passed. Publishing runs on this
 # machine's primary server, which must already have the named remote configured and be logged in to
@@ -71,8 +70,10 @@ def main [
     # left to auto-start on its own unix socket when the first command runs.
     mkdir $FRESH
     {
+        client: { start: true },
         directory: $FRESH,
-        remotes: { default: { url: $remote_url, trusted: true } },
+        remotes: { entries: { default: { url: $remote_url, trusted: true } } },
+        server: { manager: "cli" },
     } | to json | save --force $CONFIG
 
     # Fail early with the transport error when the remote cannot be reached, instead of reporting
@@ -118,36 +119,34 @@ def main [
         ]
     }
 
-    # Evaluate the demo on the fresh server. Its own root process is not cached anywhere, so it runs;
-    # every child it reaches should resolve from the remote instead of executing.
+    # Evaluate the demo on the fresh server. The wait command succeeds even when the process failed, so check the outcome.
     let process = (^tangram -c $CONFIG build --detach $PACKAGE | str trim)
-    ^tangram -c $CONFIG wait $process | complete | ignore
-    # Read the outcome from the process record rather than from the wait, which succeeds for a
-    # process that failed. A failed evaluation still leaves a record behind, so the child census
-    # below would otherwise be taken over a partial run and report a clean sweep for a build that
-    # never finished.
-    let record = (^tangram -c $CONFIG process get $process | from json)
-    let evaluated = ($record.error? == null) and (($record.exit? | default 0) == 0)
-    if not $evaluated {
-        print $"(ansi red_bold)FAIL(ansi reset) the evaluation of the demo failed on the cold client."
+    let outcome = (^tangram -c $CONFIG wait --fields error,exit $process | from json)
+    if $outcome.error? != null or $outcome.exit != 0 {
+        fail "the evaluation of the demo failed on the cold client." [($outcome | to json --raw)]
     }
-    let children = ($record.children? | default [])
+
+    # The demo builds jq and ripgrep, so an empty list cannot establish a cache hit.
+    let children = (^tangram -c $CONFIG process children --columns id,cached,name $process | from json)
+    if ($children | is-empty) {
+        fail "the demo evaluation reported no children to check."
+    }
     let executed = ($children | where { |c| ($c.cached? | default false) == false })
 
     # Wrapping is expected to happen on the client: composing a different env, or adding a variable
     # to it, must produce a new wrapper without rebuilding anything. Any other local execution is a
     # cache miss on something that should have been downloaded. The wrapper export resolves which
     # wrapper artifact to use and compiles nothing, so it belongs with the manifest steps.
-    let wrap = ["read+manifest" "write+manifest" "codesign" "default+wrapper"]
+    let wrap = ["read manifest" "write manifest" "codesign" "default wrapper"]
 
     # The codesign step runs rcodesign, which the client fetches itself. Allowing every download by
     # name would also hide a package source download, which is a real miss, so the URL decides.
     let unexpected = ($executed | where { |c|
-        if ($wrap | any { |w| $c.process | str contains $"name=($w)" }) {
+        let name = $c.name?.custom?
+        if $name in $wrap {
             false
-        } else if ($c.process | str contains "name=download") {
-            let id = ($c.process | split row '?' | first)
-            let command = (^tangram -c $CONFIG process get $id | from json | get command)
+        } else if $name == "download" {
+            let command = (^tangram -c $CONFIG process get --fields command $c.id | from json | get command)
             # The record carries the command inline, or its ID when the command is stored.
             let command = if ($command | describe) == "string" { ^tangram -c $CONFIG get $command } else { $command | to json --raw }
             not ($command | str contains "apple-codesign")
@@ -157,13 +156,18 @@ def main [
     })
 
     print $"children: ($children | length), executed: ($executed | length), unexpected: ($unexpected | length)"
-    for c in $unexpected { print $"  unexpected: ($c.process)" }
+    if ($unexpected | is-not-empty) {
+        fail "the cold client executed unexpected processes." ($unexpected | each { |c|
+            let name = $c.name?.custom? | default $c.name?.path? | default "unnamed"
+            $"($c.id) ($name)"
+        })
+    }
 
     let result = (do -i {
         ^tangram -c $CONFIG run -b $PACKAGE -- sh -c $CHECK
     } | complete)
     print $result.stdout
-    if $evaluated and $result.exit_code == 0 and ($result.stdout | str contains "FUNCTIONAL-OK") and ($unexpected | is-empty) {
+    if $result.exit_code == 0 and ($result.stdout | str contains "FUNCTIONAL-OK") {
         print $"(ansi green_bold)PASS(ansi reset) the cold client wrapped locally and built nothing."
     } else {
         fail $"exit ($result.exit_code)" [$result.stderr]
@@ -181,7 +185,7 @@ def fail [message: string, details: list<string> = []] {
 # config does not apply to it.
 def start_local_remote [url: string] {
     mkdir $REMOTE
-    { directory: $REMOTE, remotes: {} } | to json | save --force $REMOTE_CONFIG
+    { directory: $REMOTE, remotes: { entries: {} } } | to json | save --force $REMOTE_CONFIG
     ^bash -c $"tangram -c ($REMOTE_CONFIG) serve -u ($url) > ($ROOT)/remote.log 2>&1 &"
     for _ in 1..50 {
         if (do -i { ^curl -sS -m 2 -o /dev/null $"($url)/health" } | complete).exit_code == 0 { return }
@@ -195,7 +199,7 @@ def start_local_remote [url: string] {
 def publish_problems [name: string, url: string, local_remote: bool] {
     let remote = (do -i { ^tangram remote get $name } | complete)
     if $remote.exit_code != 0 {
-        return [$"The primary server has no remote named `($name)`. Add it to the `remotes` key of its config."]
+        return [$"The primary server has no remote named `($name)`. Add it to the `remotes.entries` key of its config."]
     }
     let configured = ($remote.stdout | from json | get url | str trim --right --char "/")
     if $configured != ($url | str trim --right --char "/") {
@@ -267,7 +271,7 @@ def package_path [package: string] {
 def latest_version [package: string] {
     let listed = (do -i { ^tangram -c $CONFIG list --remote --all $package } | complete)
     if $listed.exit_code != 0 { return null }
-    let versions = ($listed.stdout | from json | where { |e| $e.node.node | str starts-with "tag_" } | get specifier | path basename | sort --natural)
+    let versions = ($listed.stdout | from json | where { |e| $e.id | str starts-with "tag_" } | get specifier | path basename | sort --natural)
     if ($versions | is-empty) { null } else { $versions | last }
 }
 
