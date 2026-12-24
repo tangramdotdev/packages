@@ -35,8 +35,8 @@ export function deps() {
 
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
-export function self(...args: tg.Args<Arg>) {
-	return std.autotools.build(
+export async function self(...args: tg.Args<Arg>) {
+	const output = await std.autotools.build(
 		{
 			source: source(),
 			deps,
@@ -46,16 +46,40 @@ export function self(...args: tg.Args<Arg>) {
 			},
 			phases: {
 				configure: {
-					args: [
-						"--enable-pcre",
-						"--enable-multibyte",
-						`--with-term-lib="tinfow ncursesw"`,
-					],
+					body: {
+						args: [
+							"--enable-pcre",
+							// The build environment supplies the PCRE2 search paths, so name the library instead of running `pcre2-config`.
+							"PCRE_CONFIG=true",
+							"LIBS=-lpcre2-8",
+							"--enable-multibyte",
+							`--with-term-lib="tinfow ncursesw"`,
+						],
+					},
+					// Zsh only looks for modules in the build directory and ignores `MODULE_PATH` from the environment, so link them into the executable.
+					post: `
+						sed -i 's/link=dynamic/link=static/' config.modules
+						make -C Src prep
+					`,
 				},
 			},
 		},
 		...args,
 	);
+
+	// Zsh looks for its functions in the build directory unless `FPATH` is set.
+	const zsh = await std.wrap(output.get("bin/zsh").then(tg.File.expect), {
+		env: {
+			FPATH: tg.Mutation.suffix(
+				tg`${output}/share/zsh/${metadata.version}/functions`,
+				":",
+			),
+		},
+	});
+	return tg.directory(output, {
+		"bin/zsh": zsh,
+		[`bin/zsh-${metadata.version}`]: tg.symlink("zsh"),
+	});
 }
 
 export default self;
@@ -82,5 +106,22 @@ export async function wrapScript(script: tg.File) {
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(self, spec);
+	await std.assert.pkg(self, spec);
+
+	// Check the modules and functions that an interactive shell needs.
+	for (const directory of [self(), runtime()]) {
+		const script = std.sh`
+			zsh -fc '
+				set -e
+				zmodload zsh/zle zsh/complist zsh/zutil zsh/pcre
+				[[ foobar =~ "^foo" ]]
+				autoload -Uz compinit
+				compinit -D
+				(( \${#_comps} > 0 ))
+			'
+			touch ${tg.output}
+		`;
+		await std.build(script).env(directory);
+	}
+	return true;
 }
