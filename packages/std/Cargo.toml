@@ -72,6 +72,7 @@ codegen-units = 1
 lto = true
 panic = "abort"
 strip = true
+trim-paths = "object"
 
 [profile.release.package.tangram_client]
 codegen-units = 16

@@ -37,7 +37,6 @@ export async function proxy(...args: tg.Args<cargo.Arg>) {
 			// Cargo compiles the proxy and its dependencies in this sandbox.
 			memory: { min: 4 * 1024 ** 3, max: 4 * 1024 ** 3 },
 			proxy: false,
-			profile: "dev",
 			useCargoVendor: true,
 		},
 		...args,
