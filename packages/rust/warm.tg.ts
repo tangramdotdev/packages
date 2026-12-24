@@ -19,7 +19,11 @@ export async function prepare(arg: ResolvedArg, env: std.env.EnvObject) {
 	const source =
 		typeof arg.source === "string"
 			? await std
-					.run(std.sh({ bootstrap: !!arg.bootstrap })`cp -R ${quote(arg.source)} "$TANGRAM_OUTPUT"`)
+					.run(
+						std.sh({
+							bootstrap: !!arg.bootstrap,
+						})`cp -R ${quote(arg.source)} "$TANGRAM_OUTPUT"`,
+					)
 					.env(env)
 					.then(tg.Directory.expect)
 			: arg.source;
@@ -32,7 +36,12 @@ export async function prepare(arg: ResolvedArg, env: std.env.EnvObject) {
 	});
 	const target = arg.warmTargetDir;
 	const restore = target
-		? await restoreTarget(target, source, environment.id, std.triple.os(arg.build))
+		? await restoreTarget(
+				target,
+				source,
+				environment.id,
+				std.triple.os(arg.build),
+			)
 		: null;
 	return {
 		source,
@@ -67,10 +76,14 @@ async function restoreTarget(
 	environment: string,
 	os: string,
 ) {
-	const previous = await target.get(".tangram-environment").then(tg.File.expect);
+	const previous = await target
+		.get(".tangram-environment")
+		.then(tg.File.expect);
 	if ((await previous.text) !== environment) return null;
 
-	const original = await target.get(".tangram-source").then(tg.Directory.expect);
+	const original = await target
+		.get(".tangram-source")
+		.then(tg.Directory.expect);
 	const changed = await changedSourcePaths(original, source);
 	const directory = await tg.directory(target, {
 		".tangram-environment": null,

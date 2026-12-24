@@ -574,11 +574,7 @@ async function warmEnvironmentCase(proxy: boolean) {
 	};
 	await check({ COMMIT: "second" }, "43 second one");
 	await check({ BUILD_VERSION: "two" }, "43 first two");
-	await check({ UNUSED: "changed" }, "43 first one", [
-		"leaf",
-		"middle",
-		"top",
-	]);
+	await check({ UNUSED: "changed" }, "43 first one", ["leaf", "middle", "top"]);
 }
 
 /** Experimental. A build starts from the target directory of an earlier build, with the proxy and without it. */
@@ -1208,7 +1204,11 @@ export async function testUnproxiedWorkspaceCross() {
 export async function testVendorDependencies() {
 	const source = await tests.get("cargo-config").then(tg.Directory.expect);
 	for (const useCargoVendor of [false, true]) {
-		const output = await build({ profile: "configured", source, useCargoVendor });
+		const output = await build({
+			profile: "configured",
+			source,
+			useCargoVendor,
+		});
 		const stdout = await $`${output}/bin/cargo-config > ${tg.output}`.then(
 			tg.File.expect,
 		);
