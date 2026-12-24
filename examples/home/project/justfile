@@ -1,0 +1,2 @@
+info:
+    @echo "Building $ENV_NAME in $BUILD_MODE mode"
