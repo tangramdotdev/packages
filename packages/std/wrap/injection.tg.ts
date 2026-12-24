@@ -145,6 +145,13 @@ export async function dylib(...dylibArgs: tg.Args<DylibArg>): Promise<tg.File> {
 	if (await std.env.tryWhich({ env: toolchainEnv, name: "clang" })) {
 		executable = "clang";
 		isClang = true;
+		// The prefixed Linux driver selects the target architecture and sysroot.
+		if (build !== host && os === "linux" && std.triple.os(build) === "linux") {
+			const name = `${std.sdk.canonicalTriple(host)}-clang`;
+			if (await std.env.tryWhich({ env: toolchainEnv, name })) {
+				executable = name;
+			}
+		}
 	} else if (await std.env.tryWhich({ env: toolchainEnv, name: "cc" })) {
 		executable = "cc";
 	} else {

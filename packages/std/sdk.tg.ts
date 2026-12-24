@@ -790,7 +790,7 @@ export namespace sdk {
 		target?: string;
 	};
 
-	/** Compile a program and assert a correct wrapper for the target was produced. If `host === target`, ensure the wrapper execute and produces the expected output. */
+	/** Check the compiled program and its wrapper, and run it when the host and target share an architecture and OS. */
 	export async function assertCompiler(arg: ProxyTestArg) {
 		const proxiedLinker = arg.proxiedLinker ?? false;
 		const linkerFlavor = arg.linkerFlavor;
@@ -885,15 +885,15 @@ export namespace sdk {
 		let metadata = await std.file.executableMetadata(compiledProgram);
 		if (metadata.format === "elf") {
 			tg.assert(metadata.arch === expectedArch);
+			const dependencies = manifest
+				? await compiledProgram.dependencyObjects
+				: [];
+			const references = new Map(
+				dependencies.map((object) => [object.id, object]),
+			);
 			let executable = compiledProgram;
 			// A separate static launcher keeps the program dependencies in its executable.
 			if (manifest?.executable.kind === "path") {
-				const references = new Map(
-					(await compiledProgram.dependencyObjects).map((object) => [
-						object.id,
-						object,
-					]),
-				);
 				executable = tg.File.expect(
 					await std.wrap.executableFromManifestExecutable(
 						manifest.executable,
@@ -913,6 +913,23 @@ export namespace sdk {
 				metadata.needed?.includes(expectedLibc),
 				`Expected libc dependency ${expectedLibc}, got ${metadata.needed?.join(", ") ?? "none"}`,
 			);
+			// Check the injection library even when the host cannot run the target program.
+			if (isCross && manifest && arg.parameters === testCParameters) {
+				const interpreter = await std.wrap.interpreterFromManifestInterpreter(
+					manifest.interpreter,
+					references,
+				);
+				tg.assert(
+					interpreter?.kind === "ld-linux" || interpreter?.kind === "ld-musl",
+				);
+				const injection = tg.File.expect(interpreter.preloads?.[0]);
+				const library = await std.file.elfExecutableMetadata(injection);
+				tg.assert(
+					library.arch === expectedArch &&
+						library.needed?.includes(expectedLibc),
+					`expected the injection library to target ${expectedTarget}, got ${library.arch} with ${library.needed?.join(", ")}`,
+				);
+			}
 			if (separate) {
 				const runtime = isCross ? "libstdc++.so.6" : "libc++.so.1";
 				tg.assert(
@@ -948,8 +965,12 @@ export namespace sdk {
 			);
 		}
 
-		// Run native wrapped executables without the SDK environment.
-		if (!isCross && proxiedLinker) {
+		// Run wrapped programs without the SDK environment, including targets that change only the libc or its version.
+		if (
+			proxiedLinker &&
+			std.triple.archAndOs(expectedHost) ===
+				std.triple.archAndOs(expectedTarget)
+		) {
 			const testOutput = await std
 				.build(std.shBootstrap`${compiledProgram} > ${tg.output}`)
 				.env({ TANGRAM_WRAPPER_TRACING: "true" })
@@ -1802,6 +1823,7 @@ function sdkTestArgs(host: string): Array<sdk.ArgObject> {
 
 	const hostGnu = sdk.canonicalTriple(host);
 	const hostMusl = std.triple.create(hostGnu, { environment: "musl" });
+	const olderGnu = std.triple.create(hostGnu, { environmentVersion: "2.37" });
 	const crossGnu = std.triple.create(hostGnu, { arch: crossArch });
 	const crossMusl = std.triple.create(crossGnu, { environment: "musl" });
 
@@ -1809,7 +1831,11 @@ function sdkTestArgs(host: string): Array<sdk.ArgObject> {
 	const toolchains: Array<sdk.ArgObject> = [
 		{},
 		{ host: hostMusl },
-		{ host: std.triple.create(hostGnu, { environmentVersion: "2.37" }) },
+		{ host: olderGnu },
+		{ host: hostGnu, target: olderGnu },
+		{ host: hostGnu, target: std.triple.create(olderGnu, { arch: crossArch }) },
+		{ host: hostGnu, target: hostMusl },
+		{ host: hostMusl, target: hostGnu },
 		{ host: hostGnu, target: crossGnu },
 		{ host: hostGnu, target: crossMusl },
 		{ host: hostMusl, target: crossMusl },
@@ -1906,7 +1932,7 @@ export async function testSdkArgs() {
 			native.some((arg) => std.triple.environmentVersion(arg.host) === "2.37"),
 			`missing glibc 2.37 for ${host}`,
 		);
-		tg.assert(cross.length === 16, `incomplete cross SDK matrix for ${host}`);
+		tg.assert(cross.length === 20, `incomplete cross SDK matrix for ${host}`);
 	}
 	return true;
 }
