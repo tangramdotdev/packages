@@ -1,0 +1,6 @@
+hello:
+    @sh hello.sh
+
+check:
+    @ENV_NAME=demo BUILD_MODE=release sh hello.sh | rg -Fxq 'Hello from demo (release)'
+    @echo "Project checks passed"
