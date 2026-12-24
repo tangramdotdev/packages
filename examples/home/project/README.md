@@ -24,7 +24,7 @@ cd ..
 tg env directory remove "$PWD/project"
 ```
 
-Inside the directory, the name is `project`. Leaving restores your previous environment, including any [startup tools](../startup.md) set with `--lock`. Run `tg env reload` to pick up edits while inside the project.
+Inside the directory, the name is `project`. [Your prompt](../settings/#show-the-active-environment-in-your-prompt) can display it. Leaving restores your previous environment, including any [startup tools](../startup.md) set with `--lock`. Run `tg env reload` to pick up edits while inside the project.
 
 ## Stack environments
 
