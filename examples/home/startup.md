@@ -12,6 +12,8 @@ Add the lines for your shell to its startup file after `tg` is on `PATH` and bef
 
 `tg shell completion` optionally adds Tab completion for `tg` and `tangram`. To try it, open a new terminal, type `tg env dir` and press **Tab**. You should see `tg env directory`.
 
+To include [aliases](aliases/), source the hook for your shell after the integration and before activation.
+
 ## Bash
 
 Add to the interactive part of `~/.bashrc`.

@@ -32,6 +32,7 @@ Open a directory and follow its README. Each example stands alone. To copy one e
 | [Editor](editor/) | Give Helix its own settings without changing other apps. |
 | [XDG](xdg/) | Keep Tealdeer settings in the profile and pages in your home. |
 | [Git](git/) | Keep your Git identity and add an alias and pager. |
+| [Aliases](aliases/) | Activate and restore native aliases in Bash, Zsh, Fish and Nushell. |
 | [Writable home](sandbox/) | Edit disposable dotfiles and run a command from `~/.local/bin`. |
 | [Secret](secret/) | Give one command a disposable secret. |
 | [Full profile](full/) | Combine tools and dotfiles, and try them on a sample project. |
@@ -42,7 +43,7 @@ From the repository root, run the local tests. [Secret](secret/) has a separate 
 
 ```sh
 tg check ./examples/home/*/
-for example in minimal project rust editor xdg git sandbox full; do
+for example in minimal project rust editor xdg git aliases sandbox full; do
     tg build --local "./examples/home/$example#test" || break
 done
 ```
