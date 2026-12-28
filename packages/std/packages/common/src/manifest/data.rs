@@ -4,14 +4,14 @@ use tangram_client::prelude::*;
 #[derive(
 	Clone,
 	Debug,
-	serde::Serialize,
-	serde::Deserialize,
-	tangram_serialize::Serialize,
+	deser::Deserialize,
+	deser::Serialize,
 	tangram_serialize::Deserialize,
+	tangram_serialize::Serialize,
 )]
 pub struct Manifest<T, M> {
 	/// The interpreter for the executable.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[deser(default, skip_serializing_if = Option::is_none)]
 	#[tangram_serialize(id = 0, skip_serializing_if = "Option::is_none")]
 	pub interpreter: Option<Interpreter<T>>,
 
@@ -20,12 +20,12 @@ pub struct Manifest<T, M> {
 	pub executable: Executable<T>,
 
 	/// The environment variable mutations to apply.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[deser(default, skip_serializing_if = Option::is_none)]
 	#[tangram_serialize(id = 2, skip_serializing_if = "Option::is_none")]
 	pub env: Option<M>,
 
 	/// The command line arguments to pass to the executable.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[deser(default, skip_serializing_if = Option::is_none)]
 	#[tangram_serialize(id = 3, skip_serializing_if = "Option::is_none")]
 	pub args: Option<Vec<T>>,
 }
@@ -34,30 +34,30 @@ pub struct Manifest<T, M> {
 #[derive(
 	Clone,
 	Debug,
-	serde::Serialize,
-	serde::Deserialize,
-	tangram_serialize::Serialize,
+	deser::Deserialize,
+	deser::Serialize,
 	tangram_serialize::Deserialize,
+	tangram_serialize::Serialize,
 )]
-#[serde(tag = "kind")]
+#[deser(tag = "kind")]
 pub enum Interpreter<T> {
 	/// A normal interpreter.
-	#[serde(rename = "normal")]
+	#[deser(rename = "normal")]
 	#[tangram_serialize(id = 0)]
 	Normal(NormalInterpreter<T>),
 
 	/// An ld-linux interpreter.
-	#[serde(rename = "ld-linux")]
+	#[deser(rename = "ld-linux")]
 	#[tangram_serialize(id = 1)]
 	LdLinux(LdLinuxInterpreter<T>),
 
 	/// An ld-musl interpreter.
-	#[serde(rename = "ld-musl")]
+	#[deser(rename = "ld-musl")]
 	#[tangram_serialize(id = 2)]
 	LdMusl(LdMuslInterpreter<T>),
 
 	// A dyld interpreter.
-	#[serde(rename = "dyld")]
+	#[deser(rename = "dyld")]
 	#[tangram_serialize(id = 3)]
 	DyLd(DyLdInterpreter<T>),
 }
@@ -75,10 +75,10 @@ impl<T> Interpreter<T> {
 #[derive(
 	Clone,
 	Debug,
-	serde::Serialize,
-	serde::Deserialize,
-	tangram_serialize::Serialize,
+	deser::Deserialize,
+	deser::Serialize,
 	tangram_serialize::Deserialize,
+	tangram_serialize::Serialize,
 )]
 pub struct NormalInterpreter<T> {
 	/// The path to the file to exec.
@@ -93,29 +93,29 @@ pub struct NormalInterpreter<T> {
 #[derive(
 	Clone,
 	Debug,
-	serde::Serialize,
-	serde::Deserialize,
-	tangram_serialize::Serialize,
+	deser::Deserialize,
+	deser::Serialize,
 	tangram_serialize::Deserialize,
+	tangram_serialize::Serialize,
 )]
-#[serde(rename_all = "camelCase")]
+#[deser(rename_all = "camelCase")]
 pub struct LdLinuxInterpreter<T> {
 	/// The path to ld-linux.so.
 	#[tangram_serialize(id = 0)]
 	pub path: T,
 
 	/// The paths for the `--library-path` argument.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[deser(default, skip_serializing_if = Option::is_none)]
 	#[tangram_serialize(id = 1, skip_serializing_if = "Option::is_none")]
 	pub library_paths: Option<Vec<T>>,
 
 	/// The paths for the `--preload` argument.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[deser(default, skip_serializing_if = Option::is_none)]
 	#[tangram_serialize(id = 2, skip_serializing_if = "Option::is_none")]
 	pub preloads: Option<Vec<T>>,
 
 	/// Any additional arguments.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[deser(default, skip_serializing_if = Option::is_none)]
 	#[tangram_serialize(id = 3, skip_serializing_if = "Option::is_none")]
 	pub args: Option<Vec<T>>,
 }
@@ -123,29 +123,29 @@ pub struct LdLinuxInterpreter<T> {
 #[derive(
 	Clone,
 	Debug,
-	serde::Serialize,
-	serde::Deserialize,
-	tangram_serialize::Serialize,
+	deser::Deserialize,
+	deser::Serialize,
 	tangram_serialize::Deserialize,
+	tangram_serialize::Serialize,
 )]
-#[serde(rename_all = "camelCase")]
+#[deser(rename_all = "camelCase")]
 pub struct LdMuslInterpreter<T> {
 	/// The path to ld-linux.so.
 	#[tangram_serialize(id = 0)]
 	pub path: T,
 
 	/// The paths for the `--library-path` argument.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[deser(default, skip_serializing_if = Option::is_none)]
 	#[tangram_serialize(id = 1, skip_serializing_if = "Option::is_none")]
 	pub library_paths: Option<Vec<T>>,
 
 	/// The paths for the `--preload` argument.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[deser(default, skip_serializing_if = Option::is_none)]
 	#[tangram_serialize(id = 2, skip_serializing_if = "Option::is_none")]
 	pub preloads: Option<Vec<T>>,
 
 	/// Any additional arguments.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[deser(default, skip_serializing_if = Option::is_none)]
 	#[tangram_serialize(id = 3, skip_serializing_if = "Option::is_none")]
 	pub args: Option<Vec<T>>,
 }
@@ -153,20 +153,20 @@ pub struct LdMuslInterpreter<T> {
 #[derive(
 	Clone,
 	Debug,
-	serde::Serialize,
-	serde::Deserialize,
-	tangram_serialize::Serialize,
+	deser::Deserialize,
+	deser::Serialize,
 	tangram_serialize::Deserialize,
+	tangram_serialize::Serialize,
 )]
-#[serde(rename_all = "camelCase")]
+#[deser(rename_all = "camelCase")]
 pub struct DyLdInterpreter<T> {
 	/// The paths for the `DYLD_LIBRARY_PATH` environment variable.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[deser(default, skip_serializing_if = Option::is_none)]
 	#[tangram_serialize(id = 0, skip_serializing_if = "Option::is_none")]
 	pub library_paths: Option<Vec<T>>,
 
 	/// The paths for the `DYLD_INSERT_LIBRARIES` environment variable.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[deser(default, skip_serializing_if = Option::is_none)]
 	#[tangram_serialize(id = 1, skip_serializing_if = "Option::is_none")]
 	pub preloads: Option<Vec<T>>,
 }
@@ -175,12 +175,12 @@ pub struct DyLdInterpreter<T> {
 #[derive(
 	Clone,
 	Debug,
-	serde::Serialize,
-	serde::Deserialize,
-	tangram_serialize::Serialize,
+	deser::Deserialize,
+	deser::Serialize,
 	tangram_serialize::Deserialize,
+	tangram_serialize::Serialize,
 )]
-#[serde(rename_all = "camelCase", tag = "kind", content = "value")]
+#[deser(rename_all = "camelCase", tag = "kind", content = "value")]
 pub enum Executable<T> {
 	/// A path to an executable file.
 	#[tangram_serialize(id = 0)]

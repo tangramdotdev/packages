@@ -81,7 +81,7 @@ fn main() {
 	let args = Args::parse();
 	match args.command {
 		Command::Write(args) => {
-			let manifest: serde_json::Value = serde_json::from_reader(
+			let manifest: deser_value::Value = deser_json::from_reader(
 				&mut std::fs::File::open(args.manifest).expect("failed to open manifest file"),
 			)
 			.expect("failed to deserialize manifest");
@@ -94,15 +94,15 @@ fn main() {
 			wrap::write_manifest(&args.output, &manifest, args.format);
 		},
 		Command::Read(args) => {
-			let output = wrap::read_manifest::<serde_json::Value>(args.input, args.format);
-			serde_json::to_writer(
+			let output = wrap::read_manifest::<deser_value::Value>(args.input, args.format);
+			deser_json::to_writer(
 				std::fs::File::create(args.output).expect("failed to open output for writing"),
 				&output,
 			)
 			.expect("failed to write manifest");
 		},
 		Command::Embed(args) => {
-			let manifest: serde_json::Value = serde_json::from_reader(
+			let manifest: deser_value::Value = deser_json::from_reader(
 				&mut std::fs::File::open(args.manifest).expect("failed to open manifest file"),
 			)
 			.expect("failed to deserialize manifest");

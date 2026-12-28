@@ -25,7 +25,7 @@ pub fn write(path: &Path, artifact: &tg::Artifact) -> tg::Result<()> {
 
 	// Record the ancestors so a later compilation can access the nested artifact.
 	let arg = tg::node::Arg::new(artifact.id(), artifact.state().ancestors());
-	let arg = serde_json::to_string(&arg)
+	let arg = deser_json::to_string(&arg)
 		.map_err(|error| tg::error!(!error, "failed to serialize the output artifact"))?;
 	let contents = format!("{state}\n{arg}\n");
 
@@ -48,7 +48,7 @@ pub fn read(path: &Path) -> Option<tg::Artifact> {
 	if state(path)? != recorded {
 		return None;
 	}
-	let arg: tg::node::Arg<tg::artifact::Id> = serde_json::from_str(arg).ok()?;
+	let arg: tg::node::Arg<tg::artifact::Id> = deser_json::from_str(arg).ok()?;
 	let artifact = tg::Artifact::with_id_and_ancestors(arg.node, &arg.ancestors);
 	Some(artifact)
 }

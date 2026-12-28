@@ -235,7 +235,7 @@ pub(crate) fn sandbox(
 	env: tg::value::Map,
 ) -> tg::Result<tg::process::Arg> {
 	let memory = match std::env::var_os("TGRUSTC_MEMORY") {
-		Some(value) => serde_json::from_slice(value.as_encoded_bytes())
+		Some(value) => deser_json::from_slice(value.as_encoded_bytes())
 			.map_err(|error| tg::error!(!error, "invalid TGRUSTC_MEMORY"))?,
 		None => None,
 	};

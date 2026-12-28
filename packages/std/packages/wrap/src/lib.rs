@@ -31,12 +31,12 @@ pub(crate) struct Footer {
 pub(crate) const MAGIC: [u8; 8] = *b"tangram\0";
 pub(crate) const VERSION: u64 = 0;
 
-#[derive(serde::Serialize)]
+#[derive(deser::Serialize)]
 pub struct Output<T> {
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[deser(skip_serializing_if = Option::is_none)]
 	pub manifest: Option<T>,
 
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[deser(skip_serializing_if = Option::is_none)]
 	pub location: Option<FileLocation>,
 }
 
@@ -48,7 +48,7 @@ pub enum Format {
 	MachUniversal,
 }
 
-#[derive(serde::Serialize, Copy, Clone, Debug)]
+#[derive(Clone, Copy, Debug, deser::Serialize)]
 pub struct FileLocation {
 	pub offset: usize,
 	pub length: usize,
@@ -90,12 +90,13 @@ impl std::ops::IndexMut<FileLocation> for [u8] {
 
 pub fn write_manifest(
 	path: impl AsRef<Path>,
-	manifest: &impl serde::Serialize,
+	manifest: &impl deser::Serialize,
 	format: Option<Format>,
 ) {
 	let mut file = File::open(path.as_ref(), false).expect("failed to open output file");
 	let format = create_format(&file, format);
-	let mut data = serde_json::to_vec(&manifest).expect("failed to serialize manifest");
+	let mut data = Vec::new();
+	deser_json::to_writer(&mut data, manifest).expect("failed to serialize the manifest");
 	let footer = Footer {
 		size: data.len().try_into().unwrap(),
 		version: VERSION,
@@ -106,7 +107,7 @@ pub fn write_manifest(
 	assert!(format.read_manifest(&file).is_some(), "expected a manifest");
 }
 
-pub fn read_manifest<T: serde::de::DeserializeOwned>(
+pub fn read_manifest<T: deser::de::DeserializeOwned>(
 	path: impl AsRef<Path>,
 	format: Option<Format>,
 ) -> Output<T> {
@@ -125,7 +126,7 @@ pub fn read_manifest<T: serde::de::DeserializeOwned>(
 		.copy_from_slice(&data[data.len() - size_of::<Footer>()..]);
 	assert_eq!(footer.magic, MAGIC, "invalid manifest footer");
 	assert_eq!(footer.version, VERSION, "invalid manifest version");
-	let data = serde_json::from_slice(&data[0..footer.size.to_usize().unwrap()])
+	let data = deser_json::from_slice(&data[0..footer.size.to_usize().unwrap()])
 		.expect("failed to deserialize the manifest");
 	Output {
 		manifest: Some(data),
@@ -135,13 +136,14 @@ pub fn read_manifest<T: serde::de::DeserializeOwned>(
 
 pub fn embed(
 	path: impl AsRef<Path>,
-	manifest: &impl serde::Serialize,
+	manifest: &impl deser::Serialize,
 	format: Option<Format>,
 ) -> std::io::Result<()> {
 	let file = File::open(path.as_ref(), false).expect("failed to open output file");
 	let format = create_format(&file, format);
 	drop(file);
-	let data = serde_json::to_vec(&manifest).expect("failed to serialize manifest");
+	let mut data = Vec::new();
+	deser_json::to_writer(&mut data, manifest).expect("failed to serialize the manifest");
 	format.embed(path.as_ref(), &data)
 }
 

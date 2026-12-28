@@ -38,6 +38,23 @@ fn dependencies_include_every_manifest_field() {
 	}
 }
 
+#[test]
+fn wrapper_manifest_json_round_trips() {
+	let json = r#"{
+		"interpreter": {
+			"kind": "ld-linux",
+			"path": {"components": [{"kind": "string", "value": "/lib/ld.so"}]},
+			"libraryPaths": [{"components": [{"kind": "string", "value": "/lib"}]}]
+		},
+		"executable": {"kind": "address", "value": 4096},
+		"env": {"kind": "unset"}
+	}"#;
+	let expected: deser_value::Value = deser_json::from_str(json).unwrap();
+	let manifest = Manifest::try_from_data(deser_json::from_str(json).unwrap()).unwrap();
+	let actual = deser_value::to_value(&manifest.to_data()).unwrap();
+	assert_eq!(actual, expected);
+}
+
 #[tokio::test]
 async fn serialized_manifests_restore_dependency_handles() {
 	tg::init().unwrap();
@@ -47,11 +64,10 @@ async fn serialized_manifests_restore_dependency_handles() {
 			.dependencies(manifest.dependencies())
 			.build()
 			.unwrap();
-		let bytes = serde_json::to_vec(&manifest.to_data()).unwrap();
-		let mut restored =
-			Manifest::try_from_data(serde_json::from_slice(&bytes).unwrap()).unwrap();
+		let json = deser_json::to_string(&manifest.to_data()).unwrap();
+		let mut restored = Manifest::try_from_data(deser_json::from_str(&json).unwrap()).unwrap();
 		restored.resolve_from_file(&wrapper).await.unwrap();
-		assert_eq!(serde_json::to_vec(&restored.to_data()).unwrap(), bytes);
+		assert_eq!(deser_json::to_string(&restored.to_data()).unwrap(), json);
 		let expected = manifest.dependencies();
 		let actual = restored.dependencies();
 		assert_eq!(
@@ -101,11 +117,11 @@ async fn serialized_manifests_restore_missing_dependencies() {
 				.dependencies(dependencies)
 				.build()
 				.unwrap();
-			let bytes = serde_json::to_vec(&manifest.to_data()).unwrap();
+			let json = deser_json::to_string(&manifest.to_data()).unwrap();
 			let mut restored =
-				Manifest::try_from_data(serde_json::from_slice(&bytes).unwrap()).unwrap();
+				Manifest::try_from_data(deser_json::from_str(&json).unwrap()).unwrap();
 			restored.resolve_from_file(&wrapper).await.unwrap();
-			assert_eq!(serde_json::to_vec(&restored.to_data()).unwrap(), bytes);
+			assert_eq!(deser_json::to_string(&restored.to_data()).unwrap(), json);
 			let actual = restored.dependencies();
 			assert_eq!(
 				actual.keys().collect::<Vec<_>>(),
