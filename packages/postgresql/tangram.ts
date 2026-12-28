@@ -1,4 +1,3 @@
-import * as flex from "flex" with { source: "../flex.tg.ts" };
 import * as icu from "icu" with { source: "../icu.tg.ts" };
 import * as lz4 from "lz4" with { source: "../lz4.tg.ts" };
 import * as ncurses from "ncurses" with { source: "../ncurses.tg.ts" };
@@ -71,18 +70,21 @@ export async function source() {
 		.extractArchive({ checksum, base, name, version, extension })
 		.then(tg.Directory.expect)
 		.then(std.directory.unwrap);
-	// return output;
 	return await std.patch(output, patches);
 }
 
 export function deps() {
 	return std.deps({
-		flex: { build: flex.self, kind: "buildtime" },
 		icu: icu.self,
 		lz4: lz4.self,
 		ncurses: ncurses.self,
 		openssl: openssl.self,
 		readline: readline.self,
+		tzdb: {
+			build: tzdb.runtime,
+			kind: "buildtime",
+			when: { cross: true },
+		},
 		zlib: zlib.self,
 		zstd: zstd.self,
 	});
@@ -91,92 +93,45 @@ export function deps() {
 export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
 
 export async function self(...args: tg.Args<Arg>) {
-	const arg = await std.autotools.arg(
-		{
-			source: source(),
-			deps,
-		},
+	const { deps: config, ...arg } = await std.autotools.arg(
+		{ deps, source: source() },
 		...args,
 	);
-
+	const depsEnv = await std.deps.env(config ?? undefined, arg, { utils: false });
 	const os = std.triple.os(arg.host);
-
-	// Get individual artifacts for cross-compilation library paths.
-	const artifacts = await std.deps.artifacts(deps, {
-		build: arg.build,
-		host: arg.host,
-		...std.args.optional("sdk", arg.sdk),
-		...std.args.optional("dependencies", arg.dependencies),
-		...std.args.optional("env", arg.env),
-		...std.args.optional("subtreeEnv", arg.subtreeEnv),
-		...std.args.optional("subtreeSdk", arg.subtreeSdk),
-	});
-	const runtimeArtifacts = [
-		artifacts.icu,
-		artifacts.lz4,
-		artifacts.ncurses,
-		artifacts.openssl,
-		artifacts.readline,
-		artifacts.zlib,
-		artifacts.zstd,
-	].filter((v): v is tg.Directory => v !== undefined);
-
-	const additionalEnv: tg.Unresolved<Array<std.env.Arg>> = [];
-
 	const configureArgs: tg.Unresolved<Array<tg.Template.Arg>> = [
 		"--disable-rpath",
 		"--with-lz4",
 		"--with-zstd",
 	];
+	const env: tg.Unresolved<std.env.ArgObject> = {};
 
 	if (os === "darwin") {
 		configureArgs.push(
 			"DYLD_FALLBACK_LIBRARY_PATH=$DYLD_FALLBACK_LIBRARY_PATH",
 		);
-		additionalEnv.push({
-			LDFLAGS_SL: tg.Mutation.suffix("-Wl,-undefined,dynamic_lookup", " "),
-		});
+		env.LDFLAGS_SL = tg.Mutation.suffix("-Wl,-undefined,dynamic_lookup", " ");
 	}
 
-	const configure = {
-		args: configureArgs,
-	};
-	const phases = { configure };
+	// Get the target library paths before the SDK adds the build machine's libraries.
+	const libraryPath = await std.env.tryGetKey({
+		env: depsEnv,
+		key: "LIBRARY_PATH",
+	});
+	if (arg.build !== arg.host && libraryPath) {
+		configureArgs.push(tg`--with-libraries=${libraryPath}`);
 
-	if (arg.build !== arg.host) {
-		// For cross, the library directories must be explicitly enumerated.
-		const libraryLibDirs = runtimeArtifacts.map((dir) =>
-			dir.get("lib").then(tg.Directory.expect),
-		);
-		const libraryIncludeDirs = runtimeArtifacts.map((dir) =>
-			dir.get("include").then(tg.Directory.expect),
-		);
-		const libDirTemplate = libraryLibDirs.reduce(
-			(acc, el) => tg.Template.join(":", acc, el),
-			tg``,
-		);
-		const includeDirTemplate = libraryIncludeDirs.reduce(
-			(acc, el) => tg.Template.join(":", acc, el),
-			tg``,
-		);
-		configureArgs.push(
-			tg`--with-libraries=${libDirTemplate}`,
-			tg`--with-includes=${includeDirTemplate}`,
-			"--without-icu",
-		);
-		// For cross builds, we must provide `zic` for the build machine.
-		const tzdbArtifact = tzdb.self({
-			build: arg.build,
-			host: arg.build,
-		});
-		additionalEnv.push(tzdbArtifact);
+		// Let the Linux linker find libicudata through libicuuc without adding a runtime search path.
+		if (os === "linux") {
+			env.LDFLAGS = tg.Mutation.suffix(tg`-Wl,-rpath-link,${libraryPath}`, " ");
+		}
 	}
 
 	return await std.autotools.build({
 		...arg,
-		env: std.env.arg(arg.env ?? null, ...additionalEnv),
-		phases,
-		setRuntimeLibraryPath: true,
+		env: std.env.compose(depsEnv, env),
+		phases: { configure: { args: configureArgs } },
+		setRuntimeLibraryPath: os === "darwin" || arg.build === arg.host,
 	});
 }
 
@@ -192,4 +147,24 @@ export async function runtime(...args: tg.Args<Arg>) {
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
 	return await std.assert.pkg(self, spec);
+}
+
+export async function testCross() {
+	const build = std.sdk.canonicalTriple(std.triple.host());
+	const arch = std.triple.arch(build) === "x86_64" ? "aarch64" : "x86_64";
+	const host = std.triple.create(build, { arch });
+	const directory = await self({ build, host });
+	const postgres = await directory.get("bin/postgres").then(tg.File.expect);
+	const triples = await std.file.executableTriples(postgres);
+	tg.assert(
+		triples?.includes(std.triple.archAndOs(host)),
+		`expected a PostgreSQL server for ${host}`,
+	);
+	const config = await directory.get("include/pg_config.h").then(tg.File.expect);
+	tg.assert(
+		(await config.text).includes("#define USE_ICU 1"),
+		"the cross-compiled PostgreSQL server lacks ICU support",
+	);
+
+	return true;
 }
