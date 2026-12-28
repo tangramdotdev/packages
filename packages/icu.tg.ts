@@ -69,6 +69,7 @@ export async function self(...args: tg.Args<Arg>) {
 	const sourceDir = await tg.resolve(customOptions.source ?? source());
 
 	const configureArgs: tg.Unresolved<Array<tg.Template.Arg>> = [
+		"--config-cache",
 		"--enable-static",
 	];
 

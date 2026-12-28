@@ -44,6 +44,12 @@ A package can name an executable in its metadata without changing the output dir
 
 For a relative symlink in the output, pass a basename to a builder. For example, `rust.build({ source, run: "myExec" })` creates `bin/run` pointing to `myExec` in the same directory. The builder checks that the target is executable and preserves an existing `bin/run` by rejecting a conflicting request. Omitting `run` leaves the directory unchanged.
 
+## Caching Autoconf checks
+
+`std.autotools.build` passes `--config-cache` when the default `configure` script advertises the option. Recursive configure scripts can then reuse checks through `config.cache` in the build directory. Each build starts with its own cache because dependencies and compiler flags can change the answers.
+
+If you replace `phases.configure.command` with another Autoconf script, include `--config-cache` in its `args`, as [ICU](packages/icu.tg.ts) does. To disable caching for the default command, pass `--cache-file=/dev/null` in `phases.configure.args`.
+
 ## Configuring Cargo
 
 Set `channel` to `"stable"` (the package’s pinned release), `"beta"`, `"nightly"`, or a dated channel such as `"nightly-2026-10-12"`. An explicit channel takes precedence over `rust-toolchain.toml`. Cargo uses the pinned stable release when the file is absent or names a numeric version such as `1.95.0`. Passing that numeric version directly as a channel raises an error. Bootstrap leaves toolchain selection to the caller.

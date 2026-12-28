@@ -175,9 +175,10 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 		}
 	}
 
-	const defaultConfigurePath = buildInTree ? "." : source;
+	// Inspect the script at execution time because a hook may generate it. Keep the flag on the default command so that replacements do not inherit it.
+	const configure = tg`${buildInTree ? "." : source}/configure`;
 	const defaultConfigure = {
-		command: tg`${defaultConfigurePath}/configure`,
+		command: tg`${configure} $(grep -q -e '^[[:space:]]*-C, --config-cache' "${configure}" && echo --config-cache)`,
 		args: configureArgs,
 	};
 
@@ -264,6 +265,43 @@ export async function build(...args: tg.Args<Arg>): Promise<tg.Directory> {
 			)
 		: output;
 	return std.directory.withRun(directory, resolved.run);
+}
+
+export async function testConfigCache() {
+	const options = {
+		env: std.bootstrap.sdk(),
+		order: ["configure"],
+		sdk: "none" as const,
+		source: std.bootstrap.make.source(),
+	};
+
+	// Check that GNU Make's configure script saves the results unless the caller disables caching.
+	for (const cache of [true, false]) {
+		const args = ["--no-create"];
+		if (!cache) args.push("--cache-file=/dev/null");
+		await build(options, {
+			phases: {
+				configure: {
+					body: { args },
+					post: tg`test ${cache ? "-s" : "! -f"} config.cache && mkdir -p ${tg.output}`,
+				},
+			},
+		});
+	}
+
+	// A custom script and a replacement command must receive only the requested arguments.
+	const script = await tg.file({
+		contents: `#!/bin/sh
+set -eu
+test "$#" = 1
+mkdir -p "\${1#--prefix=}"
+`,
+		executable: true,
+	});
+	await build(options, { source: tg.directory({ configure: script }) });
+	await build(options, { phases: { configure: { command: script } } });
+
+	return true;
 }
 
 export async function testUnwrapped() {
