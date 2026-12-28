@@ -7,8 +7,8 @@ export const metadata = {
 	name: "icu",
 	license: "https://github.com/unicode-org/icu?tab=License-1-ov-file#readme",
 	repository: "https://github.com/unicode-org/icu",
-	version: "78.3",
-	tag: "icu/78.3",
+	version: "79.1",
+	tag: "icu/79.1",
 	provides: {
 		binaries: [
 			"derb",
@@ -32,7 +32,7 @@ export async function source() {
 	const repo = name;
 	const tag = `release-${version}`;
 	const checksum =
-		"sha256:3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0";
+		"sha256:06fa63ecb521048f8082f12ad988f6b678d90cbd88aafce24cbc94902b191d99";
 	const pkgName = `icu4c-${version}-sources`;
 	const url = `https://github.com/${owner}/${repo}/releases/download/${tag}/${pkgName}.tgz`;
 	return std.download
@@ -49,7 +49,7 @@ export function deps() {
 
 export type Arg = std.autotools.Arg &
 	std.deps.Arg<typeof deps> & {
-		/* Instead of producing an install directory, the output will be the in-tree build directory. Used for cross-compilation. */
+		/** Return the native build directory for ICU's cross-compilation tools. */
 		skipInstall?: boolean;
 	};
 
@@ -68,42 +68,35 @@ export async function self(...args: tg.Args<Arg>) {
 
 	const sourceDir = await tg.resolve(customOptions.source ?? source());
 
-	const prepare = { command: tg.Mutation.prefix("mkdir work && cd work") };
 	const configureArgs: tg.Unresolved<Array<tg.Template.Arg>> = [
 		"--enable-static",
 	];
 
-	// If cross-compiling, we first need to provide a native installation for the build machine.
-	const build_ = customOptions.build ?? customOptions.host ?? std.triple.host();
+	// Provide the native tools that ICU runs when cross-compiling.
 	const host = customOptions.host ?? std.triple.host();
-	const isCross = build_ !== host;
-	if (isCross) {
+	const build = customOptions.build ?? host;
+	if (build !== host) {
 		const buildIcu = self({
-			build: build_,
-			host: build_,
+			build,
+			host: build,
 			skipInstall: true,
+			source: sourceDir,
 		});
 		configureArgs.push(tg`--with-cross-build=${buildIcu}`);
-		// FIXME - fix the failing configure check, this is a hack.
-		configureArgs.push("ac_cv_c_bigendian=no");
 	}
 	const configure = {
 		command: tg`${sourceDir}/source/configure`,
 		args: configureArgs,
 	};
 
-	let phases: tg.Unresolved<std.phases.Arg> = { prepare, configure };
-	if (skipInstall) {
-		phases = {
-			...phases,
-			install: tg`cp -R . ${tg.output}`,
-		};
-	}
+	const phases = {
+		configure,
+		...(skipInstall ? { install: tg`cp -R . ${tg.output}` } : {}),
+	};
 
 	return std.autotools.build(
 		{
-			build: build_,
-			buildInTree: !skipInstall,
+			build,
 			deps,
 			host,
 			phases,
@@ -131,7 +124,7 @@ export async function test() {
 			gencfu: hasUsage,
 			gencnval: { testArgs: ["--help"], snapshot: "usage" },
 			gendict: hasUsage,
-			icuinfo: { testArgs: [], snapshot: "78.3" },
+			icuinfo: { testArgs: [], snapshot: metadata.version },
 			makeconv: { snapshot: "6.2" },
 			pkgdata: { testArgs: ["--help"], snapshot: "usage:", exitOnErr: false },
 		}),
