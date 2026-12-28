@@ -426,6 +426,7 @@ export async function vendor(
 			network: true,
 			phases: {
 				build: tg`
+			export GOCACHE="$(mktemp -d)"
 			export GOMODCACHE="$(mktemp -d)"
 			mkdir source
 			cp -R "${source}/." source
