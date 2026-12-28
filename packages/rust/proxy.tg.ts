@@ -444,6 +444,42 @@ export async function testProcMacro() {
 	);
 }
 
+/** A procedural macro reads a file relative to the consuming crate when Cargo starts rustc in that directory. */
+export async function testProcMacroWorkingDirectory() {
+	const fixture = await tests.get("hello-proc-macro").then(tg.Directory.expect);
+	const source = tg.directory({
+		"Cargo.lock": fixture.get("Cargo.lock"),
+		"Cargo.toml": tg.file`
+			[package]
+			name = "app"
+			version = "0.1.0"
+			edition = "2021"
+
+			[dependencies]
+			derive-hello = { path = "derive-hello" }
+		`,
+		"derive-hello/Cargo.toml": fixture.get("derive-hello/Cargo.toml"),
+		"derive-hello/src/lib.rs": tg.file`
+			use proc_macro::TokenStream;
+
+			#[proc_macro]
+			pub fn greeting(_: TokenStream) -> TokenStream {
+				let text = std::fs::read_to_string("src/greeting.txt").unwrap();
+				format!("{text:?}").parse().unwrap()
+			}
+		`,
+		"src/greeting.txt": tg.file("Hello from the crate!"),
+		"src/main.rs": tg.file`
+			fn main() {
+				println!("{}", derive_hello::greeting!());
+			}
+		`,
+	});
+	const result = await cargo.build({ source, proxy: true });
+	const output = await $`app > ${tg.output}`.env(result).then(tg.File.expect);
+	tg.assert((await output.text).trim() === "Hello from the crate!");
+}
+
 /** Legacy fixture: same as testProcMacroDeps but via the proxy=true flow. */
 export async function testProcMacroWithDeps() {
 	const result = await cargo.build({
@@ -1894,6 +1930,7 @@ export async function test() {
 		testHello(),
 		testProcMacro(),
 		testProcMacroWithDeps(),
+		testProcMacroWorkingDirectory(),
 		testProcMacroCross(),
 		testProxyCrossterm(),
 		testExternalTsImport(),

@@ -78,7 +78,11 @@ pub fn run() -> tg::Result<()> {
 	let runtime = crate::runtime()?;
 
 	let remap = format!("{}=/build", build.display());
-	let mut child = Command::new(&rustc)
+	let mut command = Command::new(&rustc);
+	if let Some(cwd) = std::env::var_os("TGRUSTC_DRIVER_CWD") {
+		command.current_dir(cwd).env_remove("TGRUSTC_DRIVER_CWD");
+	}
+	let mut child = command
 		.args(&rest)
 		.arg("--out-dir")
 		.arg(&build)

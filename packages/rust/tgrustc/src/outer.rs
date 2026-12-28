@@ -70,6 +70,16 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	let (mut env, toolchain_artifact, files) = build_env(&args.rustc, &source).await?;
 	let host_dirs = host_dirs(&env, &source, files);
 
+	// Procedural macros can open files relative to the crate when Cargo runs rustc there. Workspace members can have a different working directory.
+	if args.source().is_some()
+		&& std::env::var_os("CARGO_MANIFEST_DIR").is_some_and(|path| Path::new(&path) == cwd)
+	{
+		env.insert(
+			"TGRUSTC_DRIVER_CWD".to_owned(),
+			source.crate_template("").into(),
+		);
+	}
+
 	// Link the executables that run in the sandbox with the SDK wrapper, including its signature on macOS.
 	let build_script =
 		std::env::var_os("TGRUSTC_PROXY_BUILD_SCRIPTS").is_some() && args.is_build_script();
