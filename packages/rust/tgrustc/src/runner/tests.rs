@@ -41,3 +41,18 @@ fn logs_name_the_files_of_the_source_and_the_store_by_their_host_paths() {
 		);
 	}
 }
+
+#[tokio::test]
+async fn exported_paths_only_include_existing_paths_outside_the_store() {
+	let directory = tempfile::tempdir().unwrap();
+	let path = directory.path().to_owned();
+	let path = path.to_str().unwrap();
+	let name = "DEP_EXAMPLE_INCLUDE";
+	assert!(super::is_exported_path(name, path).await.unwrap());
+	assert!(!super::is_exported_path("OTHER", path).await.unwrap());
+	assert!(!super::is_exported_path(name, "relative").await.unwrap());
+	let store = "/opt/tangram/store/dir_01evzkfjncg1nyrxqyw3esk6mzag5rz6wcpppwdxda150zdts7t7jg";
+	assert!(!super::is_exported_path(name, store).await.unwrap());
+	directory.close().unwrap();
+	assert!(!super::is_exported_path(name, path).await.unwrap());
+}

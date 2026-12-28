@@ -187,7 +187,7 @@ async fn build_env(
 	let variables = outer::live_variables(&env);
 	let values = future::try_join_all(variables.map(|(name, raw)| async move {
 		// Check in a path that a dependency's build script exported from outside of the store, such as an include directory in its `OUT_DIR`.
-		let value = if is_exported_path(&name, &raw)? {
+		let value = if is_exported_path(&name, &raw).await? {
 			tg::Value::Template(outer::template_from_path(&raw).await?)
 		} else {
 			proxy::environment_value(&name, &raw, outer::template_from_path).await?
@@ -340,10 +340,11 @@ fn passthrough(crate_name: &str) -> bool {
 }
 
 // Whether a variable holds a path that a dependency's build script exported from outside of the store. Cargo passes a dependency's `cargo::metadata` values in `DEP_` variables.
-fn is_exported_path(name: &str, raw: &str) -> tg::Result<bool> {
+async fn is_exported_path(name: &str, raw: &str) -> tg::Result<bool> {
 	let path = Path::new(raw);
-	if !name.starts_with("DEP_") || !path.is_absolute() || !path.exists() {
+	if !name.starts_with("DEP_") || !path.is_absolute() || proxy::is_artifact_path(path)? {
 		return Ok(false);
 	}
-	Ok(!proxy::is_artifact_path(path)?)
+	// A store lookup can block the current-thread runtime while other checkins are in flight.
+	Ok(tokio::fs::try_exists(path).await.unwrap_or(false))
 }
