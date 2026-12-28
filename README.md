@@ -4,6 +4,8 @@ This repository contains a collection of community maintained Tangram packages. 
 
 See the [builder guide](BUILDERS.md) for interactive environments, packaged builds, host tools and Cargo target reuse.
 
+See the [home examples](examples/home/) to use Tangram for your own tools and dotfiles.
+
 ## Scripts
 
 Run the repository scripts with `tg run` from the repository:
