@@ -128,6 +128,7 @@ const testModules: Record<
 
 /** Tests whose dependencies require a different tier from their module default. */
 const testTiers: Record<string, Tier> = {
+	"autotools.tg.ts#testConfigCache": "bootstrap",
 	"autotools.tg.ts#testUnwrappedCross": "extended",
 	"autotools.tg.ts#testUnwrappedLinuxToDarwin": "extended",
 	"command.tg.ts#testArchiveModificationTimes": "bootstrap",

@@ -48,6 +48,7 @@ export async function self(...args: tg.Args<Arg>) {
 				configure: {
 					command: tg`${sourceDir}/dist/configure`,
 					args: [
+						"--config-cache",
 						"--disable-cxx",
 						"--disable-java",
 						"--disable-tcl",
