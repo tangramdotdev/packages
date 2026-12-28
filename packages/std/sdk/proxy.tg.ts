@@ -1097,8 +1097,9 @@ int main(void) { return ANSWER != 42; }
 		.env(toolchain, {
 			TGCC_ENABLE: "1",
 			TGCC_COMPILER: await tg`${toolchain}/bin/cc`,
-			TANGRAM_LINKER_WRAPPER_ARGS:
-				'[tg.template(["transported through tgcc"])]',
+			TANGRAM_LINKER_WRAPPER_ARGS: tg.Value.stringify([
+				await tg.template("transported through tgcc"),
+			]),
 		})
 		.then(tg.File.expect);
 	const manifest = await wrap.Manifest.read(output);

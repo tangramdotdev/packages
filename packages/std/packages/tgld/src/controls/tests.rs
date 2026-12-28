@@ -11,7 +11,7 @@ fn aliases_environment_and_replacement() {
 					| "TANGRAM_LINKER_PASSTHROUGH" => "true",
 					"TANGRAM_LINKER_LIBRARY_PATH_STRATEGY" => "CoMbInE",
 					"TANGRAM_LINKER_LIBRARY_SEARCH_DEPTH" => "0",
-					"TANGRAM_LINKER_WRAPPER_ARGS" => "[tg.template([\"environment\"])]",
+					"TANGRAM_LINKER_WRAPPER_ARGS" => "[tg.template(\"environment\")]",
 					"TANGRAM_LINKER_WRAPPER_ENV" => "tg.mutation({\"kind\":\"unset\"})",
 					_ => panic!("unexpected environment key"),
 				}

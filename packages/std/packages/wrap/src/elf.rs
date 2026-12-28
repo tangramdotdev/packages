@@ -945,14 +945,14 @@ mod tests {
 		let temp = tempfile::tempdir().expect("failed to create a temporary directory");
 		let rewritten_path = temp.path().join("wrap-bss-test");
 		std::fs::copy(&executable, &rewritten_path).expect("failed to copy the test executable");
-		let first_manifest = serde_json::json!({ "bss": true });
+		let first_manifest = deser_value::value!({ "bss": true });
 		crate::write_manifest(&rewritten_path, &first_manifest, None);
-		let output = crate::read_manifest::<serde_json::Value>(&rewritten_path, None);
+		let output = crate::read_manifest::<deser_value::Value>(&rewritten_path, None);
 		assert_eq!(output.manifest, Some(first_manifest));
 
-		let manifest = serde_json::json!({ "bss": true, "padding": "x".repeat(8_192) });
+		let manifest = deser_value::value!({ "bss": true, "padding": "x".repeat(8_192) });
 		crate::write_manifest(&rewritten_path, &manifest, None);
-		let output = crate::read_manifest::<serde_json::Value>(&rewritten_path, None);
+		let output = crate::read_manifest::<deser_value::Value>(&rewritten_path, None);
 		assert_eq!(output.manifest, Some(manifest));
 		let rewritten =
 			File::open(&rewritten_path, true).expect("failed to open the rewritten file");
