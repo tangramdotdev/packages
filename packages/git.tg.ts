@@ -59,6 +59,8 @@ export async function self(...args: tg.Args<Arg>) {
 			source: source(),
 			deps,
 			buildInTree: true,
+			// Install the built-ins as relative symlinks so Tangram checks in the Git executable once.
+			env: { INSTALL_SYMLINKS: "YesPlease" },
 			phases: {
 				configure: { args: ["--without-tcltk"] },
 			},
@@ -112,6 +114,15 @@ export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
 	await std.assert.pkg(self, spec);
 
+	// Check that a symlinked built-in still dispatches by its command name.
+	const git = await tg.build(self);
+	await $`
+		helper="$(git --exec-path)/git-version"
+		test -L "$helper"
+		"$helper" > ${tg.output}
+		test "$(cat ${tg.output})" = "$(git --version)"
+	`.env(git);
+
 	// Test that git clone works with https repositories.
 	const result = await $`
 		set -x
@@ -121,7 +132,7 @@ export async function test() {
 		git clone --depth 1 https://github.com/octocat/Hello-World.git
 		echo "Clone completed successfully."
 	`
-		.env(self())
+		.env(git)
 		.checksum("sha256:any")
 		.network(true)
 		.then(tg.Directory.expect);
