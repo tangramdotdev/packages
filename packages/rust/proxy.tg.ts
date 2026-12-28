@@ -1320,6 +1320,86 @@ export async function testRunnerTests() {
 	tg.assert(withArgs.every((stat) => !commands.has(stat.command_id)));
 }
 
+/** A test finds the paths that Cargo and rustc gave it when the project configures its target and build directories. */
+export async function testRunnerTestPaths() {
+	const target = rustTriple(std.triple.host());
+	const source = await tg.directory({
+		".cargo/config.toml": `[build]\ntarget = "${target}"\n[target.wasm32-wasip1]\nrunner = "wasmtime"\n`,
+		"Cargo.toml":
+			'[package]\nname = "test-app"\nversion = "0.1.0"\nedition = "2024"\n',
+		"Cargo.lock":
+			'version = 4\n[[package]]\nname = "test-app"\nversion = "0.1.0"\n',
+		"build.rs": tg.file`
+			fn main() {
+				let dir = std::env::var("OUT_DIR").unwrap();
+				std::fs::write(format!("{dir}/generated"), "generated").unwrap();
+				std::fs::write(format!("{dir}/libplugin.so"), "").unwrap();
+				println!("cargo::rustc-link-search=native={dir}");
+			}
+		`,
+		"src/lib.rs": tg.file`
+			/// \`\`\`
+			/// panic!("cargo ran a documentation test");
+			/// \`\`\`
+			pub const GENERATED: &str = concat!(env!("OUT_DIR"), "/generated");
+		`,
+		"src/main.rs": "fn main() {}",
+		"tests/integration.rs": tg.file`
+			#[test]
+			fn integration() {
+				for path in [test_app::GENERATED, concat!(env!("OUT_DIR"), "/generated")] {
+					assert_eq!(std::fs::read_to_string(path).unwrap(), "generated");
+				}
+				std::fs::write(concat!(env!("CARGO_TARGET_TMPDIR"), "/result"), "").unwrap();
+				let status = std::process::Command::new(env!("CARGO_BIN_EXE_test-app")).current_dir("/").status();
+				assert!(status.unwrap().success());
+			}
+		`,
+	});
+
+	// Cargo only adds the build script's directory to the library path when it is in the target directory.
+	const sharedDirectory = tg.directory(source, {
+		"tests/library.rs": tg.file`
+			#[test]
+			fn library() {
+				let paths = std::env::var_os("LD_LIBRARY_PATH").unwrap();
+				assert!(std::env::split_paths(&paths).any(|path| path.join("libplugin.so").exists()));
+			}
+		`,
+	});
+	const separateDirectory = tg.directory(source, {
+		".cargo/config.toml": `[build]\nbuild-dir = "/tmp/build"\ntarget = "${target}"\n`,
+	});
+	const results = await Promise.all(
+		[sharedDirectory, separateDirectory].map((source) =>
+			buildWithStats({ source, subcommand: "test" }),
+		),
+	);
+	const stats = await Promise.all(
+		results.map((result) => parseStats(result, "test_complete")),
+	);
+	tg.assert(stats[0]?.length === 4 && stats[1]?.length === 3);
+}
+
+/** A runner in the project's configuration runs the tests in place of the proxy. */
+export async function testRunnerConfigured() {
+	const source = tg.directory({
+		".cargo/config.toml":
+			'[target.\'cfg(unix)\']\nrunner = ["env", "PROJECT_RUNNER=1"]\n',
+		"Cargo.toml":
+			'[package]\nname = "test-app"\nversion = "0.1.0"\nedition = "2024"\n',
+		"Cargo.lock":
+			'version = 4\n[[package]]\nname = "test-app"\nversion = "0.1.0"\n',
+		"src/lib.rs": tg.file`
+			#[test]
+			fn unit() { assert_eq!(std::env::var("PROJECT_RUNNER").as_deref(), Ok("1")); }
+		`,
+	});
+	const result = await buildWithStats({ source, subcommand: "test" });
+	const log = await result.get("cargo-stderr.log").then(tg.File.expect);
+	tg.assert(!(await log.text).includes("test_complete"));
+}
+
 /** The runner replays both streams and the original exit code for a cached test failure. */
 export async function testRunnerFailure() {
 	const binary = std.wrap(`printf '%s' "$1"
@@ -1711,6 +1791,7 @@ export async function testRunnerPassthrough() {
 }
 
 export async function test() {
+	const linux = std.triple.os(std.triple.host()) === "linux";
 	await Promise.all([
 		testProbe(),
 		testLinkerSelection(),
@@ -1747,8 +1828,10 @@ export async function test() {
 		testIncludeOutsideCrate(),
 		testRunnerRelativeOutDir(),
 		testRunnerBuildScript(),
+		testRunnerConfigured(),
 		testRunnerFailure(),
-		testRunnerTests(),
+		linux ? testRunnerTestPaths() : null,
+		linux ? testRunnerTests() : null,
 		testRunnerStorePath(),
 		testRunnerCfgProbe(),
 		testRunnerEnvPassthrough(),

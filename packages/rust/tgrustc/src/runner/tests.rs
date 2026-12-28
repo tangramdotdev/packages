@@ -1,28 +1,17 @@
 use {
-	super::{TEST_TARGET, replace_rerun_paths, substitutions, test_paths},
+	super::{replace_rerun_paths, shared_libraries, substitutions, target_tmpdir},
 	std::path::{Path, PathBuf},
 };
 
 #[test]
-fn cargo_test_paths_only_relocate_the_target() {
-	let target = "/scratch/target";
-	for (name, suffix) in [
-		("CARGO_BIN_EXE_my-app", "/debug/my-app"),
-		("CARGO_TARGET_TMPDIR", "/tmp"),
-	] {
-		assert_eq!(
-			test_paths(name, format!("{target}{suffix}"), target),
-			format!("{TEST_TARGET}{suffix}")
-		);
+fn library_directories_only_offer_their_shared_libraries() {
+	let directory = tempfile::tempdir().unwrap();
+	std::fs::create_dir(directory.path().join("directory.so")).unwrap();
+	for name in ["app", "libz.so.1", "liba.so", "liba.rlib", "notes.sound"] {
+		std::fs::write(directory.path().join(name), "").unwrap();
 	}
-	for name in ["DYLD_FALLBACK_LIBRARY_PATH", "LD_LIBRARY_PATH"] {
-		let paths = format!("{target}/debug:{target}-other:/extra{target}/lib::");
-		assert_eq!(
-			test_paths(name, paths, target),
-			format!("{TEST_TARGET}/debug:{target}-other:/extra{target}/lib::")
-		);
-	}
-	assert_eq!(test_paths("CUSTOM", target.to_owned(), target), target);
+	let names = shared_libraries(directory.path()).unwrap();
+	assert_eq!(names, ["liba.so", "libz.so.1"]);
 }
 
 #[test]
@@ -77,4 +66,24 @@ async fn exported_paths_only_include_existing_paths_outside_the_store() {
 	assert!(!super::is_exported_path(name, store).await.unwrap());
 	directory.close().unwrap();
 	assert!(!super::is_exported_path(name, path).await.unwrap());
+}
+
+#[test]
+fn the_temporary_directory_is_beside_the_profile_directory() {
+	for (executable, expected) in [
+		(
+			"/tmp/target/debug/build/app/01/out/it-01",
+			Some("/tmp/target/tmp"),
+		),
+		(
+			"/tmp/target/aarch64-unknown-linux-musl/debug/build/tmp/01/out/it-01",
+			Some("/tmp/target/aarch64-unknown-linux-musl/tmp"),
+		),
+		("/tmp/target/debug/deps/it-01", None),
+	] {
+		assert_eq!(
+			target_tmpdir(Path::new(executable)),
+			expected.map(PathBuf::from)
+		);
+	}
 }

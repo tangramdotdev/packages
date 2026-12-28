@@ -56,11 +56,13 @@ test("the Cargo wrapper only supplies a target runner for fully proxied sandboxe
 		const cargo = join(cwd, "cargo");
 		const wrapper = join(import.meta.dir, "../cargo.sh");
 		const runner = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER";
+		const target = "x86_64-unknown-linux-gnu";
 		writeFileSync(cargo, `#!/bin/sh
 if [ "$1" = locate-project ]; then exit 1; fi
+if [ "$1" = -Z ]; then printf '%s\\n' "$CONFIG"; exit; fi
 printf %s "$${runner}"`, { mode: 0o755 });
-		const run = (command: string, env = {}, proxy = "/proxy") => {
-			const result = Bun.spawnSync(["bash", "-eu", wrapper, cargo, proxy, "", "", runner, command], {
+		const run = (command: string, env = {}, proxy = "/proxy", target = "x86_64-unknown-linux-gnu") => {
+			const result = Bun.spawnSync(["bash", "-eu", wrapper, cargo, proxy, "", "", target, command], {
 				cwd,
 				env: { PATH: process.env.PATH, TGRUSTC_HOST_CARGO: "0", TGRUSTC_SOURCE_DIR: cwd, ...env },
 			});
@@ -73,6 +75,11 @@ printf %s "$${runner}"`, { mode: 0o755 });
 		expect(run("test", { TGRUSTC_PASSTHROUGH: "1" })).toBe("");
 		expect(run("test", { RUSTC_WRAPPER: "/caller" })).toBe("");
 		expect(run("test", {}, "")).toBe("");
+		expect(run("test", {}, "/proxy", "")).toBe("");
+		for (const key of [`target.${target}`, `target.'cfg(unix)'`, `target."cfg(unix)"`]) {
+			expect(run("test", { CONFIG: `${key}.linker = "cc"\n${key}.runner = "project"` })).toBe("");
+		}
+		expect(run("test", { CONFIG: `target.'cfg(unix)'.linker = "cc"\ntarget.wasm32-wasip1.runner = "wasmtime"` })).toBe("/proxy test");
 		expect(run("build")).toBe("");
 		expect(run("run")).toBe("");
 	} finally {

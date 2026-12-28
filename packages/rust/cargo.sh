@@ -1,10 +1,22 @@
 # The toolchain binds the tools and target settings once. Cargo supplies the remaining arguments.
-cargo=$1 proxy=$2 direct=$3 cross=$4 runner=$5
+cargo=$1 proxy=$2 direct=$3 cross=$4 tests=$5
 shift 5
 
 case "${1:-}" in
 	""|-V|--version|version|-h|--help|help|--list|locate-project|metadata) exec "$cargo" "$@" ;;
 esac
+
+# Whether Cargo's configuration files set a runner for the target. Treat a runner for any cfg expression as one that matches.
+configured_runner() {
+	local config line
+	config=$(RUSTC_BOOTSTRAP=1 "$cargo" -Z unstable-options config get target 2>/dev/null) || return 1
+	while IFS= read -r line; do
+		case "$line" in
+			"target.$tests.runner = "*|target.?"cfg("*".runner = "*) return 0 ;;
+		esac
+	done <<< "$config"
+	return 1
+}
 
 # Forward just the options Cargo needs for workspace and build directory discovery.
 manifest= target= lock= previous=
@@ -57,10 +69,13 @@ else
 	export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS-256}" CARGO_INCREMENTAL=0
 	export TGRUSTC_PROXY_BUILD_SCRIPTS="$proxy"
 
-	# Wrap only sandboxed test runs and leave the caller's target runner in control.
-	if [ "$1" = test ] && [ "${TGRUSTC_HOST_CARGO:-1}" = 0 ] && [ -z "${!runner+set}" ]; then
-		export "$runner=$proxy test"
-		export TGRUSTC_PROXY_TESTS="${CARGO_TARGET_DIR:-}"
+	# Wrap only sandboxed test runs and leave a target runner from the caller or the project in control.
+	if [ "$1" = test ] && [ -n "$tests" ] && [ "${TGRUSTC_HOST_CARGO:-1}" = 0 ]; then
+		runner=CARGO_TARGET_${tests^^}_RUNNER
+		runner=${runner//[-.]/_}
+		if [ -z "${!runner+set}" ] && ! configured_runner; then
+			export "$runner=$proxy test" TGRUSTC_PROXY_TESTS=1
+		fi
 	fi
 fi
 export RUSTC_WRAPPER="$proxy"

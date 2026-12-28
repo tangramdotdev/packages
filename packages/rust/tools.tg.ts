@@ -87,7 +87,8 @@ export async function configure(...args: tg.Args<ToolchainArg>) {
 						proxy ? tg`${proxy}/bin/tgrustc` : "",
 						direct ?? "",
 						crossTarget,
-						`CARGO_TARGET_${tripleToEnvVar(target, true)}_RUNNER`,
+						// Only a Linux sandbox has a private /tmp in which a test can find Cargo's paths.
+						std.triple.os(host) === "linux" ? target : "",
 					],
 					env,
 				})

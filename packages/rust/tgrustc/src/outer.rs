@@ -1,6 +1,6 @@
 use crate::{
 	args::{self, Args},
-	checkout, driver, early, launcher, record, runner, source,
+	checkout, driver, early, launcher, record, source,
 };
 use futures::{FutureExt as _, StreamExt as _, future};
 use std::{
@@ -738,10 +738,7 @@ fn inherited(name: &str, value: &tg::Value, host: bool) -> bool {
 
 // Use live shell overrides when recovering artifact paths. Keep Tangram secrets as references so the command does not record their values.
 pub(crate) fn live_variables(env: &tg::value::Map) -> impl Iterator<Item = (String, String)> {
-	let target = std::env::var("TGRUSTC_PROXY_TESTS")
-		.ok()
-		.filter(|path| !path.is_empty());
-	env.iter().filter_map(move |(name, value)| {
+	env.iter().filter_map(|(name, value)| {
 		if matches!(
 			name.as_str(),
 			"OUT_DIR" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
@@ -749,14 +746,7 @@ pub(crate) fn live_variables(env: &tg::value::Map) -> impl Iterator<Item = (Stri
 		{
 			return None;
 		}
-		let mut raw = std::env::var(name).ok()?;
-
-		// Use the same target paths at compile time and at test time, independently of Cargo's scratch directory.
-		if let Some(target) = &target {
-			raw = runner::test_paths(name, raw, target);
-		}
-
-		Some((name.clone(), raw))
+		Some((name.clone(), std::env::var(name).ok()?))
 	})
 }
 

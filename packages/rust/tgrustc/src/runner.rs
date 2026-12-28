@@ -2,9 +2,10 @@ use {
 	crate::{checkout, driver, outer, source},
 	futures::future,
 	std::{
+		collections::BTreeMap,
 		fs::{self, File},
 		os::unix::process::CommandExt as _,
-		path::{Component, Path, PathBuf},
+		path::{Path, PathBuf},
 		process::Command,
 		time::Instant,
 	},
@@ -25,13 +26,6 @@ const SOURCE_PLACEHOLDER: &str = "@@TGRUSTC_SOURCE@@";
 
 // The placeholder for the path to `OUT_DIR` relative to the manifest directory, which the outer replaces with the path to Cargo's `OUT_DIR` relative to Cargo's manifest directory.
 const RELATIVE_OUT_DIR_PLACEHOLDER: &str = "@@TGRUSTC_RELATIVE_OUT_DIR@@";
-
-// Linux gives each sandbox a private /tmp. On macOS the scratch directory has a different absolute path in every sandbox.
-const TEST_TARGET: &str = if cfg!(target_os = "macos") {
-	"../target"
-} else {
-	"/tmp/target"
-};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Kind {
@@ -96,7 +90,7 @@ pub async fn run(kind: Kind) -> tg::Result<()> {
 	// Run the executable once for these inputs.
 	let (executable, (env, files)) = future::try_join(
 		outer::driver(),
-		build_env(kind, source_template, &manifest_subpath),
+		build_env(kind, path, source_template, &manifest_subpath),
 	)
 	.await?;
 	let mut args = vec![tg::Value::Template(binary_template)];
@@ -155,26 +149,6 @@ pub async fn run(kind: Kind) -> tg::Result<()> {
 		&files,
 	);
 	outer::forward_logs(&output_dir, &substitutions, false).await
-}
-
-// Replace the target directory in Cargo's test paths while preserving the other search directories.
-pub(crate) fn test_paths(name: &str, value: String, target: &str) -> String {
-	let replace = |path: &str| {
-		if let Some(suffix) = path.strip_prefix(target)
-			&& (suffix.is_empty() || suffix.starts_with('/'))
-		{
-			return format!("{TEST_TARGET}{suffix}");
-		}
-		path.to_owned()
-	};
-	if name == "CARGO_TARGET_TMPDIR" || outer::is_test_executable(name) {
-		return replace(&value);
-	}
-	if matches!(name, "DYLD_FALLBACK_LIBRARY_PATH" | "LD_LIBRARY_PATH") {
-		return value.split(':').map(replace).collect::<Vec<_>>().join(":");
-	}
-
-	value
 }
 
 // Get the replacements for the paths in the build script's logs. Name each file of the Cargo source by its host path before the store, so that Cargo watches the caller's file.
@@ -237,6 +211,7 @@ async fn source(manifest_dir: &Path) -> tg::Result<(tg::Artifact, PathBuf)> {
 // Read the live environment so shell exports reach the sandbox.
 async fn build_env(
 	kind: Kind,
+	path: &Path,
 	source_template: tg::Template,
 	manifest_subpath: &str,
 ) -> tg::Result<(tg::value::Map, Vec<(String, PathBuf)>)> {
@@ -267,12 +242,8 @@ async fn build_env(
 
 	let files = outer::checkin_source_files(&mut env).await?;
 
-	// Include the current executables even when Cargo reused the integration test binary.
 	if kind == Kind::Test {
-		for (name, path) in std::env::vars().filter(|(name, _)| outer::is_test_executable(name)) {
-			let executable = outer::template_from_path(&path).await?;
-			env.insert(format!("TGRUSTC_{name}"), executable.into());
-		}
+		add_test_env(&mut env, path).await?;
 	}
 
 	if let Some(sdk) = sdk_artifact {
@@ -309,6 +280,114 @@ async fn build_env(
 	Ok((env, files))
 }
 
+// Add the inputs that a test finds through the paths that Cargo and rustc gave it.
+async fn add_test_env(env: &mut tg::value::Map, path: &Path) -> tg::Result<()> {
+	// Include the current executables even when Cargo reused the integration test binary.
+	for (name, path) in std::env::vars().filter(|(name, _)| outer::is_test_executable(name)) {
+		let executable = outer::template_from_path(&path).await?;
+		env.insert(format!("TGRUSTC_{name}"), executable.into());
+	}
+
+	// Include the artifacts whose paths rustc compiled into the test, such as an `OUT_DIR`.
+	let references = references(path).await?;
+	env.insert("TGRUSTC_RUNNER_REFERENCES".to_owned(), references.into());
+
+	// Include the shared libraries that Cargo lets the test load by name.
+	if let Ok(value) = std::env::var("LD_LIBRARY_PATH") {
+		let value = library_path(&value).await?;
+		env.insert("LD_LIBRARY_PATH".to_owned(), value.into());
+	}
+
+	// Name the directory that Cargo passed to `env!` as `CARGO_TARGET_TMPDIR`, which it does not set when it runs the test.
+	if let Some(directory) = target_tmpdir(path) {
+		let directory = directory.display().to_string();
+		env.insert("TGRUSTC_RUNNER_TMPDIR".to_owned(), directory.into());
+	}
+
+	Ok(())
+}
+
+// Get the artifacts whose paths an executable contains, ignoring a path that does not exist.
+async fn references(path: &Path) -> tg::Result<tg::Template> {
+	let bytes = tokio::fs::read(path)
+		.await
+		.map_err(|error| tg::error!(!error, "failed to read the test executable"))?;
+	let text = String::from_utf8_lossy(&bytes);
+	let mut templates = BTreeMap::new();
+	proxy::template_from_string(&text, async |path| {
+		if !templates.contains_key(path) {
+			let exists = tokio::fs::try_exists(path).await.unwrap_or(false);
+			let template = if exists {
+				outer::template_from_path(path).await?
+			} else {
+				tg::Template::default()
+			};
+			templates.insert(path.to_owned(), template);
+		}
+		Ok(tg::Template::default())
+	})
+	.await?;
+	let components = templates
+		.into_values()
+		.flat_map(|template| template.components);
+	let template = tg::Template::with_components(components);
+
+	Ok(template)
+}
+
+// Replace each of Cargo's directories in a library search path with an artifact that holds the directory's shared libraries.
+async fn library_path(value: &str) -> tg::Result<tg::Template> {
+	let mut template = tg::Template::builder();
+	for (index, entry) in value.split(':').enumerate() {
+		if index > 0 {
+			template = template.string(":");
+		}
+		let path = Path::new(entry);
+		if !path.is_absolute() || !path.is_dir() || proxy::is_artifact_path(path)? {
+			let entry = proxy::template_from_string(entry, outer::template_from_path).await?;
+			template = template.components(entry.components);
+			continue;
+		}
+		let mut libraries = tg::Directory::builder();
+		for name in shared_libraries(path)? {
+			let artifact = outer::checkin(&path.join(&name)).await?;
+			libraries = libraries.entry(name, artifact);
+		}
+		let libraries = libraries.build();
+		libraries.store().await?;
+		template = template.artifact(libraries);
+	}
+	let template = template.build();
+
+	Ok(template)
+}
+
+// List the names of the shared libraries in a directory.
+fn shared_libraries(directory: &Path) -> tg::Result<Vec<String>> {
+	let entries = fs::read_dir(directory).map_err(
+		|source| tg::error!(!source, path = %directory.display(), "failed to read the library directory"),
+	)?;
+	let mut names = Vec::new();
+	for entry in entries {
+		let entry =
+			entry.map_err(|source| tg::error!(!source, "failed to read a directory entry"))?;
+		let Ok(name) = entry.file_name().into_string() else {
+			continue;
+		};
+		if format!("{name}.").contains(".so.") && entry.path().is_file() {
+			names.push(name);
+		}
+	}
+	names.sort();
+	Ok(names)
+}
+
+// Get the temporary directory that Cargo creates for integration tests beside the profile directory that contains a test's executable.
+fn target_tmpdir(executable: &Path) -> Option<PathBuf> {
+	let profile = checkout::profile_directory(executable.parent()?)?;
+	Some(profile.parent()?.join("tmp"))
+}
+
 pub fn run_driver() -> tg::Result<()> {
 	let tangram_output =
 		std::env::var("TANGRAM_OUTPUT").map_err(|_| tg::error!("TANGRAM_OUTPUT is not set"))?;
@@ -318,12 +397,6 @@ pub fn run_driver() -> tg::Result<()> {
 	let mut manifest_dir = PathBuf::from(&source_dir);
 	if let Some(subpath) = std::env::var_os("TGRUSTC_RUNNER_MANIFEST_SUBPATH") {
 		manifest_dir.push(subpath);
-	}
-
-	let test = std::env::var("TGRUSTC_RUNNER_DRIVER").as_deref() == Ok("test");
-	if test && Path::new(TEST_TARGET).is_relative() {
-		manifest_dir = test_directory(&manifest_dir, &std::env::temp_dir())
-			.map_err(|error| tg::error!(!error, "failed to prepare the test directory"))?;
 	}
 
 	let binary = std::env::args()
@@ -338,8 +411,8 @@ pub fn run_driver() -> tg::Result<()> {
 		.env_remove("TGRUSTC_RUNNER_DRIVER")
 		.env_remove("TGRUSTC_RUNNER_SOURCE")
 		.env_remove("TGRUSTC_RUNNER_MANIFEST_SUBPATH");
-	if test {
-		return run_test(command, &manifest_dir, Path::new(&tangram_output));
+	if std::env::var("TGRUSTC_RUNNER_DRIVER").as_deref() == Ok("test") {
+		return run_test(command, Path::new(&tangram_output));
 	}
 
 	let out_dir_path = format!("{tangram_output}/{OUT_DIR_PLACEHOLDER}");
@@ -393,39 +466,27 @@ pub fn run_driver() -> tg::Result<()> {
 	Ok(())
 }
 
-// Link the crate's entries into the scratch directory so that the target can sit beside the crate.
-fn test_directory(source: &Path, scratch: &Path) -> std::io::Result<PathBuf> {
-	let directory = scratch.join("crate");
-	fs::create_dir(&directory)?;
-	for entry in fs::read_dir(source)? {
-		let entry = entry?;
-		std::os::unix::fs::symlink(entry.path(), directory.join(entry.file_name()))?;
+fn run_test(mut command: Command, output: &Path) -> tg::Result<()> {
+	// Recreate the paths that Cargo passed to `env!` when it compiled the test. The sandbox has a private /tmp.
+	if let Some(directory) = std::env::var_os("TGRUSTC_RUNNER_TMPDIR") {
+		fs::create_dir_all(directory).map_err(|error| {
+			tg::error!(!error, "failed to create the test's temporary directory")
+		})?;
 	}
-	Ok(directory)
-}
-
-fn run_test(mut command: Command, directory: &Path, output: &Path) -> tg::Result<()> {
-	// Recreate the paths that Cargo passed to env! when it compiled the integration test.
-	let target = directory.join(TEST_TARGET);
-	fs::create_dir_all(target.join("tmp"))
-		.map_err(|error| tg::error!(!error, "failed to create the test's temporary directory"))?;
 	for (name, path) in std::env::vars().filter(|(name, _)| outer::is_test_executable(name)) {
 		let key = format!("TGRUSTC_{name}");
 		let executable = std::env::var_os(&key).ok_or_else(|| tg::error!("expected {key}"))?;
-		let path = directory.join(path);
-		let parent = path
+		let parent = Path::new(&path)
 			.parent()
-			.and_then(|parent| parent.strip_prefix(&target).ok())
-			.filter(|path| {
-				path.components()
-					.all(|part| matches!(part, Component::Normal(_)))
-			})
-			.ok_or_else(|| tg::error!("expected the executable in the target directory"))?;
-		fs::create_dir_all(target.join(parent))
-			.and_then(|()| std::os::unix::fs::symlink(executable, path))
+			.ok_or_else(|| tg::error!("expected the executable to have a parent"))?;
+		fs::create_dir_all(parent)
+			.and_then(|()| std::os::unix::fs::symlink(executable, &path))
 			.map_err(|error| tg::error!(!error, "failed to link the test executable"))?;
 		command.env_remove(key);
 	}
+	command
+		.env_remove("TGRUSTC_RUNNER_REFERENCES")
+		.env_remove("TGRUSTC_RUNNER_TMPDIR");
 
 	// Save both streams in the output artifact and let the test determine the process's exit status.
 	let log = output.join("log");

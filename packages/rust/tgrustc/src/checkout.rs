@@ -165,7 +165,7 @@ fn target_root(output: &Path) -> Option<&Path> {
 }
 
 // Find the profile directory that contains a compilation's output directory, such as `target/debug`, which is `<profile>/build/<package>/<hash>/out`. Cargo copies executables to the profile directory and to directories in it.
-fn profile_directory(output: &Path) -> Option<&Path> {
+pub(crate) fn profile_directory(output: &Path) -> Option<&Path> {
 	let build = output.ancestors().nth(3)?;
 	if build.file_name()? != "build" {
 		return None;
