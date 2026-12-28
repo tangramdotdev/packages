@@ -87,6 +87,7 @@ export async function configure(...args: tg.Args<ToolchainArg>) {
 						proxy ? tg`${proxy}/bin/tgrustc` : "",
 						direct ?? "",
 						crossTarget,
+						`CARGO_TARGET_${tripleToEnvVar(target, true)}_RUNNER`,
 					],
 					env,
 				})

@@ -1,7 +1,29 @@
 use {
-	super::{replace_rerun_paths, substitutions},
+	super::{TEST_TARGET, replace_rerun_paths, substitutions, test_paths},
 	std::path::{Path, PathBuf},
 };
+
+#[test]
+fn cargo_test_paths_only_relocate_the_target() {
+	let target = "/scratch/target";
+	for (name, suffix) in [
+		("CARGO_BIN_EXE_my-app", "/debug/my-app"),
+		("CARGO_TARGET_TMPDIR", "/tmp"),
+	] {
+		assert_eq!(
+			test_paths(name, format!("{target}{suffix}"), target),
+			format!("{TEST_TARGET}{suffix}")
+		);
+	}
+	for name in ["DYLD_FALLBACK_LIBRARY_PATH", "LD_LIBRARY_PATH"] {
+		let paths = format!("{target}/debug:{target}-other:/extra{target}/lib::");
+		assert_eq!(
+			test_paths(name, paths, target),
+			format!("{TEST_TARGET}/debug:{target}-other:/extra{target}/lib::")
+		);
+	}
+	assert_eq!(test_paths("CUSTOM", target.to_owned(), target), target);
+}
 
 #[test]
 fn rerun_paths_name_the_source() {

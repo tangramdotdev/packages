@@ -1,6 +1,6 @@
-# The toolchain binds these paths once. Cargo supplies the remaining arguments.
-cargo=$1 proxy=$2 direct=$3 cross=$4
-shift 4
+# The toolchain binds the tools and target settings once. Cargo supplies the remaining arguments.
+cargo=$1 proxy=$2 direct=$3 cross=$4 runner=$5
+shift 5
 
 case "${1:-}" in
 	""|-V|--version|version|-h|--help|help|--list|locate-project|metadata) exec "$cargo" "$@" ;;
@@ -56,6 +56,12 @@ if [ "${TGRUSTC_PASSTHROUGH:-0}" = 1 ]; then
 else
 	export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS-256}" CARGO_INCREMENTAL=0
 	export TGRUSTC_PROXY_BUILD_SCRIPTS="$proxy"
+
+	# Wrap only sandboxed test runs and leave the caller's target runner in control.
+	if [ "$1" = test ] && [ "${TGRUSTC_HOST_CARGO:-1}" = 0 ] && [ -z "${!runner+set}" ]; then
+		export "$runner=$proxy test"
+		export TGRUSTC_PROXY_TESTS="${CARGO_TARGET_DIR:-}"
+	fi
 fi
 export RUSTC_WRAPPER="$proxy"
 exec "$cargo" "$@"

@@ -29,11 +29,11 @@ export type Arg = ToolchainArg &
 		/** Compile a writable copy of the source. */
 		buildInTree?: boolean;
 		manifestSubdir?: string;
-		/** Compile workspace members and run build scripts locally. */
+		/** Compile workspace members and run build scripts and tests locally. */
 		passthrough?: boolean;
 		/** Fully proxied builds default to 256 jobs. */
 		parallelJobs?: number;
-		/** Memory bounds in bytes for each proxied compiler or build script. */
+		/** Memory bounds in bytes for each proxied compiler, build script or test binary. */
 		proxyMemory?: number | tg.Sandbox.Resource | null;
 		/** Declare variables here to pass them to every proxied compilation. */
 		env?: std.env.Arg;

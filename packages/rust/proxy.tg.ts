@@ -1248,6 +1248,98 @@ export async function testRunnerBuildScript() {
 	tg.assert((await output.text).includes("Built at:"));
 }
 
+/** Cargo runs each test binary in the crate's directory and can reuse its result across workspace edits. */
+export async function testRunnerTests() {
+	const source = await tg.directory({
+		"Cargo.toml": '[workspace]\nmembers = ["app"]\nresolver = "2"\n',
+		"Cargo.lock":
+			'version = 4\n[[package]]\nname = "test-app"\nversion = "0.1.0"\n',
+		"app/Cargo.toml":
+			'[package]\nname = "test-app"\nversion = "0.1.0"\nedition = "2024"\n',
+		"app/fixture": "first",
+		"app/src/main.rs": tg.file`
+			fn main() { print!("program"); }
+			#[test]
+			fn unit() {
+				let cwd = std::env::current_dir().unwrap();
+				assert_eq!(cwd, std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()));
+				let value = std::fs::read_to_string("fixture").unwrap();
+				assert_eq!(value, std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/fixture")).unwrap());
+				eprintln!("unit: {value}");
+			}
+		`,
+		"app/tests/integration.rs": tg.file`
+			#[test]
+			fn integration() {
+				let output = std::process::Command::new(env!("CARGO_BIN_EXE_test-app")).output().unwrap();
+				assert!(output.status.success());
+				assert_eq!(output.stdout, b"program");
+				let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+				let value = std::fs::read_to_string(format!("{dir}/fixture")).unwrap();
+				std::fs::write(concat!(env!("CARGO_TARGET_TMPDIR"), "/result"), &value).unwrap();
+				eprintln!("integration: {value}");
+			}
+		`,
+	});
+	const run = async (
+		source: tg.Directory,
+		value: string,
+		...args: string[]
+	) => {
+		const result = await buildWithStats({
+			source,
+			subcommand: "test",
+			testArgs: ["--nocapture", ...args],
+		});
+		tg.assert(!(await result.tryGet("bin/test-app")));
+		const log = await result.get("cargo-stderr.log").then(tg.File.expect);
+		const text = await log.text;
+		tg.assert(text.includes(`unit: ${value}`), text);
+		tg.assert(text.includes(`integration: ${value}`), text);
+		const stats = await parseStats(result, "test_complete");
+		tg.assert(stats?.length === 2, text);
+		return stats;
+	};
+	const first = await run(source, "first");
+	const commands = new Set(first.map((stat) => stat.command_id));
+	tg.assert(commands.size === 2);
+
+	const edited = await tg.directory(source, {
+		"unrelated.rs": "fn unrelated() {}",
+	});
+	const second = await run(edited, "first");
+	tg.assert(
+		second.every((stat) => stat.cached && commands.has(stat.command_id)),
+	);
+
+	const changed = await tg.directory(source, { "app/fixture": "second" });
+	const third = await run(changed, "second");
+	tg.assert(third.every((stat) => !commands.has(stat.command_id)));
+
+	const withArgs = await run(source, "first", "--test-threads=1");
+	tg.assert(withArgs.every((stat) => !commands.has(stat.command_id)));
+}
+
+/** The runner replays both streams and the original exit code for a cached test failure. */
+export async function testRunnerFailure() {
+	const binary = std.wrap(`printf '%s' "$1"
+printf 'the test failed\n' >&2
+exit 37`);
+	const output = await std.build`
+		export CARGO_MANIFEST_DIR="${tg.directory({ fixture: "input" })}"
+		for run in first second; do
+			status=0
+			"${proxy()}/bin/tgrustc" test "${binary}" "test output" > stdout 2> stderr || status=$?
+			cat stderr >&2
+			test "$status" = 37
+			test "$(cat stdout)" = "test output"
+			grep -qx "the test failed" stderr
+			grep 'test_complete ' stderr >> "${tg.output}"
+		done
+	`.then(tg.File.expect);
+	return output;
+}
+
 /** A sandboxed runner translates a cached link search path to the store that Cargo can read. */
 export async function testRunnerStorePath() {
 	const library = await tg.directory({ "library.txt": "cached library" });
@@ -1655,6 +1747,8 @@ export async function test() {
 		testIncludeOutsideCrate(),
 		testRunnerRelativeOutDir(),
 		testRunnerBuildScript(),
+		testRunnerFailure(),
+		testRunnerTests(),
 		testRunnerStorePath(),
 		testRunnerCfgProbe(),
 		testRunnerEnvPassthrough(),

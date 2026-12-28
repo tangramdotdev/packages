@@ -1,11 +1,15 @@
-use crate::{checkout, driver, outer, source};
-use futures::future;
-use std::{
-	os::unix::process::CommandExt as _,
-	path::{Path, PathBuf},
-	time::Instant,
+use {
+	crate::{checkout, driver, outer, source},
+	futures::future,
+	std::{
+		fs::{self, File},
+		os::unix::process::CommandExt as _,
+		path::{Component, Path, PathBuf},
+		process::Command,
+		time::Instant,
+	},
+	tangram_client::prelude::*,
 };
-use tangram_client::prelude::*;
 
 #[cfg(test)]
 mod tests;
@@ -22,57 +26,88 @@ const SOURCE_PLACEHOLDER: &str = "@@TGRUSTC_SOURCE@@";
 // The placeholder for the path to `OUT_DIR` relative to the manifest directory, which the outer replaces with the path to Cargo's `OUT_DIR` relative to Cargo's manifest directory.
 const RELATIVE_OUT_DIR_PLACEHOLDER: &str = "@@TGRUSTC_RELATIVE_OUT_DIR@@";
 
-pub async fn run() -> tg::Result<()> {
+// Linux gives each sandbox a private /tmp. On macOS the scratch directory has a different absolute path in every sandbox.
+const TEST_TARGET: &str = if cfg!(target_os = "macos") {
+	"../target"
+} else {
+	"/tmp/target"
+};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Kind {
+	BuildScript,
+	Test,
+}
+
+pub async fn run(kind: Kind) -> tg::Result<()> {
 	let start = Instant::now();
 
-	// argv: [self, "runner", <build-script>, <extra args>...]
-	let script_binary = std::env::args()
+	// Read the executable and the arguments that Cargo passed to the runner.
+	let binary = std::env::args()
 		.nth(2)
-		.ok_or_else(|| tg::error!("expected build script binary path after 'runner'"))?;
+		.ok_or_else(|| tg::error!("expected the path to an executable"))?;
 	let extra_args = std::env::args().skip(3);
-
 	let crate_name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "unknown".into());
 
 	// Run the build script directly if it cannot run in a sandbox.
-	if passthrough(&crate_name) {
-		let error = std::process::Command::new(&script_binary)
-			.args(extra_args)
-			.exec();
+	if kind == Kind::BuildScript && passthrough(&crate_name) {
+		let error = Command::new(&binary).args(extra_args).exec();
 		return Err(tg::error!("failed to exec the build script: {error}"));
 	}
 
-	let mut script_artifact = outer::checkin(Path::new(&script_binary))
-		.await?
+	// Keep the linked executable and its dependencies together.
+	let path = Path::new(&binary);
+	let artifact = match crate::record::read(path) {
+		Some(artifact) => artifact,
+		None => outer::checkin(path).await?,
+	};
+	let mut artifact = artifact
 		.try_unwrap_file()
-		.map_err(|_| tg::error!("expected a build script file"))?;
-	// Checkin preserves permissions. Keep supporting inputs without an executable bit.
-	if !script_artifact.executable().await? {
-		script_artifact = tg::File::builder()
-			.contents(script_artifact.contents().await?)
-			.dependencies(script_artifact.dependencies().await?)
+		.map_err(|_| tg::error!("expected the executable to be a file"))?;
+
+	// Support a build script without an executable bit.
+	if !artifact.executable().await? {
+		artifact = tg::File::builder()
+			.contents(artifact.contents().await?)
+			.dependencies(artifact.dependencies().await?)
 			.executable(true)
 			.build()?;
 	}
-	let script_template = tg::Template::builder().artifact(script_artifact).build();
+	let binary_template = tg::Template::builder().artifact(artifact).build();
 
+	// Give a test the same crate directory that rustc used for CARGO_MANIFEST_DIR.
 	let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
 		.map_err(|_| tg::error!("CARGO_MANIFEST_DIR is not set"))?;
-	let (source_artifact, source_dir) = source(Path::new(&manifest_dir)).await?;
-	let manifest_subpath = Path::new(&manifest_dir)
+	let manifest = Path::new(&manifest_dir);
+	let (source_artifact, source_dir) = match kind {
+		Kind::BuildScript => source(manifest).await?,
+		Kind::Test => {
+			let source = source::checkin_crate(manifest).await?;
+			(source.artifact, source.directory)
+		},
+	};
+	let manifest_subpath = manifest
 		.strip_prefix(&source_dir)
 		.map_err(|error| tg::error!(!error, "expected the crate to be in its source"))?
 		.to_string_lossy()
 		.into_owned();
 	let source_template = tg::Template::builder().artifact(source_artifact).build();
 
+	// Run the executable once for these inputs.
 	let (executable, (env, files)) = future::try_join(
 		outer::driver(),
-		build_env(source_template, &manifest_subpath),
+		build_env(kind, source_template, &manifest_subpath),
 	)
 	.await?;
-	let mut args = vec![tg::Value::Template(script_template)];
+	let mut args = vec![tg::Value::Template(binary_template)];
 	args.extend(extra_args.map(tg::Value::from));
-	let name = format!("build-script {crate_name}");
+	let (name, event) = match kind {
+		Kind::BuildScript => (format!("build-script {crate_name}"), "runner_complete"),
+		Kind::Test => {
+			let filename = path.file_name().unwrap_or_default().to_string_lossy();
+			(format!("test {filename}"), "test_complete")
+		},
+	};
 	let process_arg = outer::sandbox(name, executable, args, env)?;
 	let outer::Spawned {
 		cached,
@@ -82,10 +117,15 @@ pub async fn run() -> tg::Result<()> {
 	} = outer::spawn(process_arg, None).await?;
 	let elapsed_ms = start.elapsed().as_millis();
 	eprintln!(
-		"runner_complete crate_name={crate_name} cached={cached} elapsed_ms={elapsed_ms} process_id={process_id} command_id={command_id}"
+		"{event} crate_name={crate_name} cached={cached} elapsed_ms={elapsed_ms} process_id={process_id} command_id={command_id}"
 	);
 
-	let output_dir = outer::process_output_or_exit(outcome, &process_id, "the runner").await?;
+	// Replay test output verbatim, including on failure.
+	let output_dir =
+		outer::process_output_or_exit(outcome, &process_id, "the runner", false).await?;
+	if kind == Kind::Test {
+		return outer::forward_logs(&output_dir, &[], false).await;
+	}
 
 	let cargo_out_dir = std::env::var("OUT_DIR").map_err(|_| {
 		tg::error!("OUT_DIR is not set; cargo did not provide a build-script out dir")
@@ -115,6 +155,26 @@ pub async fn run() -> tg::Result<()> {
 		&files,
 	);
 	outer::forward_logs(&output_dir, &substitutions, false).await
+}
+
+// Replace the target directory in Cargo's test paths while preserving the other search directories.
+pub(crate) fn test_paths(name: &str, value: String, target: &str) -> String {
+	let replace = |path: &str| {
+		if let Some(suffix) = path.strip_prefix(target)
+			&& (suffix.is_empty() || suffix.starts_with('/'))
+		{
+			return format!("{TEST_TARGET}{suffix}");
+		}
+		path.to_owned()
+	};
+	if name == "CARGO_TARGET_TMPDIR" || outer::is_test_executable(name) {
+		return replace(&value);
+	}
+	if matches!(name, "DYLD_FALLBACK_LIBRARY_PATH" | "LD_LIBRARY_PATH") {
+		return value.split(':').map(replace).collect::<Vec<_>>().join(":");
+	}
+
+	value
 }
 
 // Get the replacements for the paths in the build script's logs. Name each file of the Cargo source by its host path before the store, so that Cargo watches the caller's file.
@@ -176,6 +236,7 @@ async fn source(manifest_dir: &Path) -> tg::Result<(tg::Artifact, PathBuf)> {
 
 // Read the live environment so shell exports reach the sandbox.
 async fn build_env(
+	kind: Kind,
 	source_template: tg::Template,
 	manifest_subpath: &str,
 ) -> tg::Result<(tg::value::Map, Vec<(String, PathBuf)>)> {
@@ -206,11 +267,19 @@ async fn build_env(
 
 	let files = outer::checkin_source_files(&mut env).await?;
 
+	// Include the current executables even when Cargo reused the integration test binary.
+	if kind == Kind::Test {
+		for (name, path) in std::env::vars().filter(|(name, _)| outer::is_test_executable(name)) {
+			let executable = outer::template_from_path(&path).await?;
+			env.insert(format!("TGRUSTC_{name}"), executable.into());
+		}
+	}
+
 	if let Some(sdk) = sdk_artifact {
 		outer::prepend_sdk_to_path(&mut env, sdk);
 	}
 
-	// Build scripts can invoke rustc and Cargo from the sandbox.
+	// Give the executable access to rustc and Cargo in the sandbox.
 	if let Some(toolchain) = toolchain_artifact {
 		for (key, path) in [("CARGO", "/bin/cargo"), ("RUSTC", "/bin/rustc")] {
 			let template = tg::Template::builder()
@@ -222,10 +291,11 @@ async fn build_env(
 		outer::prepend_sdk_to_path(&mut env, toolchain);
 	}
 
-	env.insert(
-		"TGRUSTC_RUNNER_DRIVER".to_owned(),
-		tg::Value::String("1".to_owned()),
-	);
+	let driver = match kind {
+		Kind::BuildScript => "build-script",
+		Kind::Test => "test",
+	};
+	env.insert("TGRUSTC_RUNNER_DRIVER".to_owned(), driver.to_owned().into());
 	env.insert(
 		"TGRUSTC_RUNNER_SOURCE".to_owned(),
 		tg::Value::Template(source_template),
@@ -245,12 +315,32 @@ pub fn run_driver() -> tg::Result<()> {
 	let source_dir = std::env::var("TGRUSTC_RUNNER_SOURCE")
 		.map_err(|_| tg::error!("TGRUSTC_RUNNER_SOURCE is not set"))?;
 
-	let manifest_subpath = std::env::var("TGRUSTC_RUNNER_MANIFEST_SUBPATH").unwrap_or_default();
-	let manifest_dir = if manifest_subpath.is_empty() {
-		source_dir.clone()
-	} else {
-		format!("{source_dir}/{manifest_subpath}")
-	};
+	let mut manifest_dir = PathBuf::from(&source_dir);
+	if let Some(subpath) = std::env::var_os("TGRUSTC_RUNNER_MANIFEST_SUBPATH") {
+		manifest_dir.push(subpath);
+	}
+
+	let test = std::env::var("TGRUSTC_RUNNER_DRIVER").as_deref() == Ok("test");
+	if test && Path::new(TEST_TARGET).is_relative() {
+		manifest_dir = test_directory(&manifest_dir, &std::env::temp_dir())
+			.map_err(|error| tg::error!(!error, "failed to prepare the test directory"))?;
+	}
+
+	let binary = std::env::args()
+		.nth(1)
+		.ok_or_else(|| tg::error!("expected the path to an executable"))?;
+	let mut command = Command::new(&binary);
+	command
+		.args(std::env::args().skip(2))
+		.current_dir(&manifest_dir)
+		.env("CARGO_MANIFEST_DIR", &manifest_dir)
+		.env("CARGO_MANIFEST_PATH", manifest_dir.join("Cargo.toml"))
+		.env_remove("TGRUSTC_RUNNER_DRIVER")
+		.env_remove("TGRUSTC_RUNNER_SOURCE")
+		.env_remove("TGRUSTC_RUNNER_MANIFEST_SUBPATH");
+	if test {
+		return run_test(command, &manifest_dir, Path::new(&tangram_output));
+	}
 
 	let out_dir_path = format!("{tangram_output}/{OUT_DIR_PLACEHOLDER}");
 	let log_path = format!("{tangram_output}/log");
@@ -261,11 +351,6 @@ pub fn run_driver() -> tg::Result<()> {
 	}
 	driver::write_store(Path::new(&tangram_output))?;
 
-	let script_binary = std::env::args()
-		.nth(1)
-		.ok_or_else(|| tg::error!("expected build script binary path as argument"))?;
-	let extra_args = std::env::args().skip(2);
-
 	// Respect Cargo's job limit up to the number of CPUs available in this sandbox.
 	let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
 	let jobs = std::env::var("NUM_JOBS")
@@ -273,19 +358,12 @@ pub fn run_driver() -> tg::Result<()> {
 		.and_then(|jobs| jobs.parse::<usize>().ok())
 		.map_or(cpus, |jobs| jobs.min(cpus));
 
-	let output = std::process::Command::new(&script_binary)
-		.args(extra_args)
-		.current_dir(&manifest_dir)
+	let output = command
 		.env("NUM_JOBS", jobs.to_string())
 		.env("OUT_DIR", &out_dir_path)
-		.env("CARGO_MANIFEST_DIR", &manifest_dir)
-		.env("CARGO_MANIFEST_PATH", format!("{manifest_dir}/Cargo.toml"))
 		.env("TMPDIR", &tmp_dir_path)
-		.env_remove("TGRUSTC_RUNNER_DRIVER")
-		.env_remove("TGRUSTC_RUNNER_SOURCE")
-		.env_remove("TGRUSTC_RUNNER_MANIFEST_SUBPATH")
 		.output()
-		.map_err(|error| tg::error!("failed to spawn build script {script_binary}: {error}"))?;
+		.map_err(|error| tg::error!(!error, "failed to spawn the build script {binary}"))?;
 
 	// Strip the sandbox prefix so captured stdout becomes sandbox-agnostic.
 	// The placeholder it leaves behind gets substituted by the outer with
@@ -293,7 +371,7 @@ pub fn run_driver() -> tg::Result<()> {
 	let sandbox_prefix = format!("{tangram_output}/");
 	let relative_out_dir = format!(
 		"{}/{OUT_DIR_PLACEHOLDER}",
-		source::relative_path(Path::new(&manifest_dir), Path::new(&tangram_output)).display()
+		source::relative_path(&manifest_dir, Path::new(&tangram_output)).display()
 	);
 	let stdout_text = String::from_utf8_lossy(&output.stdout);
 	let stdout_cleaned = stdout_text
@@ -313,6 +391,53 @@ pub fn run_driver() -> tg::Result<()> {
 		std::process::exit(output.status.code().unwrap_or(1));
 	}
 	Ok(())
+}
+
+// Link the crate's entries into the scratch directory so that the target can sit beside the crate.
+fn test_directory(source: &Path, scratch: &Path) -> std::io::Result<PathBuf> {
+	let directory = scratch.join("crate");
+	fs::create_dir(&directory)?;
+	for entry in fs::read_dir(source)? {
+		let entry = entry?;
+		std::os::unix::fs::symlink(entry.path(), directory.join(entry.file_name()))?;
+	}
+	Ok(directory)
+}
+
+fn run_test(mut command: Command, directory: &Path, output: &Path) -> tg::Result<()> {
+	// Recreate the paths that Cargo passed to env! when it compiled the integration test.
+	let target = directory.join(TEST_TARGET);
+	fs::create_dir_all(target.join("tmp"))
+		.map_err(|error| tg::error!(!error, "failed to create the test's temporary directory"))?;
+	for (name, path) in std::env::vars().filter(|(name, _)| outer::is_test_executable(name)) {
+		let key = format!("TGRUSTC_{name}");
+		let executable = std::env::var_os(&key).ok_or_else(|| tg::error!("expected {key}"))?;
+		let path = directory.join(path);
+		let parent = path
+			.parent()
+			.and_then(|parent| parent.strip_prefix(&target).ok())
+			.filter(|path| {
+				path.components()
+					.all(|part| matches!(part, Component::Normal(_)))
+			})
+			.ok_or_else(|| tg::error!("expected the executable in the target directory"))?;
+		fs::create_dir_all(target.join(parent))
+			.and_then(|()| std::os::unix::fs::symlink(executable, path))
+			.map_err(|error| tg::error!(!error, "failed to link the test executable"))?;
+		command.env_remove(key);
+	}
+
+	// Save both streams in the output artifact and let the test determine the process's exit status.
+	let log = output.join("log");
+	fs::create_dir_all(&log)
+		.map_err(|error| tg::error!(!error, "failed to create the test log directory"))?;
+	let stdout = File::create(log.join("stdout"))
+		.map_err(|error| tg::error!(!error, "failed to create the test's stdout log"))?;
+	let stderr = File::create(log.join("stderr"))
+		.map_err(|error| tg::error!(!error, "failed to create the test's stderr log"))?;
+	let error = command.stdout(stdout).stderr(stderr).exec();
+
+	Err(tg::error!(!error, "failed to run the test binary"))
 }
 
 // Replace the source's directory with its placeholder in the paths that a build script tells Cargo to watch, so that Cargo watches the files in the host's directory. A path in any other instruction names the source's artifact.

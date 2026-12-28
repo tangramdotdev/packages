@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildScript, defaultTarget, type Features, type Options } from "../build_script.tg.ts";
@@ -13,6 +13,72 @@ function runApp(cwd: string, output: string, options: Options) {
 	if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 	return result.stdout.toString().trim();
 }
+
+test("Cargo forwards the test arguments, output and exit status without installing executables", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "cargo-test-"));
+	try {
+		mkdirSync(join(cwd, "src"));
+		writeFileSync(join(cwd, "Cargo.toml"), '[package]\nname="app"\nversion="1.0.0"\nedition="2024"\n');
+		writeFileSync(join(cwd, "src/main.rs"), `fn main() {}
+#[test] fn pass() { println!("the test ran"); }
+#[test] fn fail() { panic!("the test failed"); }`);
+		for (const name of ["pass", "fail"]) {
+			const phases = buildScript({
+				captureStderr: true,
+				network: true,
+				profile: "test",
+				subcommand: "test",
+				targetDir: "target",
+				testArgs: [name, "--exact", "--nocapture"],
+			});
+			const output = join(cwd, name);
+			const result = Bun.spawnSync(["sh", "-eu", "-c", Object.values(phases).join("\n")], {
+				cwd,
+				env: { ...process.env, CARGO_NET_OFFLINE: "true", TANGRAM_OUTPUT: output },
+			});
+			if (name === "pass") {
+				expect(result.exitCode).toBe(0);
+				expect(result.stdout.toString()).toContain("the test ran");
+			} else {
+				expect(result.exitCode).toBe(101);
+				expect(result.stderr.toString()).toContain("the test failed");
+			}
+			expect(existsSync(join(output, "bin/app"))).toBe(false);
+		}
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("the Cargo wrapper only supplies a target runner for fully proxied sandboxed tests", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "cargo-runner-"));
+	try {
+		const cargo = join(cwd, "cargo");
+		const wrapper = join(import.meta.dir, "../cargo.sh");
+		const runner = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER";
+		writeFileSync(cargo, `#!/bin/sh
+if [ "$1" = locate-project ]; then exit 1; fi
+printf %s "$${runner}"`, { mode: 0o755 });
+		const run = (command: string, env = {}, proxy = "/proxy") => {
+			const result = Bun.spawnSync(["bash", "-eu", wrapper, cargo, proxy, "", "", runner, command], {
+				cwd,
+				env: { PATH: process.env.PATH, TGRUSTC_HOST_CARGO: "0", TGRUSTC_SOURCE_DIR: cwd, ...env },
+			});
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+			return result.stdout.toString();
+		};
+		expect(run("test")).toBe("/proxy test");
+		expect(run("test", { [runner]: "/caller" })).toBe("/caller");
+		expect(run("test", { TGRUSTC_HOST_CARGO: "1" })).toBe("");
+		expect(run("test", { TGRUSTC_PASSTHROUGH: "1" })).toBe("");
+		expect(run("test", { RUSTC_WRAPPER: "/caller" })).toBe("");
+		expect(run("test", {}, "")).toBe("");
+		expect(run("build")).toBe("");
+		expect(run("run")).toBe("");
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
 
 test("Cargo applies the selected features to the packaged executable", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "cargo-features-"));

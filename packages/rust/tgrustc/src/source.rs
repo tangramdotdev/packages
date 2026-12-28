@@ -50,7 +50,7 @@ pub async fn checkin(args: &Args, cwd: &Path) -> tg::Result<Source> {
 	}
 }
 
-async fn checkin_crate(crate_directory: &Path) -> tg::Result<Source> {
+pub(crate) async fn checkin_crate(crate_directory: &Path) -> tg::Result<Source> {
 	// Check in the crate's directory.
 	let crate_artifact = outer::checkin(crate_directory).await?;
 

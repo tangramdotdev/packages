@@ -1,6 +1,6 @@
 use crate::{
 	args::{self, Args},
-	checkout, driver, early, launcher, record, source,
+	checkout, driver, early, launcher, record, runner, source,
 };
 use futures::{FutureExt as _, StreamExt as _, future};
 use std::{
@@ -70,10 +70,12 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	let (mut env, toolchain_artifact, files) = build_env(&args.rustc, &source).await?;
 	let host_dirs = host_dirs(&env, &source, files);
 
-	// When the runner is in use, link a build script with a Tangram wrapper even when the build links its other executables without one, so that the build script runs in the runner's sandbox.
+	// Link the executables that run in the sandbox with the SDK wrapper, including its signature on macOS.
 	let build_script =
 		std::env::var_os("TGRUSTC_PROXY_BUILD_SCRIPTS").is_some() && args.is_build_script();
-	if build_script {
+	if build_script
+		|| (std::env::var_os("TGRUSTC_PROXY_TESTS").is_some() && args.emits_executable())
+	{
 		env.remove("TANGRAM_LINKER_PASSTHROUGH");
 	}
 
@@ -123,7 +125,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		emit_proxy_complete(&display_name, cached, &timing, &process_id, &command_id);
 	}
 
-	let output_dir = process_output_or_exit(outcome, &process_id, "the sandbox").await?;
+	let output_dir = process_output_or_exit(outcome, &process_id, "the sandbox", true).await?;
 
 	// Materialize the outputs before forwarding the logs. Cargo starts the crate's dependents when rustc's stderr reports the metadata, and a dependent that starts before the outputs are in place reads an incomplete `-L dependency=` directory.
 	let materialize_start = Instant::now();
@@ -227,7 +229,7 @@ impl Early {
 	}
 }
 
-// Compilations and build scripts use the same sandbox and logging settings.
+// Compilations, build scripts and tests use the same sandbox and logging settings.
 pub(crate) fn sandbox(
 	name: String,
 	executable: tg::command::Executable,
@@ -436,8 +438,8 @@ pub(crate) async fn checkin_source_files(
 	Ok(files)
 }
 
-// Whether a variable names an executable that a test runs. The test runs the executable on the host, and Cargo can replace the executable without compiling the test again.
-fn is_test_executable(name: &str) -> bool {
+// Cargo can replace an executable that a test runs without compiling the test again.
+pub(crate) fn is_test_executable(name: &str) -> bool {
 	name.starts_with("CARGO_BIN_EXE_")
 }
 
@@ -683,6 +685,7 @@ pub(crate) async fn process_output_or_exit(
 	outcome: tg::process::Outcome,
 	process_id: &tg::process::Id,
 	label: &str,
+	without_metadata: bool,
 ) -> tg::Result<tg::Directory> {
 	if outcome.exit != 0 {
 		if let Some(output) = outcome.output.as_ref()
@@ -690,7 +693,7 @@ pub(crate) async fn process_output_or_exit(
 			&& let Ok(output_dir) = object.try_unwrap_directory()
 		{
 			// A failed compilation has no new metadata to report. Cargo may already have received the early notification.
-			forward_logs(&output_dir, &[], true).await?;
+			forward_logs(&output_dir, &[], without_metadata).await?;
 		}
 		eprintln!(
 			"tgrustc: {label} exited {}. tangram log {process_id}",
@@ -708,7 +711,7 @@ pub(crate) async fn process_output_or_exit(
 	Ok(output_dir)
 }
 
-// Both rustc and the build script inherit the environment Cargo supplied. Each sandbox provides its own Tangram connection, working directory and temporary directory.
+// Inherit Cargo's environment while letting the sandbox provide its connection, working directory and temporary directory.
 pub(crate) fn environment() -> tg::Result<tg::value::Map> {
 	let mut env = tg::process::env::env()?;
 	let host = crate::host_cargo();
@@ -735,7 +738,10 @@ fn inherited(name: &str, value: &tg::Value, host: bool) -> bool {
 
 // Use live shell overrides when recovering artifact paths. Keep Tangram secrets as references so the command does not record their values.
 pub(crate) fn live_variables(env: &tg::value::Map) -> impl Iterator<Item = (String, String)> {
-	env.iter().filter_map(|(name, value)| {
+	let target = std::env::var("TGRUSTC_PROXY_TESTS")
+		.ok()
+		.filter(|path| !path.is_empty());
+	env.iter().filter_map(move |(name, value)| {
 		if matches!(
 			name.as_str(),
 			"OUT_DIR" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH"
@@ -743,7 +749,14 @@ pub(crate) fn live_variables(env: &tg::value::Map) -> impl Iterator<Item = (Stri
 		{
 			return None;
 		}
-		Some((name.clone(), std::env::var(name).ok()?))
+		let mut raw = std::env::var(name).ok()?;
+
+		// Use the same target paths at compile time and at test time, independently of Cargo's scratch directory.
+		if let Some(target) = &target {
+			raw = runner::test_paths(name, raw, target);
+		}
+
+		Some((name.clone(), raw))
 	})
 }
 
