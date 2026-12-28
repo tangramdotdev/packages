@@ -45,11 +45,9 @@ export const metadata = {
 			"xgettext",
 		],
 		headers: [
-			// FIXME - - cannot find `<sting>`, c++ header.
-			// 	"autosprintf.h",
+			{ name: "autosprintf.h", cxx: true },
 			"gettext-po.h",
 			"libintl.h",
-			"textstyle/stdbool.h",
 			"textstyle/version.h",
 			"textstyle/woe32dll.h",
 			"textstyle.h",
