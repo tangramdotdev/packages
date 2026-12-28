@@ -48,3 +48,16 @@ Prefer the application's own flag or variable, so that other programs keep their
 tg run --build ./editor -- hx --health
 tg run --build ./git -- git config --global alias.st
 ```
+
+## Give one program a dotfile
+
+[jq](jq/tangram.ts) reads functions from `~/.jq`. The wrapper sets `HOME` only for `jq` so it loads [the example's functions](jq/.jq). Your shell and other programs keep their usual home.
+
+```sh
+tg env activate ./jq#env
+jq -n '21 | twice'  # 42
+printenv HOME
+tg env deactivate
+```
+
+Deactivating restores the previous `jq` on your path. Your own `~/.jq` stays untouched.
