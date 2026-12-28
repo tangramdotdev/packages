@@ -36,3 +36,15 @@ tg env directory add "$PWD/project"
 ```
 
 Entering `project` activates its `env`, and leaving restores the previous environment. Undo this with `tg env directory remove "$PWD/project"`.
+
+## Configure an application
+
+Prefer the application's own flag or variable, so that other programs keep their settings.
+
+- [editor](editor/tangram.ts) wraps `hx` to pass `--config`.
+- [git](git/tangram.ts) sets `GIT_CONFIG_GLOBAL` to a file that includes your `~/.gitconfig` and adds an alias.
+
+```sh
+tg run --build ./editor -- hx --health
+tg run --build ./git -- git config --global alias.st
+```
