@@ -87,6 +87,36 @@ printf %s "$${runner}"`, { mode: 0o755 });
 	}
 });
 
+test("Cargo selects between conditional runners from --config and the proxy", () => {
+	const cwd = mkdtempSync(join(tmpdir(), "cargo-conditional-runner-"));
+	try {
+		mkdirSync(join(cwd, "src"));
+		writeFileSync(join(cwd, "Cargo.toml"), '[package]\nname="app"\nversion="1.0.0"\nedition="2024"\n');
+		writeFileSync(join(cwd, "src/lib.rs"), '#[test] fn runner() { println!("runner={}", std::env::var("TEST_RUNNER").unwrap()); }');
+		const proxy = join(cwd, "proxy");
+		writeFileSync(proxy, `#!/bin/sh
+if [ "$1" = test ]; then shift; export TEST_RUNNER=proxy; fi
+exec "$@"`, { mode: 0o755 });
+		const wrapper = join(import.meta.dir, "../cargo.sh");
+		const target = Bun.spawnSync(["rustc", "-vV"]).stdout.toString().match(/^host: (.+)$/m)![1]!;
+		const runner = (cfg: string) => `target.'cfg(${cfg})'.runner = ["env", "TEST_RUNNER=project"]`;
+		for (const [config, expected] of [
+			[["--config", runner("unix")], "project"],
+			[[`--config=${runner("unix")}`], "project"],
+			[["--config", runner('target_os = "windows"')], "proxy"],
+		] as const) {
+			const result = Bun.spawnSync(["bash", "-eu", wrapper, "cargo", proxy, "", "", target, "test", "--offline", "--tests", ...config, "--", "--nocapture"], {
+				cwd,
+				env: { ...process.env, CARGO_HOME: join(cwd, "home"), TGRUSTC_HOST_CARGO: "0", TGRUSTC_SOURCE_DIR: cwd },
+			});
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+			expect(result.stdout.toString()).toContain(`runner=${expected}`);
+		}
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
 test("Cargo applies the selected features to the packaged executable", () => {
 	const cwd = mkdtempSync(join(tmpdir(), "cargo-features-"));
 	try {

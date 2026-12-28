@@ -121,9 +121,7 @@ export async function compiler(
 
 	// Wrap the Rust binaries.
 	const executables = [
-		"bin/rustc",
 		"bin/cargo",
-		"bin/rustdoc",
 		"bin/rust-gdb",
 		"bin/rust-gdbgui",
 		"bin/rust-lldb",
@@ -143,32 +141,41 @@ export async function compiler(
 		: undefined;
 	const wrappers: Record<string, tg.Unresolved<tg.File>> = {};
 
-	for (const executable of executables) {
+	function wrap(executable: string, sysroot: tg.Directory) {
 		// On macOS, the loader can report a hard link to the compiler driver in another installation. Supply the sysroot unless the caller selects one.
 		if (shell && (executable === "bin/rustc" || executable === "bin/rustdoc")) {
-			wrappers[executable] = std.wrap(shell, {
+			return std.wrap(shell, {
 				args: [
 					"-c",
 					tg`
-export DYLD_LIBRARY_PATH="${rustInstall}/lib\${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+export DYLD_LIBRARY_PATH="${sysroot}/lib\${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 for arg in "$@"; do
 	case "$arg" in
 		--sysroot|--sysroot=*) exec "$0" "$@" ;;
 	esac
 done
-exec "$0" --sysroot "${rustInstall}" "$@"
+exec "$0" --sysroot "${sysroot}" "$@"
 `,
-					tg`${rustInstall}/${executable}`,
+					tg`${sysroot}/${executable}`,
 				],
 			});
-			continue;
 		}
 
-		const unwrapped = rustInstall.get(executable).then(tg.File.expect);
-		wrappers[executable] = std.wrap(unwrapped, {
-			libraryPaths: [{ path: tg`${rustInstall}/lib`, preserve: true }],
+		const unwrapped = sysroot.get(executable).then(tg.File.expect);
+		return std.wrap(unwrapped, {
+			libraryPaths: [{ path: tg`${sysroot}/lib`, preserve: true }],
 		});
 	}
+
+	for (const executable of executables) {
+		wrappers[executable] = wrap(executable, rustInstall);
+	}
+
+	// Rustdoc starts the compiler in the sysroot that contains its driver library. Give it the wrapped compiler so the loader can find its libraries.
+	const rustc = wrap("bin/rustc", rustInstall);
+	wrappers["bin/rustc"] = rustc;
+	const docRoot = await tg.directory(rustInstall, { "bin/rustc": rustc });
+	wrappers["bin/rustdoc"] = wrap("bin/rustdoc", docRoot);
 
 	// The Cargo subcommands look for their drivers beside /proc/self/exe, which points to the loader on Linux.
 	if (arg.development && gnuLinux) {

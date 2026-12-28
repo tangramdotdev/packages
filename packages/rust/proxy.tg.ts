@@ -1271,7 +1271,7 @@ export async function testRunnerTests() {
 		"app/tests/integration.rs": tg.file`
 			#[test]
 			fn integration() {
-				let output = std::process::Command::new(env!("CARGO_BIN_EXE_test-app")).output().unwrap();
+				let output = std::process::Command::new(env!("CARGO_BIN_EXE_test-app")).current_dir("/").output().unwrap();
 				assert!(output.status.success());
 				assert_eq!(output.stdout, b"program");
 				let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -1281,6 +1281,7 @@ export async function testRunnerTests() {
 			}
 		`,
 	});
+	const linux = std.triple.os(std.triple.host()) === "linux";
 	const run = async (
 		source: tg.Directory,
 		value: string,
@@ -1296,11 +1297,12 @@ export async function testRunnerTests() {
 		const text = await log.text;
 		tg.assert(text.includes(`unit: ${value}`), text);
 		tg.assert(text.includes(`integration: ${value}`), text);
-		const stats = await parseStats(result, "test_complete");
-		tg.assert(stats?.length === 2, text);
+		const stats = (await parseStats(result, "test_complete")) ?? [];
+		tg.assert(stats.length === (linux ? 2 : 0), text);
 		return stats;
 	};
 	const first = await run(source, "first");
+	if (!linux) return;
 	const commands = new Set(first.map((stat) => stat.command_id));
 	tg.assert(commands.size === 2);
 
@@ -1324,7 +1326,15 @@ export async function testRunnerTests() {
 export async function testRunnerTestPaths() {
 	const target = rustTriple(std.triple.host());
 	const source = await tg.directory({
-		".cargo/config.toml": `[build]\ntarget = "${target}"\n[target.wasm32-wasip1]\nrunner = "wasmtime"\n`,
+		".cargo/config.toml": `[build]
+target = "${target}"
+[target.wasm32-wasip1]
+runner = "wasmtime"
+[target.'cfg(any(target_os = "windows", target_os = "android"))']
+runner = "other-platform"
+[target.'cfg(windows)']
+runner = "windows"
+`,
 		"Cargo.toml":
 			'[package]\nname = "test-app"\nversion = "0.1.0"\nedition = "2024"\n',
 		"Cargo.lock":
@@ -1339,7 +1349,8 @@ export async function testRunnerTestPaths() {
 		`,
 		"src/lib.rs": tg.file`
 			/// \`\`\`
-			/// panic!("cargo ran a documentation test");
+			/// let output = std::env::var("TANGRAM_OUTPUT").unwrap();
+			/// std::fs::write(format!("{output}/doctest"), "ran").unwrap();
 			/// \`\`\`
 			pub const GENERATED: &str = concat!(env!("OUT_DIR"), "/generated");
 		`,
@@ -1378,7 +1389,45 @@ export async function testRunnerTestPaths() {
 	const stats = await Promise.all(
 		results.map((result) => parseStats(result, "test_complete")),
 	);
+	for (const result of results) tg.File.assert(await result.get("doctest"));
 	tg.assert(stats[0]?.length === 4 && stats[1]?.length === 3);
+
+	const customTarget = await buildWithStats({
+		source,
+		subcommand: "test",
+		phases: {
+			prepare: {
+				post: `cargo() { command cargo "$@" --target-dir '/tmp/custom target'; }`,
+			},
+		},
+	});
+	tg.assert((await parseStats(customTarget, "test_complete"))?.length === 3);
+}
+
+/** Passthrough tests can read other workspace files and write into the crate without modifying the snapshot. */
+export async function testRunnerWritableWorkspace() {
+	const source = tg.directory({
+		"Cargo.toml": '[workspace]\nmembers = ["app"]\nresolver = "2"\n',
+		"Cargo.lock": 'version = 4\n[[package]]\nname = "app"\nversion = "0.1.0"\n',
+		fixture: "workspace",
+		"app/Cargo.toml":
+			'[package]\nname = "app"\nversion = "0.1.0"\nedition = "2024"\n',
+		"app/src/main.rs": tg.file`
+			fn main() {}
+			#[test]
+			fn workspace() {
+				let value = std::fs::read_to_string("../fixture").unwrap();
+				std::fs::write("result", value).unwrap();
+				assert_eq!(std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/result")).unwrap(), "workspace");
+			}
+		`,
+	});
+	const output = await buildWithStats({
+		passthrough: true,
+		source,
+		subcommand: "test",
+	});
+	tg.assert(!(await parseStats(output, "test_complete")));
 }
 
 /** A runner in the project's configuration runs the tests in place of the proxy. */
@@ -1391,6 +1440,10 @@ export async function testRunnerConfigured() {
 		"Cargo.lock":
 			'version = 4\n[[package]]\nname = "test-app"\nversion = "0.1.0"\n',
 		"src/lib.rs": tg.file`
+			/// \`\`\`
+			/// assert_eq!(std::env::var("PROJECT_RUNNER").as_deref(), Ok("1"));
+			/// \`\`\`
+			pub fn example() {}
 			#[test]
 			fn unit() { assert_eq!(std::env::var("PROJECT_RUNNER").as_deref(), Ok("1")); }
 		`,
@@ -1831,7 +1884,8 @@ export async function test() {
 		testRunnerConfigured(),
 		testRunnerFailure(),
 		linux ? testRunnerTestPaths() : null,
-		linux ? testRunnerTests() : null,
+		testRunnerTests(),
+		testRunnerWritableWorkspace(),
 		testRunnerStorePath(),
 		testRunnerCfgProbe(),
 		testRunnerEnvPassthrough(),

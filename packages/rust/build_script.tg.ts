@@ -17,7 +17,10 @@ export type Options = Features & {
 	packages?: string[];
 	/** Select the Cargo profile. The default is release. */
 	profile?: string;
-	/** Select "test" to run Cargo's unit and integration tests without the documentation tests. Sandboxed proxy builds on Linux cache each test binary's result using its crate, arguments and environment. Use --retry to rerun failures, passthrough: true for tests that write to their crate or read the rest of the workspace, and sandbox: false for tests that depend on outside state. */
+	/**
+	 * Select "test" to run `cargo test`. Sandboxed proxy builds on Linux cache the results of unit and integration test binaries by crate, arguments and environment. Rustdoc runs documentation tests directly.
+	 * Use `--retry` to rerun failures, `passthrough: true` for tests that write to their crate or read the rest of the workspace, and `sandbox: false` for tests that depend on outside state.
+	 */
 	subcommand?: "build" | "test";
 	target?: string;
 	/** Use a private target by default, Cargo's target with true, or a persistent path. */
@@ -97,7 +100,7 @@ ${options.network ? "" : "export CARGO_NET_OFFLINE=true"}`;
 		? ` -- ${options.testArgs.map(quote).join(" ")}`
 		: "";
 	const command = test
-		? `cargo test --tests ${flags}${config}${testArgs}`
+		? `cargo test ${flags}${config}${testArgs}`
 		: `cargo build ${flags}${config} > "$work/messages"`;
 	const build = options.captureStderr
 		? `status=0
