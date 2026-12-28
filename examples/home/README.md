@@ -37,6 +37,24 @@ tg env directory add "$PWD/project"
 
 Entering `project` activates its `env`, and leaving restores the previous environment. Undo this with `tg env directory remove "$PWD/project"`.
 
+## Keep an application's edits
+
+[gh](gh/tangram.ts) sets `GH_CONFIG_DIR` only for the GitHub CLI. It stores settings in `${XDG_CONFIG_HOME:-$HOME/.config}/tangram/examples/gh`. On first use, the wrapper sets the editor to `hx` if the preference is empty. Later edits survive reloads and reactivation.
+
+```sh
+tg env activate ./gh#env
+gh config get editor  # hx on first use
+gh config set editor vim
+tg env reload
+gh config get editor  # vim
+tg env deactivate
+tg env activate ./gh#env
+gh config get editor  # vim
+tg env deactivate
+```
+
+After each deactivation, your usual `gh` reads its original settings. These commands work without a GitHub account.
+
 ## Configure an application
 
 Prefer the application's own flag or variable, so that other programs keep their settings.
