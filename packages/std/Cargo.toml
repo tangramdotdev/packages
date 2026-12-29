@@ -48,9 +48,9 @@ paste = "1"
 regex = "1"
 rustix = { version = "1", features = ["all-apis"] }
 shlex = "2"
-tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "25c9dd9c9302af8a3f13b5438db59c920eda8093" }
-tangram_either = { git = "https://github.com/tangramdotdev/tangram", rev = "25c9dd9c9302af8a3f13b5438db59c920eda8093" }
-tangram_serialize = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "25c9dd9c9302af8a3f13b5438db59c920eda8093" }
+tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "25077f94d1fd8acb541d2f53bf8ebe8204723a87" }
+tangram_either = { git = "https://github.com/tangramdotdev/tangram", rev = "25077f94d1fd8acb541d2f53bf8ebe8204723a87" }
+tangram_serialize = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "25077f94d1fd8acb541d2f53bf8ebe8204723a87" }
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = [
   "rt",
