@@ -655,10 +655,11 @@ export async function wrapArgs(arg: WrapArgsArg) {
 		// A wrapped shim has no siblings, so let it find its own driver and sysroot before other SDKs on PATH.
 		env = { PATH: tg.Mutation.prefix(tg`${toolchainDir}/bin`, ":") };
 		if (host === target) {
-			// Let clang++ link libc++ and keep the link-only unwinder flag out of compile-only diagnostics.
-			const config = tg.file("-unwindlib=libunwind\n");
-			clangArgs = ["-rtlib=compiler-rt", tg`--sysroot=${toolchainDir}`];
-			clangxxArgs = [...clangArgs, "--stdlib=libc++", tg`--config=${config}`];
+			// Keep link-only runtime flags out of compile-only diagnostics, just as in the cross drivers.
+			const runtime = tg.file("-rtlib=compiler-rt\n");
+			const unwinder = tg.file("-unwindlib=libunwind\n");
+			clangArgs = [tg`--sysroot=${toolchainDir}`, tg`--config=${runtime}`];
+			clangxxArgs = [...clangArgs, "--stdlib=libc++", tg`--config=${unwinder}`];
 		}
 	} else if (std.triple.os(host) === "darwin") {
 		env = {
