@@ -391,35 +391,59 @@ export async function testStatic() {
 		console.log("skipped wrap/wrapper.tg.ts#testStatic: requires Linux");
 		return null;
 	}
-	const toolchain = std.bootstrap.sdk();
-	const source = tg.directory({
-		"main.c": tg.file(`
-			#include <stdio.h>
-			int main() {
-				printf("hello, world!\\n");
-				return 0;
+	// Use the bootstrap musl compiler for both the export and the embedded wrapper.
+	const host = bootstrap.toolchainTriple();
+	const { args } = await std.sdk.unwrapped({ target: host });
+	const source = tg.file`
+		#include <stdio.h>
+		int main(void) { puts("hello, world!"); }
+	`;
+	const toolchain = await bootstrap.sdk();
+	for (const [flags, type] of [
+		["-static -no-pie", ET_EXEC],
+		["-static-pie -fPIE", ET_DYN],
+	] as const) {
+		const directory = await std
+			.run(std.shBootstrap`
+				mkdir ${tg.output}
+				gcc -dumpmachine | grep -q linux-musl
+				gcc ${flags} -x c ${source} -o ${tg.output}/wrapped
+				TANGRAM_LINKER_EMBED_WRAPPER=false gcc ${flags} ${tg.Template.join(" ", ...args)} -x c ${source} -o ${tg.output}/raw
+			`)
+			.env(toolchain)
+			.then(tg.Directory.expect);
+		const wrapped = await directory.get("wrapped").then(tg.File.expect);
+		const raw = await std.unwrap(
+			directory.get("raw").then(tg.File.expect),
+			host,
+		);
+		const manifest = await std.wrap.Manifest.read(wrapped);
+		tg.assert(manifest?.executable.kind === "address" && !manifest.interpreter);
+		tg.assert(!(await std.wrap.Manifest.read(raw)));
+		tg.assert(Object.keys(await raw.dependencies).length === 0);
+
+		for (const file of [raw, wrapped]) {
+			const parsed = await elf.parse(file);
+			tg.assert(
+				parsed.header.e_type === type,
+				`unexpected ELF type for ${flags}`,
+			);
+			const metadata = await elf.elfExecutableMetadata(file);
+			tg.assert(!metadata.interpreter, `unexpected PT_INTERP for ${flags}`);
+			tg.assert(!metadata.needed?.length, `unexpected DT_NEEDED for ${flags}`);
+			if (file === wrapped && type === ET_EXEC) {
+				await checkStaticLayout(file, parsed);
 			}
-		`),
-	});
-	const directory = await std
-		.run(std.shBootstrap`
-		mkdir ${tg.output}
-		gcc -static -no-pie ${source}/main.c -o ${tg.output}/main
-	`)
-		.env(toolchain)
-		.then(tg.Directory.expect);
-	const executable = await directory.get("main").then(tg.File.expect);
-	const parsed = await elf.parse(executable);
-	tg.assert(
-		parsed.header.e_type === ET_EXEC,
-		"expected a static non-PIE executable",
-	);
-	tg.assert(
-		!parsed.programHeaders.some(
-			(programHeader) => programHeader.p_type === PT_INTERP,
-		),
-		"expected no PT_INTERP",
-	);
+			const output = await std
+				.run(std.shBootstrap`${file} > ${tg.output}`)
+				.then(tg.File.expect);
+			tg.assert((await output.text) === "hello, world!\n");
+		}
+	}
+	return true;
+}
+
+async function checkStaticLayout(executable: tg.File, parsed: elf.File) {
 	const loads = loadableSegments(parsed);
 	for (let index = 1; index < loads.length; index++) {
 		tg.assert(
@@ -483,16 +507,6 @@ export async function testStatic() {
 			entry < Number(stub.p_vaddr) + Number(stub.p_filesz),
 		"expected the entry point inside the stub PT_LOAD",
 	);
-
-	const output = await std
-		.run(std.shBootstrap`${executable} > ${tg.output}`)
-		.then(tg.File.expect);
-	const text = await output.text;
-	tg.assert(
-		text === "hello, world!\n",
-		`unexpected output ${JSON.stringify(text)}`,
-	);
-	return true;
 }
 
 export async function testBssManifest() {

@@ -1,4 +1,5 @@
 import * as std from "./tangram.ts";
+import { interpreterName, interpreterPath } from "./sdk/libc.tg.ts";
 
 export type Arg = std.args.Execution & {
 	/** The machine performing the compilation. */
@@ -304,7 +305,65 @@ mkdir -p "\${1#--prefix=}"
 	return true;
 }
 
+function deploymentProgram(glibcVersion?: string) {
+	const [major, minor] = glibcVersion?.split(".") ?? [];
+	const headers = glibcVersion
+		? `
+		#include <gnu/libc-version.h>
+		_Static_assert(__GLIBC__ == ${major} && __GLIBC_MINOR__ == ${minor}, "expected glibc ${glibcVersion} headers");
+		`
+		: "";
+	return tg.file(`
+		#include <stdio.h>
+		#include <stdlib.h>
+		${headers}
+		int main(int argc, char **argv) {
+			if (argc > 1) {
+				${glibcVersion ? "puts(gnu_get_libc_version());" : ""}
+				return (int)strtol(argv[1], NULL, 10);
+			}
+			puts("unwrapped autotools");
+			return 0;
+		}
+	`);
+}
+
+async function checkExport(file: tg.File) {
+	tg.assert(
+		(await std.wrap.Manifest.read(file)) === undefined,
+		"unexpected wrapper",
+	);
+	tg.assert(
+		Object.keys(await file.dependencies).length === 0,
+		"unexpected store dependencies",
+	);
+}
+
+/** Inspect the exported file, including when the build machine cannot execute it. */
+async function checkGlibc(file: tg.File, target: string, version: string) {
+	const metadata = await std.file.elfExecutableMetadata(file);
+	tg.assert(metadata.interpreter === interpreterPath(target));
+	tg.assert(metadata.needed?.includes("libc.so.6"));
+	const result = await std.build`
+		readelf --wide --version-info ${file} > versions
+		highest=$(sed -nE 's/.*Name: (GLIBC_[0-9.]+) .*/\\1/p' versions | sort -V | tail -1)
+		test -n "$highest"
+		if ! printf '%s\\n' "$highest" GLIBC_${version} | sort -V -C; then
+			echo "The executable requires $highest, which exceeds GLIBC_${version}." >&2
+			exit 1
+		fi
+		echo "$highest" > ${tg.output}
+	`
+		.env(std.sdk())
+		.then(tg.File.expect);
+	console.log(
+		`Inspected ${target} for glibc ${version}, highest requirement ${(await result.text).trim()}`,
+	);
+}
+
 export async function testUnwrapped() {
+	const host = std.sdk.canonicalTriple(std.triple.host());
+	const version = std.triple.environment(host) === "gnu" ? "2.39" : undefined;
 	const source = await tg.directory({
 		configure: tg.file({
 			contents: `#!/bin/sh
@@ -319,18 +378,39 @@ printf 'prefix = %s\\nall:\\n\\t./program\\ninstall:\\n\\tmkdir -p $(prefix)/bin
 `,
 			executable: true,
 		}),
-		"main.c": tg.file(
-			'#include <stdio.h>\nint main(void) { puts("unwrapped autotools"); return 0; }\n',
-		),
+		"main.c": deploymentProgram(version),
 	});
 	const output = await build(
-		{ source, unwrapped: { glibcVersion: "2.39" } },
+		{
+			source,
+			extended: false,
+			pkgConfig: false,
+			unwrapped: version ? { glibcVersion: version } : true,
+		},
 		{ run: "program" },
 	);
 	const executable = await output.get("bin/run").then(tg.File.expect);
-	tg.assert((await std.wrap.Manifest.read(executable)) === undefined);
-	tg.assert(Object.keys(await executable.dependencies).length === 0);
-	const wrapped = std.wrap(executable);
+	await checkExport(executable);
+	if (version) {
+		await checkGlibc(executable, host, version);
+		// Run with the deployment loader and libc, independently of the build SDK.
+		const {
+			libraryPaths: [lib],
+		} = await std.sdk.unwrapped({ glibcVersion: version });
+		tg.assert(lib);
+		const result = await std
+			.run(std.shBootstrap`
+				${lib}/${interpreterName(host)} --inhibit-cache --library-path ${lib} ${executable} 0 > ${tg.output}
+			`)
+			.then(tg.File.expect);
+		tg.assert(
+			(await result.text).trim() === version,
+			`expected glibc ${version} at runtime`,
+		);
+		console.log(`Executed ${host} with glibc ${version}`);
+	}
+	const wrapped = await std.wrap(executable);
+	if (version) await std.assert.assertFileReferences(wrapped, "ld-linux");
 	const roundTrip = await std.unwrap(wrapped);
 	await roundTrip.store();
 	tg.assert(roundTrip.id === executable.id);
@@ -340,8 +420,8 @@ printf 'prefix = %s\\nall:\\n\\t./program\\ninstall:\\n\\tmkdir -p $(prefix)/bin
 	return output;
 }
 
-/** A configure script that compiles a program without running it, so that it works for any host. */
-const unwrappedCrossSource = () =>
+/** Compile without running the program, so this also works for a foreign host. */
+const deploymentSource = (program: tg.Unresolved<tg.File>) =>
 	tg.directory({
 		configure: tg.file({
 			contents: `#!/bin/sh
@@ -350,15 +430,76 @@ prefix=
 for arg in "$@"; do
   case "$arg" in --prefix=*) prefix="\${arg#--prefix=}" ;; esac
 done
-$CC $CPPFLAGS $CFLAGS "$(dirname "$0")/main.c" $LDFLAGS -o program
+\${CC:-cc} $CPPFLAGS $CFLAGS "$(dirname "$0")/main.c" $LDFLAGS -o program
 printf 'prefix = %s\\nall:\\ninstall:\\n\\tmkdir -p $(prefix)/bin\\n\\tcp program $(prefix)/bin/program\\n' "$prefix" > Makefile
 `,
 			executable: true,
 		}),
-		"main.c": tg.file(
-			'#include <stdio.h>\n#include <stdlib.h>\nint main(int argc, char **argv) { puts("unwrapped autotools"); return argc > 1 ? (int)strtol(argv[1], NULL, 10) : 0; }\n',
-		),
+		"main.c": program,
 	});
+
+export async function testUnwrappedSharedLibrary() {
+	const host = std.sdk.canonicalTriple(std.triple.host());
+	if (std.triple.environment(host) !== "gnu") {
+		console.log(
+			"skipped autotools.tg.ts#testUnwrappedSharedLibrary: requires GNU/Linux",
+		);
+		return null;
+	}
+	const sdk = await std.sdk();
+	const name = "libdeployment.so";
+	const library = await std.build`
+		mkdir ${tg.output}
+		echo 'int answer(void) { return 42; }' | cc -shared -fPIC -x c - -Wl,-soname,${name} -o ${tg.output}/${name}
+	`
+		.env(sdk)
+		.then(tg.Directory.expect);
+	const source = await deploymentSource(tg.file`
+		#include <stdio.h>
+		extern int answer(void);
+		int main(void) { printf("%d\\n", answer()); }
+	`);
+	const options = {
+		source,
+		extended: false,
+		pkgConfig: false,
+		env: { LDFLAGS: tg.Mutation.suffix(tg`-L${library} -ldeployment`, " ") },
+	};
+	const wrapped = await build(options)
+		.then((dir) => dir.get("bin/program"))
+		.then(tg.File.expect);
+	await std.assert.assertFileReferences(wrapped, "ld-linux");
+	const manifest = await std.wrap.Manifest.read(wrapped);
+	tg.assert(manifest?.interpreter?.kind === "ld-linux");
+	tg.assert(
+		manifest.interpreter.libraryPaths?.some(
+			(path) => path.components[0]?.value === library.id,
+		),
+		`wrapper did not retain ${name}`,
+	);
+	const output = await std
+		.run(std.shBootstrap`${wrapped} > ${tg.output}`)
+		.then(tg.File.expect);
+	tg.assert((await output.text) === "42\n");
+
+	const exported = await build(options, { unwrapped: { libraries: [name] } });
+	const program = await exported.get("bin/program").then(tg.File.expect);
+	await checkExport(program);
+	const metadata = await std.file.elfExecutableMetadata(program);
+	tg.assert(metadata.needed?.includes(name));
+	tg.assert(metadata.interpreter === interpreterPath(host));
+	// The exported program must require the caller to supply the library.
+	const result = await std
+		.run(std.shBootstrap`
+			loader=${sdk}/lib/${interpreterName(host)}
+			if "$loader" --inhibit-cache --library-path ${sdk}/lib ${program} 2>err; then exit 1; fi
+			grep -qF ${name} err
+			"$loader" --inhibit-cache --library-path ${library}:${sdk}/lib ${program} > ${tg.output}
+		`)
+		.then(tg.File.expect);
+	tg.assert((await result.text) === "42\n");
+	return true;
+}
 
 export async function testUnwrappedCross() {
 	const build_ = std.sdk.canonicalTriple(std.triple.host());
@@ -366,14 +507,19 @@ export async function testUnwrappedCross() {
 	const arch = std.triple.arch(build_) === "x86_64" ? "aarch64" : "x86_64";
 	const host =
 		os === "linux" ? `${arch}-unknown-linux-gnu` : `${arch}-apple-darwin`;
-	const source = await unwrappedCrossSource();
+	const version = os === "linux" ? "2.35" : undefined;
+	const source = await deploymentSource(deploymentProgram(version));
 	const output = await build({
 		build: build_,
 		host,
 		source,
-		unwrapped: { glibcVersion: "2.35" },
+		extended: false,
+		pkgConfig: false,
+		unwrapped: version ? { glibcVersion: version } : true,
 	});
 	const executable = await output.get("bin/program").then(tg.File.expect);
+	await checkExport(executable);
+	if (version) await checkGlibc(executable, host, version);
 	const metadata = await std.file.executableMetadata(executable);
 	tg.assert(
 		os === "linux"
@@ -393,7 +539,7 @@ export async function testUnwrappedLinuxToDarwin() {
 		);
 		return null;
 	}
-	const source = await unwrappedCrossSource();
+	const source = await deploymentSource(deploymentProgram());
 	const results = await Promise.all(
 		["aarch64", "x86_64"].map(async (arch) => {
 			const host = `${arch}-apple-darwin`;
