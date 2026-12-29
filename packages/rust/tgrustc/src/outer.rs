@@ -903,17 +903,6 @@ async fn build_spawn_args(
 			futures.push(search_path_args(value, links).boxed_local());
 			continue;
 		}
-		if arg == "--remap-path-prefix" || arg.starts_with("--remap-path-prefix=") {
-			let value = match arg.strip_prefix("--remap-path-prefix=") {
-				Some(value) => value,
-				None => iter
-					.next()
-					.ok_or_else(|| tg::error!("expected a path prefix mapping"))?,
-			};
-			let out_dir = args.out_dir.as_deref().map(Path::new);
-			futures.push(remap_path_args(value, directories, out_dir).boxed_local());
-			continue;
-		}
 		if arg == "--sysroot" || arg.starts_with("--sysroot=") {
 			let path = match arg.strip_prefix("--sysroot=") {
 				Some(path) => path,
@@ -929,6 +918,18 @@ async fn build_spawn_args(
 			continue;
 		}
 		let mut raw = Cow::Borrowed(arg.as_str());
+		if arg == "--remap-path-prefix" {
+			let value = iter
+				.next()
+				.ok_or_else(|| tg::error!("expected a path prefix mapping"))?;
+			raw = Cow::Owned(format!("--remap-path-prefix={value}"));
+		}
+		if let Some(value) = raw.strip_prefix("--remap-path-prefix=")
+			&& let Some(mappings) = remap_path_prefix(value, directories, args.out_dir.as_deref())?
+		{
+			futures.push(future::ok(mappings).boxed_local());
+			continue;
+		}
 		if host_cargo {
 			let codegen = match arg.as_str() {
 				"-C" | "--codegen" => iter.next().map(|option| ("", option.as_str())),
@@ -969,53 +970,44 @@ async fn build_spawn_args(
 	Ok(spawn_args)
 }
 
-// Apply Cargo's path prefixes to the individual inputs that rustc sees in the sandbox.
-async fn remap_path_args(
+// Apply Cargo's path prefixes to the checked-in inputs. Leave unrelated mappings to the usual argument handling.
+fn remap_path_prefix(
 	value: &str,
 	directories: &[(String, PathBuf)],
-	out_dir: Option<&Path>,
-) -> tg::Result<Vec<tg::Value>> {
-	let mut mappings = Vec::new();
-	if let Some((from, to)) = value.rsplit_once('=')
-		&& Path::new(from).is_absolute()
-	{
-		let from = Path::new(from);
-		// The last matching rule wins. Put the more specific sandbox paths last.
-		for (sandbox, host) in directories.iter().rev() {
-			let (prefix, destination) = if let Ok(relative) = host.strip_prefix(from) {
-				// Cargo passes workspace sources to rustc as relative paths without a leading dot.
-				let destination = if to == "." {
-					relative.to_owned()
-				} else if relative.as_os_str().is_empty() {
-					PathBuf::from(to)
-				} else {
-					Path::new(to).join(relative)
-				};
-				(PathBuf::from(sandbox), destination)
-			} else if let Ok(suffix) = from.strip_prefix(host) {
-				(Path::new(sandbox).join(suffix), PathBuf::from(to))
-			} else {
-				continue;
-			};
-			let prefix = prefix.to_string_lossy();
-			let (id, subpath) = prefix.split_at(prefix.find('/').unwrap_or(prefix.len()));
-			let mapping = tg::Template::builder()
-				.string("--remap-path-prefix=")
-				.artifact(tg::Artifact::with_id(id.parse()?))
-				.string(format!("{subpath}={}", destination.display()))
-				.build();
-			mappings.push(mapping.into());
-		}
-		// The driver remaps its own output directory. Only generated inputs need Cargo's build directory mapping.
-		if !mappings.is_empty()
-			|| (to == "/cargo/build-dir" && out_dir.is_some_and(|path| path.starts_with(from)))
-		{
-			return Ok(mappings);
-		}
+	out_dir: Option<&str>,
+) -> tg::Result<Option<Vec<tg::Value>>> {
+	let Some((from, to)) = value.rsplit_once('=') else {
+		return Ok(None);
+	};
+	let from = Path::new(from);
+	if !from.is_absolute() {
+		return Ok(None);
 	}
-	let arg = format!("--remap-path-prefix={value}");
-	let template = proxy::template_from_string(&arg, template_from_path).await?;
-	Ok(vec![template.into()])
+	// Cargo passes workspace sources as relative paths without a leading dot.
+	let to = if to == "." { "" } else { to };
+	let mut mappings = Vec::new();
+	// The last matching rule wins, so the more specific sandbox paths come last.
+	for (sandbox, host) in directories.iter().rev() {
+		let Ok(relative) = host.strip_prefix(from) else {
+			continue;
+		};
+		let destination = if relative.as_os_str().is_empty() {
+			PathBuf::from(to)
+		} else {
+			Path::new(to).join(relative)
+		};
+		let (id, subpath) = sandbox.split_at(sandbox.find('/').unwrap_or(sandbox.len()));
+		let mapping = tg::Template::builder()
+			.string("--remap-path-prefix=")
+			.artifact(tg::Artifact::with_id(id.parse()?))
+			.string(format!("{subpath}={}", destination.display()))
+			.build();
+		mappings.push(mapping.into());
+	}
+	// The driver remaps its own output directory. Only generated inputs need Cargo's build directory mapping.
+	let build_dir =
+		to == "/cargo/build-dir" && out_dir.is_some_and(|path| Path::new(path).starts_with(from));
+	Ok((build_dir || !mappings.is_empty()).then_some(mappings))
 }
 
 // Let the SDK select the linker when Cargo passes a host linker to a sandboxed compilation.

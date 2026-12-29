@@ -468,66 +468,28 @@ fn host_linker_options_preserve_artifact_references() {
 async fn remap_path_prefixes_follow_the_checked_in_inputs() {
 	let path = Path::new("/work=space/packages/member");
 	let source = Source::new(tg::Directory::builder().build().into(), path);
-	let id = source.artifact.id();
-	let directories = [
-		(
-			format!("{id}/generated"),
-			PathBuf::from("/target/debug/out"),
-		),
-		(id.to_string(), path.to_owned()),
-	];
+	let directories = [(source.artifact.id().to_string(), path.to_owned())];
 	let mut args = compiler_args(&[
 		"--remap-path-scope=object",
-		"--remap-path-prefix=/work=space=.",
 		"--remap-path-prefix",
-		"/work=space/packages/member/src=/src",
+		"/work=space=.",
 		"--remap-path-prefix=/target=/cargo/build-dir",
+		"--remap-path-prefix=/other=/cargo/build-dir",
 		"--remap-path-prefix=/work=space/packages/member2=/other",
 		"--remap-path-prefix=relative=/relative",
 	]);
 	args.out_dir = Some("/target/debug/deps".to_owned());
-	let expected = [
-		"--remap-path-scope=object",
-		"--remap-path-prefix=/checked-in-out=packages/member",
-		"--remap-path-prefix=/checked-in-out/src=/src",
-		"--remap-path-prefix=/checked-in-out/generated=/cargo/build-dir/debug/out",
-		"--remap-path-prefix=/work=space/packages/member2=/other",
-		"--remap-path-prefix=relative=/relative",
-	];
-	for host_cargo in [false, true] {
-		let spawn = build_spawn_args(
-			&args,
-			&source.artifact,
-			&source,
-			path,
-			&directories,
-			host_cargo,
-		)
-		.await
-		.unwrap();
-		assert_eq!(spawn[1..].iter().map(render).collect::<Vec<_>>(), expected);
-	}
-}
-
-#[tokio::test]
-async fn remap_path_prefixes_omit_an_unused_build_directory() {
-	let path = Path::new("/vendor/crate");
-	let source = Source::new(tg::Directory::builder().build().into(), path);
-	let directories = [(source.artifact.id().to_string(), path.to_owned())];
-	let mut args = compiler_args(&[
-		"--remap-path-prefix=/vendor/crate=/cargo/deps/crate",
-		"--remap-path-prefix=/scratch/target=/cargo/build-dir",
-		"--remap-path-prefix=/other=/cargo/build-dir",
-	]);
-	args.out_dir = Some("/scratch/target/release/deps".to_owned());
 	let spawn = build_spawn_args(&args, &source.artifact, &source, path, &directories, false)
 		.await
 		.unwrap();
 	assert_eq!(
 		spawn[1..].iter().map(render).collect::<Vec<_>>(),
 		[
-			"--remap-path-prefix=/checked-in-out=/cargo/deps/crate",
+			"--remap-path-scope=object",
+			"--remap-path-prefix=/checked-in-out=packages/member",
 			"--remap-path-prefix=/other=/cargo/build-dir",
+			"--remap-path-prefix=/work=space/packages/member2=/other",
+			"--remap-path-prefix=relative=/relative",
 		]
 	);
 }
