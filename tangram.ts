@@ -2,6 +2,10 @@ export const check = async (...args: Array<string>) => {
 	await packages("check", args);
 };
 
+export const checkProvenance = async () => {
+	await packages("check-provenance", []);
+};
+
 export const format = async (...args: Array<string>) => {
 	await packages("format", args);
 };
