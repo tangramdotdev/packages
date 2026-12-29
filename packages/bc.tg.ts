@@ -1,4 +1,5 @@
 import * as std from "std" with { source: "./std" };
+import preserveDependencies from "./bc-preserve-dependencies.patch" with { type: "file" };
 
 export const metadata = {
 	builds: { exports: ["default", "self", "runtime"] },
@@ -31,7 +32,8 @@ async function source() {
 			source: "release",
 			version,
 		})
-		.then(tg.Directory.expect);
+		.then(tg.Directory.expect)
+		.then((source) => std.patch(source, preserveDependencies));
 }
 
 export type Arg = std.autotools.Arg;
@@ -55,16 +57,7 @@ export async function self(...args: tg.Args<Arg>) {
 	const env = std.env.arg(arg.env ?? null, {
 		CC: tg.Mutation.setIfUnset(ccCommand),
 	});
-	let output = await std.autotools.build({ ...arg, env });
-	// bc's safe-install.sh uses `cat` to copy files, which strips xattrs.
-	// Re-wrap the binaries to restore dependency metadata from the manifest.
-	for (const bin of ["bc", "dc"]) {
-		const file = await output.get(`bin/${bin}`).then(tg.File.expect);
-		output = await tg.directory(output, {
-			[`bin/${bin}`]: std.wrap(file),
-		});
-	}
-	return output;
+	return std.autotools.build({ ...arg, env });
 }
 
 export default self;
@@ -78,5 +71,13 @@ export async function runtime(...args: tg.Args<Arg>) {
 
 export async function test() {
 	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(self, spec);
+	await std.assert.pkg(self, spec);
+
+	// The same executable selects the calculator by its invocation name.
+	return std.assert.pkg(runtime, {
+		binaries: [
+			{ name: "bc", testArgs: ["-e", "'6 * 7'"], snapshot: "42" },
+			{ name: "dc", testArgs: ["-e", "'6 7 * p'"], snapshot: "42" },
+		],
+	});
 }
