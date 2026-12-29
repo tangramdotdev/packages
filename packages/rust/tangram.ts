@@ -36,6 +36,7 @@ export {
 	testProcMacroCross,
 	testProcMacroDeps,
 	testProcMacroWithDeps,
+	testProcMacroWorkingDirectory,
 	testProxyCompiles,
 	testProxyCrossterm,
 	testPubUseReexport,
