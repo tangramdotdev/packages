@@ -136,6 +136,7 @@ export async function testMissingRustRuntime() {
 		return null;
 	const toolchain = await tg.directory({
 		"bin/cc": tg.file("#!/bin/sh\nexit 1\n", { executable: true }),
+		"lib/libgcc_s.so": tg.file("GROUP ( libgcc_s.so.1 -lgcc )"),
 	});
 	try {
 		await tools({

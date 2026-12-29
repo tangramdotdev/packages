@@ -92,10 +92,9 @@ export async function build(...args: tg.Args<Arg>) {
 	// The SDK names its cross tools after canonical triples. Bootstrap keeps the caller's tool names.
 	const host = bootstrap ? options.build : rustTriple(options.build);
 	const linkerTarget = bootstrap ? target : rustTarget;
-	// Let the managed Linux rustc wrapper bind an explicitly selected SDK driver.
+	// The managed Linux rustc wrapper already selects the linker for this target.
 	const managedLinker =
 		!bootstrap &&
-		std.sdk.argObject(options.sdk)?.toolchain != null &&
 		std.triple.os(host) === "linux" &&
 		std.triple.os(target) === "linux";
 	const linker = host === linkerTarget ? "cc" : `${linkerTarget}-cc`;
