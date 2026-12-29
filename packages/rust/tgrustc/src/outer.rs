@@ -90,12 +90,12 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	}
 
 	let spawn_args = build_spawn_args(
-		&args.passthrough,
+		&args,
 		&toolchain_artifact,
 		&source,
 		&cwd,
+		&host_dirs.directories,
 		crate::host_cargo(),
-		args.links(),
 	)
 	.await?;
 
@@ -316,7 +316,7 @@ pub(crate) async fn driver() -> tg::Result<tg::command::Executable> {
 	Ok(executable)
 }
 
-// Get the host directories of the artifacts that the sandbox reads its source and the build script's output from, so that the depfiles name them by their host paths.
+// Match the sandbox inputs to their host paths for rustc's path remapping and Cargo's depfiles.
 fn host_dirs(
 	env: &tg::value::Map,
 	source: &source::Source,
@@ -863,19 +863,20 @@ fn rewrite_relative_out_dir(env: &mut tg::value::Map, host: &str, sandbox: &str)
 }
 
 async fn build_spawn_args(
-	passthrough: &[String],
+	args: &Args,
 	toolchain_artifact: &tg::Artifact,
 	source: &source::Source,
 	cwd: &Path,
+	directories: &[(String, PathBuf)],
 	host_cargo: bool,
-	links: bool,
 ) -> tg::Result<tg::value::Array> {
 	let rustc_template = tg::Template::builder()
 		.artifact(toolchain_artifact.clone())
 		.string("/bin/rustc")
 		.build();
 	// Remove the incremental compilation directory, which is a host path that the sandbox cannot create and that would vary the key with the target directory.
-	let passthrough = args::without_incremental(passthrough);
+	let passthrough = args::without_incremental(&args.passthrough);
+	let links = args.links();
 	// Rewrite the arguments concurrently, keeping their order.
 	let mut futures = Vec::with_capacity(passthrough.len());
 	let mut iter = passthrough.iter();
@@ -917,6 +918,18 @@ async fn build_spawn_args(
 			continue;
 		}
 		let mut raw = Cow::Borrowed(arg.as_str());
+		if arg == "--remap-path-prefix" {
+			let value = iter
+				.next()
+				.ok_or_else(|| tg::error!("expected a path prefix mapping"))?;
+			raw = Cow::Owned(format!("--remap-path-prefix={value}"));
+		}
+		if let Some(value) = raw.strip_prefix("--remap-path-prefix=")
+			&& let Some(mappings) = remap_path_prefix(value, directories, args.out_dir.as_deref())?
+		{
+			futures.push(future::ok(mappings).boxed_local());
+			continue;
+		}
 		if host_cargo {
 			let codegen = match arg.as_str() {
 				"-C" | "--codegen" => iter.next().map(|option| ("", option.as_str())),
@@ -955,6 +968,46 @@ async fn build_spawn_args(
 	spawn_args.extend(values.into_iter().flatten());
 
 	Ok(spawn_args)
+}
+
+// Apply Cargo's path prefixes to the checked-in inputs. Leave unrelated mappings to the usual argument handling.
+fn remap_path_prefix(
+	value: &str,
+	directories: &[(String, PathBuf)],
+	out_dir: Option<&str>,
+) -> tg::Result<Option<Vec<tg::Value>>> {
+	let Some((from, to)) = value.rsplit_once('=') else {
+		return Ok(None);
+	};
+	let from = Path::new(from);
+	if !from.is_absolute() {
+		return Ok(None);
+	}
+	// Cargo passes workspace sources as relative paths without a leading dot.
+	let to = if to == "." { "" } else { to };
+	let mut mappings = Vec::new();
+	// The last matching rule wins, so the more specific sandbox paths come last.
+	for (sandbox, host) in directories.iter().rev() {
+		let Ok(relative) = host.strip_prefix(from) else {
+			continue;
+		};
+		let destination = if relative.as_os_str().is_empty() {
+			PathBuf::from(to)
+		} else {
+			Path::new(to).join(relative)
+		};
+		let (id, subpath) = sandbox.split_at(sandbox.find('/').unwrap_or(sandbox.len()));
+		let mapping = tg::Template::builder()
+			.string("--remap-path-prefix=")
+			.artifact(tg::Artifact::with_id(id.parse()?))
+			.string(format!("{subpath}={}", destination.display()))
+			.build();
+		mappings.push(mapping.into());
+	}
+	// The driver remaps its own output directory. Only generated inputs need Cargo's build directory mapping.
+	let build_dir =
+		to == "/cargo/build-dir" && out_dir.is_some_and(|path| Path::new(path).starts_with(from));
+	Ok((build_dir || !mappings.is_empty()).then_some(mappings))
 }
 
 // Let the SDK select the linker when Cargo passes a host linker to a sandboxed compilation.

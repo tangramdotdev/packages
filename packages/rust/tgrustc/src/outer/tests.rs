@@ -5,7 +5,7 @@ use {
 		rewrite_depfile_contents, rewrite_depfile_paths, rewrite_dir_references,
 		unescape_depfile_env_value,
 	},
-	crate::source::Source,
+	crate::{args::Args, source::Source},
 	std::{
 		collections::BTreeMap,
 		path::{Path, PathBuf},
@@ -364,6 +364,16 @@ fn out_dir_references_preserve_existing_artifacts() {
 	);
 }
 
+fn compiler_args(args: &[&str]) -> Args {
+	Args {
+		crate_name: None,
+		extra_filename: None,
+		out_dir: None,
+		passthrough: args.iter().map(|arg| (*arg).to_owned()).collect(),
+		rustc: "rustc".to_owned(),
+	}
+}
+
 #[tokio::test]
 async fn host_linker_options_in_spawn_args() {
 	let path = Path::new("/workspace");
@@ -383,9 +393,9 @@ async fn host_linker_options_in_spawn_args() {
 		(&["-C", "opt-level=3"], &["-C", "opt-level=3"]),
 		(&["-C"], &["-C"]),
 	] {
-		let input = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+		let input = compiler_args(args);
 		for (host_cargo, expected) in [(true, expected), (false, args)] {
-			let spawn = build_spawn_args(&input, &source.artifact, &source, path, host_cargo, true)
+			let spawn = build_spawn_args(&input, &source.artifact, &source, path, &[], host_cargo)
 				.await
 				.unwrap();
 			let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
@@ -398,7 +408,7 @@ async fn host_linker_options_in_spawn_args() {
 async fn spawn_args_omit_the_incremental_directory() {
 	let path = Path::new("/workspace");
 	let source = Source::new(tg::Directory::builder().build().into(), path);
-	let input = [
+	let input = compiler_args(&[
 		"--crate-name",
 		"probe",
 		"-C",
@@ -414,8 +424,7 @@ async fn spawn_args_omit_the_incremental_directory() {
 		"--codegen=incremental=/target/debug/incremental",
 		"--codegen=strip=none",
 		"--edition=2021",
-	]
-	.map(ToOwned::to_owned);
+	]);
 	let expected = [
 		"--crate-name",
 		"probe",
@@ -428,7 +437,7 @@ async fn spawn_args_omit_the_incremental_directory() {
 		"--edition=2021",
 	];
 	for host_cargo in [false, true] {
-		let spawn = build_spawn_args(&input, &source.artifact, &source, path, host_cargo, true)
+		let spawn = build_spawn_args(&input, &source.artifact, &source, path, &[], host_cargo)
 			.await
 			.unwrap();
 		let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
@@ -453,6 +462,36 @@ fn host_linker_options_preserve_artifact_references() {
 	assert_eq!(actual.as_deref(), Some(kept.as_str()));
 	let unrelated = format!("linker=/unrelated/store/{id}");
 	assert_eq!(host_codegen_option(&unrelated).unwrap(), None);
+}
+
+#[tokio::test]
+async fn remap_path_prefixes_follow_the_checked_in_inputs() {
+	let path = Path::new("/work=space/packages/member");
+	let source = Source::new(tg::Directory::builder().build().into(), path);
+	let directories = [(source.artifact.id().to_string(), path.to_owned())];
+	let mut args = compiler_args(&[
+		"--remap-path-scope=object",
+		"--remap-path-prefix",
+		"/work=space=.",
+		"--remap-path-prefix=/target=/cargo/build-dir",
+		"--remap-path-prefix=/other=/cargo/build-dir",
+		"--remap-path-prefix=/work=space/packages/member2=/other",
+		"--remap-path-prefix=relative=/relative",
+	]);
+	args.out_dir = Some("/target/debug/deps".to_owned());
+	let spawn = build_spawn_args(&args, &source.artifact, &source, path, &directories, false)
+		.await
+		.unwrap();
+	assert_eq!(
+		spawn[1..].iter().map(render).collect::<Vec<_>>(),
+		[
+			"--remap-path-scope=object",
+			"--remap-path-prefix=/checked-in-out=packages/member",
+			"--remap-path-prefix=/other=/cargo/build-dir",
+			"--remap-path-prefix=/work=space/packages/member2=/other",
+			"--remap-path-prefix=relative=/relative",
+		]
+	);
 }
 
 fn render(value: &tg::Value) -> String {
