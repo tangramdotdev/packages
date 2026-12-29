@@ -78,7 +78,7 @@ TG_VISIBILITY ProgramHeaders create_program_headers (
 	Arena* arena,
 	Manifest* manifest,
 	void* base_address,
-	uintptr_t original_entrypiont,
+	uintptr_t wrapper_entrypoint,
 	Elf64_Phdr* old,
 	size_t num
 );
@@ -252,7 +252,7 @@ int main (int argc, char** argv) {
 		&preserved_memory,
 		executable.manifest,
 		(void*)executable.load_address,
-		stack.auxv[nentry].a_un.a_val,
+		executable.elf_header->e_entry,
 		executable.program_headers,
 		executable.elf_header->e_phnum
 	);
@@ -869,7 +869,7 @@ TG_VISIBILITY ProgramHeaders create_program_headers(
 	Arena* arena,
 	Manifest* manifest,
 	void* base_address,
-	uintptr_t original_entrypoint,
+	uintptr_t wrapper_entrypoint,
 	Elf64_Phdr* old,
 	size_t num
 ) {
@@ -878,10 +878,10 @@ TG_VISIBILITY ProgramHeaders create_program_headers(
 	Elf64_Phdr* end = old + num;
 	uint64_t n = 0;
 	for(; itr != end; itr++) {
-		// If this is the load segment containing the stub, skip it.
+		// The ELF entry points into the stub. AT_ENTRY already points into the program for a dynamic executable.
 		if (itr->p_type == PT_LOAD
-			&& itr->p_vaddr <= original_entrypoint
-			&& original_entrypoint < itr->p_vaddr + itr->p_memsz
+			&& itr->p_vaddr <= wrapper_entrypoint
+			&& wrapper_entrypoint < itr->p_vaddr + itr->p_memsz
 		) {
 			continue;
 		}
