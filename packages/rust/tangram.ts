@@ -58,7 +58,8 @@ export {
 
 import * as cargoTests from "./cargo_test.tg.ts";
 export * as cargo from "./cargo.tg.ts";
-export { build } from "./cargo.tg.ts";
+import { build } from "./cargo.tg.ts";
+export { build };
 export { testDevelopmentWorkspace } from "./cargo_test.tg.ts";
 
 export const metadata = {
@@ -87,6 +88,8 @@ export async function test() {
 		testToolchainSelection(),
 		testHostToolchain(),
 		testDevelopmentRustc(),
+		testMissingRustRuntime(),
+		testLinuxLinkers("gnu", false),
 		testLlvm(),
 		testRustObjcopy(),
 		testCargo(),
@@ -123,6 +126,112 @@ export async function testDevelopmentRustc() {
 		await std.wrap.Manifest.tryRead(binary),
 		"rustc did not produce a wrapped executable",
 	);
+	return true;
+}
+
+/** A supplied toolchain with no GNU unwinder must not silently fall back to GCC. */
+export async function testMissingRustRuntime() {
+	const host = rustTriple(std.triple.host());
+	if (std.triple.os(host) !== "linux" || std.triple.environment(host) !== "gnu")
+		return null;
+	const toolchain = await tg.directory({
+		"bin/cc": tg.file("#!/bin/sh\nexit 1\n", { executable: true }),
+	});
+	try {
+		await tools({
+			sdk: { toolchain, proxyLinker: false, proxyStrip: false },
+			proxy: false,
+		});
+	} catch (error) {
+		if (String(error).includes(host) && String(error).includes("libgcc_s.so.1"))
+			return true;
+		throw error;
+	}
+	throw new Error("expected the missing Rust unwinder to be reported");
+}
+
+import linkerWorkspace from "./tests/hello-proc-macro" with { type: "directory" };
+
+/** Check the actual link commands, including a cross build with native build scripts and macros. */
+export async function testLinuxLinkers(
+	toolchain: std.sdk.ToolchainFlavor = "llvm",
+	cross = true,
+) {
+	const host = rustTriple(std.triple.host());
+	if (std.triple.os(host) !== "linux" || std.triple.environment(host) !== "gnu")
+		return null;
+	const arch = std.triple.arch(host) === "x86_64" ? "aarch64" : "x86_64";
+	const sdk = { toolchain };
+	const flags = "-C link-arg=-v -C link-arg=-Wl,-v";
+	const expected =
+		toolchain === "llvm"
+			? ["clang version", "LLD "]
+			: ["gcc version", "GNU ld "];
+	const unwind = `
+		std::panic::set_hook(Box::new(|_| {}));
+		assert!(std::panic::catch_unwind(|| panic!("unwind")).is_err());
+		println!("caught");
+	`;
+	const main = tg.file(`fn main() { ${unwind} }`);
+	const source = await tg.directory(linkerWorkspace, {
+		"app/build.rs": tg.file`
+			fn main() {
+				println!("cargo:rustc-env=EXPECTED=Hello from Greeter!");
+			}
+		`,
+		"app/src/main.rs": tg.file(`
+			#[derive(derive_hello::Hello)]
+			struct Greeter;
+			fn main() {
+				assert_eq!(Greeter.hello(), env!("EXPECTED"));
+				${unwind}
+			}
+		`),
+	});
+
+	const targets = cross ? [host, rustTriple(`${arch}-linux`)] : [host];
+	for (const target of targets) {
+		const targetFlag = target === host ? "" : `--target=${target}`;
+		const direct = await std.build`
+			mkdir ${tg.output}
+			rustc ${targetFlag} --crate-name app ${flags} ${main} -o ${tg.output}/app 2>${tg.output}/log || {
+				cat ${tg.output}/log >&2
+				exit 1
+			}
+		`
+			.env(tools({ sdk, target, proxy: false }))
+			.then(tg.Directory.expect);
+		const cargo = await build({
+			captureStderr: true,
+			env: { RUSTFLAGS: flags },
+			pkgConfig: false,
+			proxy: target !== host,
+			source,
+			sdk,
+			target,
+		});
+		for (const [output, name, log] of [
+			[direct, "app", "log"],
+			[cargo, "bin/app", "cargo-stderr.log"],
+		] as const) {
+			const text = await output
+				.get(log)
+				.then(tg.File.expect)
+				.then((file) => file.text);
+			for (const signature of expected) {
+				tg.assert(
+					text.includes(signature),
+					`expected ${signature} for ${target} in ${log}\n${text.slice(-2000)}`,
+				);
+			}
+			const file = await output.get(name).then(tg.File.expect);
+			tg.assert(await std.wrap.Manifest.read(file), "missing SDK wrapper");
+			const metadata = await std.file.elfExecutableMetadata(file);
+			tg.assert(metadata.arch === std.triple.arch(target));
+			tg.assert(metadata.needed?.includes("libgcc_s.so.1"));
+			if (target === host) await std.assert.stdoutIncludes(file, "caught");
+		}
+	}
 	return true;
 }
 

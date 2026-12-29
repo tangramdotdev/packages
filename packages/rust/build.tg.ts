@@ -92,6 +92,12 @@ export async function build(...args: tg.Args<Arg>) {
 	// The SDK names its cross tools after canonical triples. Bootstrap keeps the caller's tool names.
 	const host = bootstrap ? options.build : rustTriple(options.build);
 	const linkerTarget = bootstrap ? target : rustTarget;
+	// Let the managed Linux rustc wrapper bind an explicitly selected SDK driver.
+	const managedLinker =
+		!bootstrap &&
+		std.sdk.argObject(options.sdk)?.toolchain != null &&
+		std.triple.os(host) === "linux" &&
+		std.triple.os(target) === "linux";
 	const linker = host === linkerTarget ? "cc" : `${linkerTarget}-cc`;
 
 	// Determine crate name.
@@ -127,7 +133,7 @@ export async function build(...args: tg.Args<Arg>) {
 	let flags: tg.Unresolved<Array<tg.Template.Arg>> = [
 		tg`--out-dir=${tg.output}/${outputLocation}`,
 		`--edition=${edition}`,
-		`-C linker=${linker}`,
+		...(managedLinker ? [] : [`-C linker=${linker}`]),
 		...(disablesSelfContainedLld ? [`-C linker-features=-lld`] : []),
 		`--crate-name=${crateName}`,
 		`--crate-type=${crateType}`,

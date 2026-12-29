@@ -54,6 +54,8 @@ If you replace `phases.configure.command` with another Autoconf script, include 
 
 Set `channel` to `"stable"` (the package’s pinned release), `"beta"`, `"nightly"`, or a dated channel such as `"nightly-2026-10-12"`. An explicit channel takes precedence over `rust-toolchain.toml`. Cargo uses the pinned stable release when the file is absent or names a numeric version such as `1.95.0`. Passing that numeric version directly as a channel raises an error. Bootstrap leaves toolchain selection to the caller.
 
+Linux builds default to GCC. Pass `sdk: { toolchain: "llvm" }` to `rust.self`, `rust.build`, or `rust.rustc.build` to link with Clang. For GNU/Linux, Rust needs `libgcc_s.so.1` to unwind panics. The native LLVM setup takes that library from the GNU SDK used to install Rust. Cross builds use the target SDK’s runtime and keep the native driver for build scripts and procedural macros.
+
 Fully proxied builds default to 256 Cargo jobs on the host and in a sandbox so Tangram can schedule compilation. Workspace passthrough and builds without the proxy keep Cargo's default. Use `parallelJobs` for a build, `CARGO_BUILD_JOBS` in the environment, or Cargo's `--jobs` on the command line.
 
 Sandboxed Cargo builds request a 1 GiB minimum and a 4 GiB maximum by default. Building the compiler proxy itself or Nushell reserves the full 4 GiB. Use `memory` to override the Cargo sandbox's bounds and `proxyMemory` to set bounds for each proxied compiler and build script. Both accept byte counts for a maximum, `{ min, max }` with either bound optional, or `null` for the runner's defaults.

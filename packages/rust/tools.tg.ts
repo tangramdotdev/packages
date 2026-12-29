@@ -41,30 +41,35 @@ export async function configure(...args: tg.Args<ToolchainArg>) {
 	const target = arg.target ? rustTriple(arg.target) : host;
 	const cross = host !== target;
 	const linux = std.triple.os(host) === "linux";
-	const linuxToDarwin = linux && std.triple.os(target) === "darwin";
+	const options = {
+		...std.sdk.argObject(arg.sdk),
+		...(arg.unwrapped ? { embedWrapper: false, proxyLinker: true } : {}),
+	};
+	const native = await tg.build(std.sdk, options, { host, target: host });
+	const sdk = cross
+		? await tg.build(std.sdk, options, { host, target })
+		: native;
+	const sdks = cross ? [native, sdk] : [native];
+	const nativeDriver = linkerDriver(native, host, host, options.toolchain);
+	const drivers = await tg.resolve({
+		native: nativeDriver,
+		target: cross
+			? linkerDriver(sdk, host, target, options.toolchain)
+			: nativeDriver,
+	});
+	const linker = await linkerEnvironment(
+		host,
+		target,
+		sdk,
+		drivers,
+		arg.unwrapped,
+	);
 	const rust = await compiler({
 		...std.args.optional("channel", arg.channel),
 		development: true,
 		host,
 		targets: [target, ...(arg.targets ?? [])],
 	});
-	const options = {
-		...std.sdk.argObject(arg.sdk),
-		...(arg.unwrapped ? { embedWrapper: false, proxyLinker: true } : {}),
-	};
-	// Rust expects libgcc_s on Linux.
-	if (linux && options.toolchain === "llvm") options.toolchain = "gnu";
-	const native = await tg.build(std.sdk, options, { host, target: host });
-	const sdk = cross
-		? await tg.build(
-				std.sdk,
-				options,
-				{ host, target },
-				linuxToDarwin ? { toolchain: "llvm" } : {},
-			)
-		: native;
-	const sdks = cross ? [native, sdk] : [native];
-	const linker = await linkerEnvironment(host, target, sdk, arg.unwrapped);
 	const env = await std.env.arg(...sdks, rust, linker);
 
 	// Bind Cargo's tools and defaults once. Only the proxy and unwrapped cross builds need the shell.
@@ -94,7 +99,9 @@ export async function configure(...args: tg.Args<ToolchainArg>) {
 			: std.wrap(rust.get("bin/cargo").then(tg.File.expect), { env });
 
 	// Give plain rustc the SDK linker without changing the compiler Cargo passes to its wrappers.
-	const rustc = linux ? await wrapRustc(rust, sdks, host, target) : undefined;
+	const rustc = linux
+		? await wrapRustc(rust, sdks, host, target, drivers)
+		: undefined;
 	return {
 		rust: await tg.directory(rust, {
 			"bin/cargo": cargo,
@@ -102,6 +109,69 @@ export async function configure(...args: tg.Args<ToolchainArg>) {
 		}),
 		sdks,
 	};
+}
+
+type Driver = string | tg.Template | tg.File;
+type Drivers = { native: Driver; target: Driver };
+
+/** Bind an explicit Linux selection to its own SDK, even when another SDK comes first on PATH. */
+async function linkerDriver(
+	sdk: tg.Directory,
+	host: string,
+	target: string,
+	toolchain: std.sdk.ArgObject["toolchain"],
+): Promise<Driver> {
+	const cross = host !== target;
+	// Keep the default names so existing Cargo fingerprints and overrides still work.
+	if (
+		toolchain == null ||
+		std.triple.os(host) !== "linux" ||
+		std.triple.os(target) !== "linux"
+	) {
+		if (cross) return `${target}-cc`;
+		return std.triple.os(host) === "darwin" ? "clang" : "gcc";
+	}
+
+	const name = cross ? `${target}-cc` : "cc";
+	const driver = await sdk.tryGet(`bin/${name}`);
+	tg.assert(
+		driver instanceof tg.File,
+		`missing SDK driver ${name} for Rust target ${target}`,
+	);
+	const path = await tg`${sdk}/bin/${name}`;
+	if (std.triple.environment(target) !== "gnu") return path;
+
+	// Rust's GNU/Linux standard library links -lgcc_s even when Clang uses compiler-rt.
+	// Cross drivers use the target's own GNU runtime. Native LLVM can borrow just
+	// the unwinder from the host SDK already used to install the prebuilt compiler.
+	const root = cross ? `${target}/` : "";
+	let runtime;
+	for (const dir of ["lib", "lib64"]) {
+		const base = `${root}${dir}/libgcc_s.so`;
+		runtime = await sdk.tryGet(`${base}.1`);
+		if (!(runtime instanceof tg.File)) continue;
+		if ((await sdk.tryGet(base)) instanceof tg.File) return path;
+		break;
+	}
+	if (!runtime && !cross && toolchain === "llvm") {
+		const hostSdk = await tg.build(std.sdk, { host });
+		runtime = await hostSdk.tryGet("lib/libgcc_s.so.1");
+	}
+	tg.assert(
+		runtime instanceof tg.File,
+		`Rust target ${target} requires libgcc_s.so.1 in its SDK`,
+	);
+	// The GNU libgcc_s.so linker script also asks for static libgcc. Link the
+	// shared object directly so Clang keeps its own builtins and startup files.
+	const libraries = tg.directory({
+		"libgcc_s.so": tg.symlink("libgcc_s.so.1"),
+		"libgcc_s.so.1": runtime,
+	});
+	return std.wrap(tg.symlink(path), {
+		args: [tg`-L${libraries}`],
+		interpreter: null,
+		merge: false,
+	});
 }
 
 /** Read the target for direct invocations of rustc, including Cargo with the proxy disabled. */
@@ -123,11 +193,12 @@ async function wrapRustc(
 	sdks: tg.Directory[],
 	host: string,
 	target: string,
+	drivers: Drivers,
 ) {
 	const linker = lldFilterScript("TANGRAM_RUSTC_LINKER");
 	const cross =
 		host !== target && std.triple.os(target) === "linux"
-			? `${target}) export TANGRAM_RUSTC_LINKER=${target}-cc ;;`
+			? tg`${target}) export TANGRAM_RUSTC_LINKER="${drivers.target}" ;;`
 			: "";
 	return std.wrap(std.wrap.defaultShell({ includeUtils: false }), {
 		env: std.env.arg(...sdks),
@@ -136,7 +207,7 @@ async function wrapRustc(
 			tg`
 ${rustcTarget(host)}
 case "$target" in
-	${host}) export TANGRAM_RUSTC_LINKER=gcc ;;
+	${host}) export TANGRAM_RUSTC_LINKER="${drivers.native}" ;;
 	${cross}
 	*) exec "${rust}/bin/rustc" "$@" ;;
 esac
@@ -151,12 +222,11 @@ async function linkerEnvironment(
 	rustHost: string,
 	target: string,
 	sdk: tg.Directory,
+	drivers: Drivers,
 	unwrapped?: ToolchainArg["unwrapped"],
 ) {
 	const os = std.triple.os(rustHost);
 	const crossCompiling = target !== rustHost;
-	const compilerName = os === "darwin" ? "clang" : "gcc";
-	const targetLinkerName = crossCompiling ? `${target}-cc` : compilerName;
 
 	// On Linux targets other than x86_64, stable rustc needs a linker script to drop -fuse-ld=lld.
 	const lldFilter =
@@ -165,11 +235,11 @@ async function linkerEnvironment(
 			: undefined;
 	const key = `CARGO_TARGET_${tripleToEnvVar(target, true)}_LINKER`;
 	const env: Record<string, tg.Template.Arg> = {
-		[key]: lldFilter ?? targetLinkerName,
+		[key]: lldFilter ?? drivers.target,
 		RUST_TARGET: target,
 		CARGO_REGISTRIES_CRATES_IO_PROTOCOL: "sparse",
 	};
-	if (lldFilter) env["TANGRAM_CARGO_TARGET_LINKER"] = targetLinkerName;
+	if (lldFilter) env["TANGRAM_CARGO_TARGET_LINKER"] = drivers.target;
 
 	// Build scripts on a Linux host cannot use xcrun to find the macOS SDK.
 	if (std.triple.os(target) === "darwin") {
@@ -190,10 +260,14 @@ async function linkerEnvironment(
 			env[`${name}_${target}`] = value;
 		}
 		// Build scripts and procedural macros also need the native linker.
-		if (os === "linux" && std.triple.arch(rustHost) !== "x86_64") {
-			env[`CARGO_TARGET_${tripleToEnvVar(rustHost, true)}_LINKER`] =
-				await lldFilterScript("TANGRAM_CARGO_HOST_LINKER");
-			env["TANGRAM_CARGO_HOST_LINKER"] = compilerName;
+		if (os === "linux") {
+			const hostKey = `CARGO_TARGET_${tripleToEnvVar(rustHost, true)}_LINKER`;
+			if (std.triple.arch(rustHost) !== "x86_64") {
+				env[hostKey] = await lldFilterScript("TANGRAM_CARGO_HOST_LINKER");
+				env["TANGRAM_CARGO_HOST_LINKER"] = drivers.native;
+			} else if (typeof drivers.native !== "string") {
+				env[hostKey] = drivers.native;
+			}
 		}
 	}
 
@@ -217,7 +291,12 @@ async function linkerEnvironment(
 			if (path instanceof tg.Directory) libraryPaths.push(path);
 		}
 	}
-	const driver = await sdk.get(`bin/${targetLinkerName}`).then(tg.File.expect);
+	const driver =
+		typeof drivers.target === "string"
+			? await sdk.get(`bin/${drivers.target}`).then(tg.File.expect)
+			: drivers.target instanceof tg.Template
+				? await tg.symlink(drivers.target)
+				: drivers.target;
 	const linker = await std.wrap(driver, {
 		args: [...args, ...libraryPaths.map((path) => tg`-L${path}`)],
 	});
