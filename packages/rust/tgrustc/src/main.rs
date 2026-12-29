@@ -26,9 +26,14 @@ fn main_inner() -> tg::Result<()> {
 		return runner::run_driver();
 	}
 	let mut args = std::env::args().skip(1).peekable();
-	if args.peek().is_some_and(|arg| arg == "runner") {
+	let kind = match args.peek().map(String::as_str) {
+		Some("runner") => Some(runner::Kind::BuildScript),
+		Some("test") => Some(runner::Kind::Test),
+		_ => None,
+	};
+	if let Some(kind) = kind {
 		tg::init()?;
-		return runtime()?.block_on(runner::run());
+		return runtime()?.block_on(runner::run(kind));
 	}
 
 	let args = args::Args::parse(args)?;

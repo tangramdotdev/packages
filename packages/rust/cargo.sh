@@ -1,21 +1,47 @@
-# The toolchain binds these paths once. Cargo supplies the remaining arguments.
-cargo=$1 proxy=$2 direct=$3 cross=$4
-shift 4
+# The toolchain binds the tools and target settings once. Cargo supplies the remaining arguments.
+cargo=$1 proxy=$2 direct=$3 cross=$4 tests=$5
+shift 5
 
 case "${1:-}" in
 	""|-V|--version|version|-h|--help|help|--list|locate-project|metadata) exec "$cargo" "$@" ;;
 esac
 
-# Forward just the options Cargo needs for workspace and build directory discovery.
+# Leave an exact runner in control. For conditional runners, let Cargo evaluate the same predicates for the proxy.
+test_runner() {
+	local config line predicate conditions=
+	config=$(RUSTC_BOOTSTRAP=1 "$cargo" -Z unstable-options config get target "${configs[@]}" 2>/dev/null) || config=
+	while IFS= read -r line; do
+		case "$line" in
+			"target.$tests.runner = "*) return ;;
+			target.?"cfg("*")"?".runner = "*)
+				predicate=${line#*"cfg("}
+				predicate=${predicate%")"?".runner = "*}
+				# A literal TOML key cannot represent a single quote or decode an escaped key.
+				case "$predicate" in *"'"*|*'\'*) return ;; esac
+				conditions=${conditions:+$conditions,}$predicate ;;
+		esac
+	done <<< "$config"
+	if [ -n "$conditions" ]; then
+		runner_config="target.'cfg(not(any($conditions)))'.runner = ['$proxy', 'test']"
+	else
+		export "$runner=$proxy test"
+	fi
+	export TGRUSTC_PROXY_TESTS=1
+}
+
+# Forward the options Cargo needs for workspace, build directory and runner discovery.
+configs=()
 manifest= target= lock= previous=
 for arg in "$@"; do
 	case "$arg" in
 		--) break ;;
 		--locked|--frozen) lock=$arg ;;
+		--config=*) configs+=("$arg") ;;
 		--manifest-path=*) manifest=${arg#*=} ;;
 		--target-dir=*) target=${arg#*=} ;;
 		*)
 			case "$previous" in
+				--config) configs+=(--config "$arg") ;;
 				--manifest-path) manifest=$arg ;;
 				--target-dir) target=$arg ;;
 			esac ;;
@@ -56,6 +82,18 @@ if [ "${TGRUSTC_PASSTHROUGH:-0}" = 1 ]; then
 else
 	export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS-256}" CARGO_INCREMENTAL=0
 	export TGRUSTC_PROXY_BUILD_SCRIPTS="$proxy"
+
+	# Wrap only sandboxed test runs and leave a target runner from the caller or the project in control.
+	if [ "$1" = test ] && [ -n "$tests" ] && [ "${TGRUSTC_HOST_CARGO:-1}" = 0 ]; then
+		runner=CARGO_TARGET_${tests^^}_RUNNER
+		runner=${runner//[-.]/_}
+		if [ -z "${!runner+set}" ]; then
+			runner_config=
+			test_runner
+			# Cargo ignores a global --config if the subcommand has its own --config.
+			if [ -n "$runner_config" ]; then set -- test --config "$runner_config" "${@:2}"; fi
+		fi
+	fi
 fi
 export RUSTC_WRAPPER="$proxy"
 exec "$cargo" "$@"

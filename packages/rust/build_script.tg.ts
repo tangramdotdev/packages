@@ -17,9 +17,16 @@ export type Options = Features & {
 	packages?: string[];
 	/** Select the Cargo profile. The default is release. */
 	profile?: string;
+	/**
+	 * Select "test" to run `cargo test`. Sandboxed proxy builds on Linux cache the results of unit and integration test binaries by crate, arguments and environment. Rustdoc runs documentation tests directly.
+	 * Use `--retry` to rerun failures, `passthrough: true` for tests that write to their crate or read the rest of the workspace, and `sandbox: false` for tests that depend on outside state.
+	 */
+	subcommand?: "build" | "test";
 	target?: string;
 	/** Use a private target by default, Cargo's target with true, or a persistent path. */
 	targetDir?: boolean | string;
+	/** Pass these arguments to the test binaries after Cargo's argument separator. */
+	testArgs?: string[];
 	/** Include Cargo's timing report in the output. */
 	timings?: boolean;
 	vendorConfig?: boolean;
@@ -62,11 +69,9 @@ export CARGO_TARGET_DIR="$target"`;
 /** Read only Cargo's top-level artifacts. Dependencies and build scripts live below deps and build. */
 export function buildScript(options: Options & { sandbox?: boolean }) {
 	const { targetDir, profile = "release" } = options;
-	const args = [
-		"--profile",
-		profile,
-		"--message-format=json-render-diagnostics",
-	];
+	const test = options.subcommand === "test";
+	const args = ["--profile", profile];
+	if (!test) args.push("--message-format=json-render-diagnostics");
 	if (options.target) args.push("--target", options.target);
 	const lock = lockFlag(options);
 	if (lock) args.push(lock);
@@ -90,13 +95,24 @@ ${options.network ? "" : "export CARGO_NET_OFFLINE=true"}`;
 	const config = options.vendorConfig
 		? ' --config "$CARGO_HOME/config.toml"'
 		: "";
-	const command = `cargo build ${args.map(quote).join(" ")}${config} > "$work/messages"`;
+	const flags = args.map(quote).join(" ");
+	const testArgs = options.testArgs?.length
+		? ` -- ${options.testArgs.map(quote).join(" ")}`
+		: "";
+	const command = test
+		? `cargo test ${flags}${config}${testArgs}`
+		: `cargo build ${flags}${config} > "$work/messages"`;
 	const build = options.captureStderr
 		? `status=0
 ${command} 2>"$TANGRAM_OUTPUT/cargo-stderr.log" || status=$?
 cat "$TANGRAM_OUTPUT/cargo-stderr.log" >&2
 if [ "$status" != 0 ]; then exit "$status"; fi`
 		: command;
+
+	const timings = options.timings
+		? 'if [ -d "$CARGO_TARGET_DIR/cargo-timings" ]; then cp -R "$CARGO_TARGET_DIR/cargo-timings" "$TANGRAM_OUTPUT/"; fi'
+		: "";
+	if (test) return { prepare, build, install: timings };
 
 	// Cargo shares the dev and release directories with the test and bench profiles.
 	const directory =
@@ -127,6 +143,6 @@ while IFS= read -r file; do
 		*) if [ -x "$file" ]; then copy "$file" "$TANGRAM_OUTPUT/bin/"; fi ;;
 	esac
 done < "$work/outputs"
-${options.timings ? 'if [ -d "$CARGO_TARGET_DIR/cargo-timings" ]; then cp -R "$CARGO_TARGET_DIR/cargo-timings" "$TANGRAM_OUTPUT/"; fi' : ""}`;
+${timings}`;
 	return { prepare, build, install };
 }

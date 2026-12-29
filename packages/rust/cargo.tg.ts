@@ -29,11 +29,11 @@ export type Arg = ToolchainArg &
 		/** Compile a writable copy of the source. */
 		buildInTree?: boolean;
 		manifestSubdir?: string;
-		/** Compile workspace members and run build scripts locally. */
+		/** Compile workspace members and run build scripts and tests locally. Sandboxed tests get a writable copy of the workspace by default. */
 		passthrough?: boolean;
 		/** Fully proxied builds default to 256 jobs. */
 		parallelJobs?: number;
-		/** Memory bounds in bytes for each proxied compiler or build script. */
+		/** Memory bounds in bytes for each proxied compiler, build script or test binary. */
 		proxyMemory?: number | tg.Sandbox.Resource | null;
 		/** Declare variables here to pass them to every proxied compilation. */
 		env?: std.env.Arg;
@@ -217,6 +217,8 @@ async function buildPhases(
 		...std.args.optional("target", target),
 		vendorConfig: config !== null,
 	});
+	const writableTests =
+		options.sandbox && options.subcommand === "test" && options.passthrough;
 	return {
 		prepare: tg.Template.join(
 			"\n",
@@ -224,7 +226,7 @@ async function buildPhases(
 			config,
 			prepareSource(
 				snapshot?.source ?? options.source,
-				!!snapshot || options.buildInTree,
+				!!snapshot || (options.buildInTree ?? writableTests),
 			),
 			snapshot?.prepare ?? null,
 			tg`cd "$TGRUSTC_SOURCE_DIR"/${quote(options.manifestSubdir ?? ".")}`,
@@ -235,7 +237,9 @@ async function buildPhases(
 			"\n",
 			script.install,
 			options.captureStderr && !options.targetDir
-				? tg`find "$CARGO_TARGET_DIR" -type f -name stderr ${snapshot?.stderrFilter ?? ""}-exec cat {} + >> "${tg.output}/cargo-stderr.log"`
+				? tg`if [ -d "$CARGO_TARGET_DIR" ]; then
+	find "$CARGO_TARGET_DIR" -type f -name stderr ${snapshot?.stderrFilter ?? ""}-exec cat {} + >> "${tg.output}/cargo-stderr.log"
+fi`
 				: null,
 			snapshot?.install ?? null,
 		),

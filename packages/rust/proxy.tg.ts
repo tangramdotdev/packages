@@ -1248,6 +1248,266 @@ export async function testRunnerBuildScript() {
 	tg.assert((await output.text).includes("Built at:"));
 }
 
+/** Cargo runs each test binary in the crate's directory and can reuse its result across workspace edits. */
+export async function testRunnerTests() {
+	const source = await tg.directory({
+		"Cargo.toml": '[workspace]\nmembers = ["app"]\nresolver = "2"\n',
+		"Cargo.lock":
+			'version = 4\n[[package]]\nname = "test-app"\nversion = "0.1.0"\n',
+		"app/Cargo.toml": tg.file`
+			[package]
+			name = "test-app"
+			version = "0.1.0"
+			edition = "2024"
+
+			[features]
+			extra = []
+
+			[[bin]]
+			name = "extra"
+			path = "src/extra.rs"
+			required-features = ["extra"]
+		`,
+		"app/src/extra.rs": "fn main() {}",
+		"app/fixture": "first",
+		"app/src/main.rs": tg.file`
+			fn main() { print!("program"); }
+			#[test]
+			fn unit() {
+				let cwd = std::env::current_dir().unwrap();
+				assert_eq!(cwd, std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()));
+				let value = std::fs::read_to_string("fixture").unwrap();
+				assert_eq!(value, std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/fixture")).unwrap());
+				eprintln!("unit: {value}");
+			}
+		`,
+		"app/tests/integration.rs": tg.file`
+			#[test]
+			fn integration() {
+				let extra = std::env::var("CARGO_BIN_EXE_extra").unwrap();
+				assert_eq!(extra, env!("CARGO_BIN_EXE_extra"));
+				assert!(!std::path::Path::new(&extra).exists());
+				let output = std::process::Command::new(env!("CARGO_BIN_EXE_test-app")).current_dir("/").output().unwrap();
+				assert!(output.status.success());
+				assert_eq!(output.stdout, b"program");
+				let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+				let value = std::fs::read_to_string(format!("{dir}/fixture")).unwrap();
+				std::fs::write(concat!(env!("CARGO_TARGET_TMPDIR"), "/result"), &value).unwrap();
+				eprintln!("integration: {value}");
+			}
+		`,
+	});
+	const linux = std.triple.os(std.triple.host()) === "linux";
+	const run = async (
+		source: tg.Directory,
+		value: string,
+		...args: string[]
+	) => {
+		const result = await buildWithStats({
+			source,
+			subcommand: "test",
+			testArgs: ["--nocapture", ...args],
+		});
+		tg.assert(!(await result.tryGet("bin/test-app")));
+		const log = await result.get("cargo-stderr.log").then(tg.File.expect);
+		const text = await log.text;
+		tg.assert(text.includes(`unit: ${value}`), text);
+		tg.assert(text.includes(`integration: ${value}`), text);
+		const stats = (await parseStats(result, "test_complete")) ?? [];
+		tg.assert(stats.length === (linux ? 2 : 0), text);
+		return stats;
+	};
+	const first = await run(source, "first");
+	if (!linux) return;
+	const commands = new Set(first.map((stat) => stat.command_id));
+	tg.assert(commands.size === 2);
+
+	const edited = await tg.directory(source, {
+		"unrelated.rs": "fn unrelated() {}",
+	});
+	const second = await run(edited, "first");
+	tg.assert(
+		second.every((stat) => stat.cached && commands.has(stat.command_id)),
+	);
+
+	const changed = await tg.directory(source, { "app/fixture": "second" });
+	const third = await run(changed, "second");
+	tg.assert(third.every((stat) => !commands.has(stat.command_id)));
+
+	const withArgs = await run(source, "first", "--test-threads=1");
+	tg.assert(withArgs.every((stat) => !commands.has(stat.command_id)));
+}
+
+/** A test finds the paths that Cargo and rustc gave it when the project configures its target and build directories. */
+export async function testRunnerTestPaths() {
+	const target = rustTriple(std.triple.host());
+	const source = await tg.directory({
+		".cargo/config.toml": `[build]
+target = "${target}"
+[target.wasm32-wasip1]
+runner = "wasmtime"
+[target.'cfg(any(target_os = "windows", target_os = "android"))']
+runner = "other-platform"
+[target.'cfg(windows)']
+runner = "windows"
+`,
+		"Cargo.toml":
+			'[package]\nname = "test-app"\nversion = "0.1.0"\nedition = "2024"\n',
+		"Cargo.lock":
+			'version = 4\n[[package]]\nname = "test-app"\nversion = "0.1.0"\n',
+		"build.rs": tg.file`
+			fn main() {
+				let dir = std::env::var("OUT_DIR").unwrap();
+				std::fs::write(format!("{dir}/generated"), "generated").unwrap();
+				std::fs::write(format!("{dir}/libplugin.so"), "").unwrap();
+				println!("cargo::rustc-env=GENERATED_PATH={dir}/generated");
+				println!("cargo::rustc-link-search=native={dir}");
+			}
+		`,
+		"src/lib.rs": tg.file`
+			/// \`\`\`
+			/// let output = std::env::var("TANGRAM_OUTPUT").unwrap();
+			/// std::fs::write(format!("{output}/doctest"), "ran").unwrap();
+			/// \`\`\`
+			pub const GENERATED: &str = concat!(env!("OUT_DIR"), "/generated");
+		`,
+		"src/main.rs": "fn main() {}",
+		"tests/integration.rs": tg.file`
+			#[test]
+			fn integration() {
+				let generated = std::env::var("GENERATED_PATH").unwrap();
+				for path in [test_app::GENERATED, concat!(env!("OUT_DIR"), "/generated"), &generated] {
+					assert_eq!(std::fs::read_to_string(path).unwrap(), "generated");
+				}
+				std::fs::write(concat!(env!("CARGO_TARGET_TMPDIR"), "/result"), "").unwrap();
+				let status = std::process::Command::new(env!("CARGO_BIN_EXE_test-app")).current_dir("/").status();
+				assert!(status.unwrap().success());
+			}
+		`,
+	});
+
+	// Cargo only adds the build script's directory to the library path when it is in the target directory.
+	const sharedDirectory = tg.directory(source, {
+		"tests/library.rs": tg.file`
+			#[test]
+			fn library() {
+				let paths = std::env::var_os("LD_LIBRARY_PATH").unwrap();
+				assert!(std::env::split_paths(&paths).any(|path| path.join("libplugin.so").exists()));
+			}
+		`,
+	});
+	const separateDirectory = tg.directory(source, {
+		".cargo/config.toml": `[build]\nbuild-dir = "/tmp/build"\ntarget = "${target}"\n`,
+	});
+	const results = await Promise.all(
+		[sharedDirectory, separateDirectory].map((source) =>
+			buildWithStats({ source, subcommand: "test" }),
+		),
+	);
+	const stats = await Promise.all(
+		results.map((result) => parseStats(result, "test_complete")),
+	);
+	for (const result of results) tg.File.assert(await result.get("doctest"));
+	tg.assert(stats[0]?.length === 4 && stats[1]?.length === 3);
+
+	const customTarget = await buildWithStats({
+		source,
+		subcommand: "test",
+		phases: {
+			prepare: {
+				post: `cargo() { command cargo "$@" --target-dir '/tmp/custom target'; }`,
+			},
+		},
+	});
+	tg.assert((await parseStats(customTarget, "test_complete"))?.length === 3);
+}
+
+/** Passthrough tests can read other workspace files and write into the crate without modifying the snapshot. */
+export async function testRunnerWritableWorkspace() {
+	const source = tg.directory({
+		"Cargo.toml": '[workspace]\nmembers = ["app"]\nresolver = "2"\n',
+		"Cargo.lock": 'version = 4\n[[package]]\nname = "app"\nversion = "0.1.0"\n',
+		fixture: "workspace",
+		"app/Cargo.toml":
+			'[package]\nname = "app"\nversion = "0.1.0"\nedition = "2024"\n',
+		"app/src/main.rs": tg.file`
+			fn main() {}
+			#[test]
+			fn workspace() {
+				let value = std::fs::read_to_string("../fixture").unwrap();
+				std::fs::write("result", value).unwrap();
+				assert_eq!(std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/result")).unwrap(), "workspace");
+			}
+		`,
+	});
+	const output = await buildWithStats({
+		passthrough: true,
+		source,
+		subcommand: "test",
+	});
+	tg.assert(!(await parseStats(output, "test_complete")));
+}
+
+/** A runner in the project's configuration runs the tests in place of the proxy. */
+export async function testRunnerConfigured() {
+	const source = tg.directory({
+		".cargo/config.toml":
+			'[target.\'cfg(unix)\']\nrunner = ["env", "PROJECT_RUNNER=1"]\n',
+		"Cargo.toml":
+			'[package]\nname = "test-app"\nversion = "0.1.0"\nedition = "2024"\n',
+		"Cargo.lock":
+			'version = 4\n[[package]]\nname = "test-app"\nversion = "0.1.0"\n',
+		"src/lib.rs": tg.file`
+			/// \`\`\`
+			/// assert_eq!(std::env::var("PROJECT_RUNNER").as_deref(), Ok("1"));
+			/// \`\`\`
+			pub fn example() {}
+			#[test]
+			fn unit() { assert_eq!(std::env::var("PROJECT_RUNNER").as_deref(), Ok("1")); }
+		`,
+	});
+	const result = await buildWithStats({ source, subcommand: "test" });
+	const log = await result.get("cargo-stderr.log").then(tg.File.expect);
+	tg.assert(!(await log.text).includes("test_complete"));
+}
+
+/** Changing only a generated file invalidates a test that reads its path at runtime. */
+export async function testRunnerGeneratedFile() {
+	const binary = std.wrap(`cat "$GENERATED_PATH"`);
+	return std.build`
+		export CARGO_MANIFEST_DIR="${tg.directory({ fixture: "input" })}"
+		dir="$PWD/custom build/debug/build/app/0123/out"
+		mkdir -p "$dir"
+		export GENERATED_PATH="$dir/generated"
+		for value in first second; do
+			printf %s "$value" > "$GENERATED_PATH"
+			result=$("${proxy()}/bin/tgrustc" test "${binary}")
+			test "$result" = "$value"
+		done
+		touch "${tg.output}"
+	`.then(tg.File.expect);
+}
+
+/** The runner replays both streams and the original exit code for a cached test failure. */
+export async function testRunnerFailure() {
+	const binary = std.wrap(`printf '%s' "$1"
+printf 'the test failed\n' >&2
+exit 37`);
+	const output = await std.build`
+		export CARGO_MANIFEST_DIR="${tg.directory({ fixture: "input" })}"
+		for run in first second; do
+			status=0
+			"${proxy()}/bin/tgrustc" test "${binary}" "test output" > stdout 2> stderr || status=$?
+			cat stderr >&2
+			test "$status" = 37
+			test "$(cat stdout)" = "test output"
+			grep -qx "the test failed" stderr
+			grep 'test_complete ' stderr >> "${tg.output}"
+		done
+	`.then(tg.File.expect);
+	return output;
+}
+
 /** A sandboxed runner translates a cached link search path to the store that Cargo can read. */
 export async function testRunnerStorePath() {
 	const library = await tg.directory({ "library.txt": "cached library" });
@@ -1619,6 +1879,7 @@ export async function testRunnerPassthrough() {
 }
 
 export async function test() {
+	const linux = std.triple.os(std.triple.host()) === "linux";
 	await Promise.all([
 		testProbe(),
 		testLinkerSelection(),
@@ -1655,6 +1916,12 @@ export async function test() {
 		testIncludeOutsideCrate(),
 		testRunnerRelativeOutDir(),
 		testRunnerBuildScript(),
+		testRunnerConfigured(),
+		testRunnerFailure(),
+		testRunnerGeneratedFile(),
+		linux ? testRunnerTestPaths() : null,
+		testRunnerTests(),
+		testRunnerWritableWorkspace(),
 		testRunnerStorePath(),
 		testRunnerCfgProbe(),
 		testRunnerEnvPassthrough(),

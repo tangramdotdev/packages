@@ -64,10 +64,14 @@ export async function configure(...args: tg.Args<ToolchainArg>) {
 		nativeLinker,
 		arg.unwrapped,
 	);
-	const env = await std.env.arg(...sdks, rust, linker);
 
 	// Bind Cargo's tools and defaults once. Only the proxy and unwrapped cross builds need the shell.
 	const proxy = arg.proxy === false ? undefined : await buildProxy();
+	const cargoTools =
+		proxy && linux
+			? await tg.directory(rust, { "bin/rustdoc": wrapRustdoc(rust, proxy) })
+			: rust;
+	const env = await std.env.arg(...sdks, cargoTools, linker);
 	const direct = await directLinkerWrapper(host, target);
 	const crossTarget = arg.unwrapped && cross ? target : "";
 	if (proxy) {
@@ -87,6 +91,8 @@ export async function configure(...args: tg.Args<ToolchainArg>) {
 						proxy ? tg`${proxy}/bin/tgrustc` : "",
 						direct ?? "",
 						crossTarget,
+						// Only a Linux sandbox has a private /tmp in which a test can find Cargo's paths.
+						std.triple.os(host) === "linux" ? target : "",
 					],
 					env,
 				})
@@ -97,7 +103,7 @@ export async function configure(...args: tg.Args<ToolchainArg>) {
 		? await wrapRustc(rust, sdks, host, target, nativeLinker)
 		: undefined;
 	return {
-		rust: await tg.directory(rust, {
+		rust: await tg.directory(cargoTools, {
 			"bin/cargo": cargo,
 			...(rustc ? { "bin/rustc": rustc } : {}),
 		}),
@@ -138,6 +144,23 @@ async function hostLinker(
 		interpreter: null,
 		merge: false,
 	});
+}
+
+/** Cargo also passes the target runner to rustdoc. Leave temporary doctest executables with rustdoc and preserve any project runner. */
+function wrapRustdoc(rust: tg.Directory, proxy: tg.Directory) {
+	return std.wrap(tg`
+args=()
+while [ "$#" -gt 0 ]; do
+	if [ "$1" = --test-runtool ] && [ "\${2:-}" = "${proxy}/bin/tgrustc" ] &&
+		[ "\${3:-}" = --test-runtool-arg ] && [ "\${4:-}" = test ]; then
+		shift 4
+		break
+	fi
+	args+=("$1")
+	shift
+done
+exec "${rust}/bin/rustdoc" "\${args[@]}" "$@"
+`);
 }
 
 /** Read the target for direct invocations of rustc, including Cargo with the proxy disabled. */
