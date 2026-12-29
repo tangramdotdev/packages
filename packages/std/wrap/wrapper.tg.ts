@@ -688,12 +688,23 @@ export async function testAuxiliaryVector() {
 	}
 
 	const toolchain = await bootstrap.sdk.env(host);
+	// A non-PIE program's entry address can be compared directly with the loader's program headers.
 	const program = tg.file`
+		#include <elf.h>
 		#include <sys/auxv.h>
-		int main(void) { return getauxval(AT_BASE) == 0; }
+		int main(void) {
+			if (!getauxval(AT_BASE)) return 1;
+			const Elf64_Phdr *headers = (const Elf64_Phdr *)getauxval(AT_PHDR);
+			unsigned long entry = getauxval(AT_ENTRY);
+			for (unsigned long i = 0; i < getauxval(AT_PHNUM); ++i) {
+				const Elf64_Phdr *p = &headers[i];
+				if (p->p_type == PT_LOAD && p->p_vaddr <= entry && entry < p->p_vaddr + p->p_memsz) return 0;
+			}
+			return 2;
+		}
 	`;
 	const executable = await std
-		.run(std.shBootstrap`gcc -xc ${program} -o ${tg.output}`)
+		.run(std.shBootstrap`gcc -no-pie -xc ${program} -o ${tg.output}`)
 		.env(toolchain)
 		.then(tg.File.expect);
 	const entry = Number((await elf.parse(executable)).header.e_entry);

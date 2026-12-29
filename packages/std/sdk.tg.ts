@@ -281,7 +281,7 @@ export namespace sdk {
 		proxyLinker?: boolean;
 		/** Use the strip proxy? Default: true. */
 		proxyStrip?: boolean;
-		/** The machine this SDK produces executables for. */
+		/** The machine this SDK produces executables for. On Linux, GCC and Clang accept a glibc version in the target, e.g. `x86_64-unknown-linux-gnu2.37`. */
 		target?: string | null;
 		/** Select a compiler or provide its directory. The default is GCC on Linux and Clang when building on or targeting macOS. */
 		toolchain?: sdk.ToolchainKind | null;
@@ -368,7 +368,7 @@ export namespace sdk {
 				host !== target &&
 				std.triple.os(target) === "linux"
 			) {
-				llvm.linuxSysrootChecksum(target);
+				llvm.linuxSysrootSource(host, target);
 			}
 		}
 
@@ -1123,6 +1123,14 @@ export namespace sdk {
 				const version = std.triple.environmentVersion(target);
 				if (std.triple.environment(target) === "gnu" && version) {
 					programs.push(testGlibcVersionParameters(version));
+					if (expected.toolchain === "llvm" && target !== expected.host) {
+						await assertClangGlibc(
+							toolchainDir,
+							target,
+							version,
+							proxiedLinker,
+						);
+					}
 				}
 				const passthrough = proxiedLinker
 					? await std.env.compose(env, { TANGRAM_LINKER_PASSTHROUGH: true })
@@ -1320,6 +1328,79 @@ function testGlibcVersionParameters(version: string): ProxyTestParameters {
 			}`),
 		title: "glibc-version",
 	};
+}
+
+/** Throw the runtime glibc version across a shared-library boundary to exercise the target's C++ runtime and unwinder. */
+async function assertClangGlibc(
+	directory: tg.Directory,
+	target: string,
+	version: string,
+	proxyLinker: boolean,
+) {
+	const source = tg.file`
+		#include <gnu/libc-version.h>
+		#include <stdexcept>
+		void report() { throw std::runtime_error(gnu_get_libc_version()); }
+	`;
+	const main = tg.file`
+		#include <cstdio>
+		#include <stdexcept>
+		void report();
+		int main() {
+			try { report(); }
+			catch (const std::runtime_error &e) { puts(e.what()); return 0; }
+			return 1;
+		}
+	`;
+	const library = await std.build`
+		mkdir ${tg.output}
+		${target}-c++ -shared -fPIC -Wl,-soname,libversion.so -xc++ ${source} -o ${tg.output}/libversion.so
+	`
+		.env(directory)
+		.then(tg.Directory.expect);
+	const metadata = await std.file.elfExecutableMetadata(
+		await library.get("libversion.so").then(tg.File.expect),
+	);
+	for (const name of ["libstdc++.so.6", "libgcc_s.so.1", "libc.so.6"]) {
+		tg.assert(
+			metadata.needed?.includes(name),
+			`expected ${name} for ${target}`,
+		);
+	}
+	const program = await std.build`
+		${target}-c++ -xc++ ${main} -L${library} -lversion -o ${tg.output}
+	`
+		.env(directory)
+		.then(tg.File.expect);
+	const lib = await directory.get(`${target}/lib`).then(tg.Directory.expect);
+	const loader = await lib
+		.get(libc.interpreterName(target))
+		.then(tg.File.expect);
+	const manifest = await std.wrap.Manifest.read(program);
+	if (proxyLinker) {
+		tg.assert(manifest?.interpreter?.kind === "ld-linux");
+		tg.assert(
+			manifest.interpreter.path.components[0]?.value === loader.id,
+			`expected the ${target} loader`,
+		);
+	} else {
+		tg.assert(manifest === undefined);
+	}
+	if (
+		std.triple.archAndOs(target) === std.triple.archAndOs(std.triple.host())
+	) {
+		const command = proxyLinker
+			? program
+			: tg`${loader} --inhibit-cache --library-path ${lib}:${library} ${program}`;
+		const result = await std
+			.run(std.shBootstrap`${command} > ${tg.output}`)
+			.then(tg.File.expect);
+		const actual = (await result.text).trim();
+		tg.assert(
+			actual === version,
+			`expected glibc ${version} at runtime, got ${actual}`,
+		);
+	}
 }
 
 const testCxxParameters: ProxyTestParameters = {
@@ -1824,6 +1905,7 @@ function sdkTestArgs(host: string): Array<sdk.ArgObject> {
 	const hostGnu = sdk.canonicalTriple(host);
 	const hostMusl = std.triple.create(hostGnu, { environment: "musl" });
 	const olderGnu = std.triple.create(hostGnu, { environmentVersion: "2.37" });
+	const olderCrossGnu = std.triple.create(olderGnu, { arch: crossArch });
 	const crossGnu = std.triple.create(hostGnu, { arch: crossArch });
 	const crossMusl = std.triple.create(crossGnu, { environment: "musl" });
 
@@ -1833,7 +1915,7 @@ function sdkTestArgs(host: string): Array<sdk.ArgObject> {
 		{ host: hostMusl },
 		{ host: olderGnu },
 		{ host: hostGnu, target: olderGnu },
-		{ host: hostGnu, target: std.triple.create(olderGnu, { arch: crossArch }) },
+		{ host: hostGnu, target: olderCrossGnu },
 		{ host: hostGnu, target: hostMusl },
 		{ host: hostMusl, target: hostGnu },
 		{ host: hostGnu, target: crossGnu },
@@ -1842,6 +1924,8 @@ function sdkTestArgs(host: string): Array<sdk.ArgObject> {
 		{ host: hostMusl, target: crossGnu },
 		{ toolchain: "llvm" },
 		{ host: hostMusl, toolchain: "llvm" },
+		{ host: hostGnu, target: olderGnu, toolchain: "llvm" },
+		{ host: hostGnu, target: olderCrossGnu, toolchain: "llvm" },
 		{ host: hostGnu, target: crossGnu, toolchain: "llvm" },
 		{ host: hostGnu, target: crossMusl, toolchain: "llvm" },
 		{ host: hostMusl, target: crossGnu, toolchain: "llvm" },
@@ -1864,10 +1948,10 @@ function sdkTestArgs(host: string): Array<sdk.ArgObject> {
 
 /** Validate the matrix on every supported host without building the toolchains. */
 export async function testSdkArgs() {
-	// The prebuilt cross sysroots have no versioned glibc targets. A supplied toolchain can provide its own.
+	// A supplied toolchain can provide a glibc version unavailable to the built-in toolchain.
 	const versioned = {
 		host: "aarch64-linux",
-		target: "x86_64-unknown-linux-gnu2.37",
+		target: "x86_64-unknown-linux-gnu2.34",
 	};
 	let message;
 	try {
@@ -1932,7 +2016,7 @@ export async function testSdkArgs() {
 			native.some((arg) => std.triple.environmentVersion(arg.host) === "2.37"),
 			`missing glibc 2.37 for ${host}`,
 		);
-		tg.assert(cross.length === 20, `incomplete cross SDK matrix for ${host}`);
+		tg.assert(cross.length === 22, `incomplete cross SDK matrix for ${host}`);
 	}
 	return true;
 }

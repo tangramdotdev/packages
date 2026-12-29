@@ -10,6 +10,7 @@ import * as workspace from "../wrap/workspace.tg.ts";
 import git from "./llvm/git.tg.ts";
 import * as libc from "./libc.tg.ts";
 import { constructSysroot } from "./libc.tg.ts";
+import { AllGlibcVersions } from "./libc/glibc.tg.ts";
 import cmakeCacheDir from "./llvm/cmake" with { type: "directory" };
 
 export * as git from "./llvm/git.tg.ts";
@@ -99,7 +100,7 @@ export async function toolchain(...args: tg.Args<LLVMArg>) {
 		} else if (targetOs === "linux") {
 			const toolchain = bootstrap.toolchain(host);
 			const lld = buildLld({ host });
-			const sysroot = getLinuxSysroot(target);
+			const sysroot = getLinuxSysroot(target, host);
 			const tools = ["ar", "ld", "ld.lld", "nm", "ranlib", "strip"];
 			const aliases = Object.fromEntries(
 				tools.map((name) => [
@@ -373,7 +374,7 @@ async function addCrossTarget(
 
 	// Remove the unprefixed compilers so a cross SDK cannot shadow a native SDK's cc and c++.
 	return await tg.directory(toolchainDir, {
-		[target]: getLinuxSysroot(target),
+		[target]: getLinuxSysroot(target, host),
 		...linuxCrossDrivers(host, target),
 		"bin/cc": null,
 		"bin/c++": null,
@@ -655,10 +656,11 @@ export async function wrapArgs(arg: WrapArgsArg) {
 		// A wrapped shim has no siblings, so let it find its own driver and sysroot before other SDKs on PATH.
 		env = { PATH: tg.Mutation.prefix(tg`${toolchainDir}/bin`, ":") };
 		if (host === target) {
-			// Let clang++ link libc++ and keep the link-only unwinder flag out of compile-only diagnostics.
-			const config = tg.file("-unwindlib=libunwind\n");
-			clangArgs = ["-rtlib=compiler-rt", tg`--sysroot=${toolchainDir}`];
-			clangxxArgs = [...clangArgs, "--stdlib=libc++", tg`--config=${config}`];
+			// Keep link-only runtime flags out of compile-only diagnostics, just as in the cross drivers.
+			const runtime = tg.file("-rtlib=compiler-rt\n");
+			const unwinder = tg.file("-unwindlib=libunwind\n");
+			clangArgs = [tg`--sysroot=${toolchainDir}`, tg`--config=${runtime}`];
+			clangxxArgs = [...clangArgs, "--stdlib=libc++", tg`--config=${unwinder}`];
 		}
 	} else if (std.triple.os(host) === "darwin") {
 		env = {
@@ -695,12 +697,46 @@ export function linuxSysrootChecksum(target: string): tg.Checksum {
 	return checksum;
 }
 
-export async function getLinuxSysroot(target: string): Promise<tg.Directory> {
+/** Resolve the target before starting a compiler build. Only Linux hosts can build GNU sysroots. */
+export function linuxSysrootSource(host: string, target: string) {
+	const { arch, os, environment, environmentVersion } =
+		std.triple.components(target);
+	if (
+		std.triple.os(host) === "linux" &&
+		os === "linux" &&
+		(arch === "aarch64" || arch === "x86_64") &&
+		environment === "gnu" &&
+		environmentVersion
+	) {
+		tg.assert(
+			AllGlibcVersions.includes(environmentVersion),
+			`Unsupported glibc version ${environmentVersion} for the LLVM target ${target}.`,
+		);
+		return "gnu";
+	}
+	return linuxSysrootChecksum(target);
+}
+
+export async function getLinuxSysroot(
+	target: string,
+	host = std.triple.host(),
+): Promise<tg.Directory> {
+	const source = linuxSysrootSource(host, target);
+	if (source === "gnu") {
+		// Match the prebuilt layout. GCC installs its startup objects and libgcc outside the target directory.
+		const gcc = await tg
+			.build(gnu.toolchain, { host, target })
+			.named("gnu toolchain");
+		return tg.directory({
+			include: gcc.get(`${target}/include`),
+			lib: gcc.get(`${target}/lib`),
+			"lib/gcc": gcc.get("lib/gcc"),
+		});
+	}
 	const url = `https://github.com/tangramdotdev/bootstrap/releases/download/v2024.10.03/${target}-sysroot.tar.zst`;
-	const checksum = linuxSysrootChecksum(target);
 	// Use the builtin extractor to reject case-conflicting headers on case-insensitive filesystems.
 	return await tg
-		.download(url, checksum, { mode: "extract" })
+		.download(url, source, { mode: "extract" })
 		.then(tg.Directory.expect);
 }
 
