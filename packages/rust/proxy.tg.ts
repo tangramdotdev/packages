@@ -509,6 +509,47 @@ export async function testProxyCompiles() {
 	);
 }
 
+/** Only installed compiler outputs can make metadata available to Cargo. */
+export async function testProxyMetadata() {
+	const rustc = std.wrap(tg`
+		status=0
+		while [ "$#" -gt 0 ]; do
+			case "$1" in
+				--out-dir) shift; out=$1 ;;
+				--fail) status=17 ;;
+			esac
+			shift
+		done
+		printf 'provisional' > "$out/libprobe.rmeta"
+		printf '{"$message_type":"artifact","artifact":"%s/libprobe.rmeta","emit":"metadata"}\\n' "$out" >&2
+		echo "compiler diagnostic" >&2
+		printf 'final' > "$out/libprobe.rmeta"
+		exit "$status"
+	`);
+	const toolchain = tg.directory({ "bin/rustc": rustc });
+	await std.build`
+		compile() {
+			tgrustc rustc --crate-name probe --crate-type lib --emit=metadata,link --out-dir "$@" -
+		}
+		for dir in "$PWD/first" "$PWD/second"; do
+			compile "$dir" 2> "$dir.log" || { cat "$dir.log" >&2; exit 1; }
+			test "$(cat "$dir/libprobe.rmeta")" = final
+			test "$(grep -c '"emit":"metadata"' "$dir.log")" = 1
+			grep -F '"artifact":"'"$dir"'/libprobe.rmeta"' "$dir.log"
+			grep -F 'compiler diagnostic' "$dir.log"
+			grep -F 'proxy_complete crate_name=probe' "$dir.log"
+		done
+		grep -F 'cached=true' second.log
+		status=0
+		compile "$PWD/failed" --fail 2> failed.log || status=$?
+		test "$status" = 17
+		grep -F 'compiler diagnostic' failed.log
+		if grep -F '"emit":"metadata"' failed.log; then exit 1; fi
+		test ! -e failed/libprobe.rmeta
+		touch "${tg.output}"
+	`.env(proxy(), { TGRUSTC_SANDBOX_TOOLCHAIN: toolchain });
+}
+
 /** Legacy fixture: links against a custom pkgconfig-provided dylib. */
 export async function testPkgconfig() {
 	const host = std.triple.host();
@@ -1988,6 +2029,7 @@ export async function test() {
 		testIndirectWorkspaceDependency(),
 		testCcRs(),
 		testProxyCompiles(),
+		testProxyMetadata(),
 		testPkgconfig(),
 		testOpenSSL(),
 		testBindgen(),

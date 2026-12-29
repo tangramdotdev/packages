@@ -1,32 +1,23 @@
-use crate::{checkout, early};
-use std::{
-	collections::BTreeSet,
-	ffi::OsString,
-	fs::{self, File},
-	io::{BufRead as _, BufReader, Write as _},
-	os::{
-		fd::AsFd as _,
-		unix::{
+use {
+	crate::checkout,
+	std::{
+		ffi::OsString,
+		fs::{self, File},
+		os::unix::{
 			ffi::{OsStrExt as _, OsStringExt as _},
 			process::ExitStatusExt as _,
 		},
+		path::{Path, PathBuf},
+		process::Command,
 	},
-	path::{Path, PathBuf},
-	process::{Command, Stdio},
+	tangram_client::prelude::*,
 };
-use tangram_client::prelude::*;
 
 #[cfg(test)]
 mod tests;
 
 // The name of the file in the output of a sandboxed process that holds the path at which the process saw the store.
 const STORE: &str = "store";
-
-// The source of a crate, at its path in the store.
-struct Source {
-	artifact: Option<tg::Artifact>,
-	path: PathBuf,
-}
 
 pub fn run() -> tg::Result<()> {
 	let output =
@@ -42,15 +33,8 @@ pub fn run() -> tg::Result<()> {
 
 	let stdout_file = File::create(log.join("stdout"))
 		.map_err(|error| tg::error!("failed to create stdout log: {error}"))?;
-	let mut stderr_file = File::create(log.join("stderr"))
+	let stderr_file = File::create(log.join("stderr"))
 		.map_err(|error| tg::error!("failed to create stderr log: {error}"))?;
-
-	// Keep the process's own stdout, on which the driver reports the metadata while rustc runs.
-	let report = std::io::stdout()
-		.as_fd()
-		.try_clone_to_owned()
-		.map(File::from)
-		.ok();
 
 	rustix::stdio::dup2_stdout(&stdout_file)
 		.map_err(|error| tg::error!("failed to redirect stdout: {error}"))?;
@@ -63,83 +47,27 @@ pub fn run() -> tg::Result<()> {
 		.ok_or_else(|| tg::error!("driver: expected rustc path as first argument"))?;
 	let rest: Vec<String> = argv.collect();
 
-	// Find the source of the crate.
-	let mut source = checkout::executable_store().ok().and_then(|store| {
-		let id = dependency_source(&rest, &store)?;
-		let path = store.join(id.to_string());
-		Some(Source {
-			artifact: None,
-			path,
-		})
-	});
-	let mut attached = BTreeSet::new();
-
-	// Create the runtime on which the driver calls the server.
-	let runtime = crate::runtime()?;
-
+	// Capture the compiler's output in the process outcome.
 	let remap = format!("{}=/build", build.display());
 	let mut command = Command::new(&rustc);
 	if let Some(cwd) = std::env::var_os("TGRUSTC_DRIVER_CWD") {
 		command.current_dir(cwd).env_remove("TGRUSTC_DRIVER_CWD");
 	}
-	let mut child = command
+	let status = command
 		.args(&rest)
 		.arg("--out-dir")
 		.arg(&build)
 		.arg("--remap-path-prefix")
 		.arg(&remap)
-		.stderr(Stdio::piped())
-		.spawn()
-		.map_err(|error| tg::error!("failed to spawn rustc {rustc}: {error}"))?;
+		.status()
+		.map_err(|error| tg::error!(!error, "failed to run rustc {rustc}"))?;
 
-	// Copy rustc's stderr to the log, and report the metadata when rustc reports that it wrote it.
-	let pipe = child.stderr.take().unwrap();
-	let mut reader = BufReader::new(pipe);
-	let mut line = Vec::new();
-	let mut report = report;
-	loop {
-		line.clear();
-		let read = reader
-			.read_until(b'\n', &mut line)
-			.map_err(|error| tg::error!(!error, "failed to read the output of rustc"))?;
-		if read == 0 {
-			break;
-		}
-		stderr_file
-			.write_all(&line)
-			.map_err(|error| tg::error!(!error, "failed to write the stderr log"))?;
-		if let Some((path, "metadata")) = early::notification(&line) {
-			let Some(mut file) = report.take() else {
-				continue;
-			};
-
-			// Name the source as a dependency of the metadata and report that file, or report nothing if either fails.
-			let artifact = match &mut source {
-				Some(source) => {
-					let result = source.attach(&runtime, &path);
-					if result.is_ok() {
-						attached.insert(path.clone());
-					}
-					result.map(Some)
-				},
-				None => Ok(None),
-			};
-			if let Ok(artifact) = artifact {
-				let _ = report_metadata(&runtime, &mut file, &path, artifact);
-			}
-		}
-	}
-	let status = child
-		.wait()
-		.map_err(|error| tg::error!("failed to wait for rustc {rustc}: {error}"))?;
-
-	// Without this rewrite the leading depfile target embeds the sandbox pid
-	// and the output artifact id varies across runs.
+	// Remove the sandbox process ID from the depfile targets.
 	rewrite_depfiles(&build)?;
 
-	// Name the source as a dependency of the libraries and of the unreported metadata.
-	if let Some(source) = &mut source {
-		source.attach_all(&runtime, &build, &attached);
+	// Name the source as a dependency of the completed libraries and metadata.
+	if status.success() {
+		attach_sources(&build, &rest);
 	}
 
 	let code = status
@@ -170,55 +98,38 @@ pub(crate) fn is_library_output(name: &str) -> bool {
 		.is_some_and(|extension| extension == "rmeta" || extension == "rlib")
 }
 
-impl Source {
-	// Replace the file at a path with the same file that names the source as its dependency.
-	fn attach(
-		&mut self,
-		runtime: &tokio::runtime::Runtime,
-		path: &Path,
-	) -> tg::Result<tg::artifact::Id> {
-		tg::init()?;
-		runtime.block_on(async {
-			let source = self.artifact().await?;
-			attach_source(path, &source).await
-		})
+// Keep the original compiler outputs if the source or the replacement files are unavailable.
+fn attach_sources(build: &Path, args: &[String]) {
+	let Ok(store) = checkout::executable_store() else {
+		return;
+	};
+	let Some(id) = dependency_source(args, &store) else {
+		return;
+	};
+	let Ok(entries) = fs::read_dir(build) else {
+		return;
+	};
+	let paths = entries
+		.flatten()
+		.filter(|entry| entry.file_name().to_str().is_some_and(is_library_output))
+		.map(|entry| entry.path())
+		.collect::<Vec<_>>();
+	if paths.is_empty() || tg::init().is_err() {
+		return;
 	}
-
-	// Replace each library and metadata in the build directory that does not name the source yet, leaving a file as it is if the replacement fails.
-	fn attach_all(
-		&mut self,
-		runtime: &tokio::runtime::Runtime,
-		build: &Path,
-		attached: &BTreeSet<PathBuf>,
-	) {
-		let Ok(entries) = fs::read_dir(build) else {
-			return;
-		};
-		for entry in entries.flatten() {
-			let path = entry.path();
-			let library = path
-				.file_name()
-				.and_then(|name| name.to_str())
-				.is_some_and(is_library_output);
-			if library && !attached.contains(&path) {
-				self.attach(runtime, &path).ok();
-			}
-		}
-	}
-
-	// Check in the source from its path in the store once.
-	async fn artifact(&mut self) -> tg::Result<tg::Artifact> {
-		if let Some(artifact) = &self.artifact {
-			return Ok(artifact.clone());
-		}
-		let artifact = crate::outer::checkin(&self.path).await?;
-		self.artifact = Some(artifact.clone());
-		Ok(artifact)
+	let Ok(runtime) = crate::runtime() else {
+		return;
+	};
+	let Ok(source) = runtime.block_on(crate::outer::checkin(&store.join(id.to_string()))) else {
+		return;
+	};
+	for path in paths {
+		let _ = runtime.block_on(attach_source(&path, &source));
 	}
 }
 
-// Replace the file at a path, through the server, with the same file that names the source as its dependency.
-async fn attach_source(path: &Path, source: &tg::Artifact) -> tg::Result<tg::artifact::Id> {
+// Replace the file with a copy that names the source as its dependency.
+async fn attach_source(path: &Path, source: &tg::Artifact) -> tg::Result<()> {
 	// Check in the file.
 	let file = crate::outer::checkin(path)
 		.await?
@@ -238,7 +149,7 @@ async fn attach_source(path: &Path, source: &tg::Artifact) -> tg::Result<tg::art
 		.build()?;
 	file.store().await?;
 
-	// Rustc can still read the metadata while it builds the library. Replace the file atomically so the path never disappears.
+	// Keep the original file in place until the checkout succeeds.
 	let temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())
 		.map_err(|error| tg::error!(!error, "failed to create a temporary file"))?
 		.into_temp_path();
@@ -256,35 +167,6 @@ async fn attach_source(path: &Path, source: &tg::Artifact) -> tg::Result<tg::art
 		.persist(path)
 		.map_err(|error| tg::error!(!error, "failed to replace the compiler output"))?;
 
-	Ok(artifact.id())
-}
-
-// Report the metadata that rustc wrote, checking it in unless the source provided the artifact.
-fn report_metadata(
-	runtime: &tokio::runtime::Runtime,
-	output: &mut File,
-	path: &Path,
-	artifact: Option<tg::artifact::Id>,
-) -> tg::Result<()> {
-	let name = path
-		.file_name()
-		.and_then(|name| name.to_str())
-		.ok_or_else(|| tg::error!("expected the metadata to have a name"))?
-		.to_owned();
-	let artifact = if let Some(artifact) = artifact {
-		artifact
-	} else {
-		tg::init()?;
-		runtime.block_on(crate::outer::checkin_path(path))?.artifact
-	};
-	let report = early::Report { artifact, name };
-	let line = report
-		.line()
-		.ok_or_else(|| tg::error!("failed to format the report"))?;
-	output
-		.write_all(line.as_bytes())
-		.and_then(|()| output.flush())
-		.map_err(|error| tg::error!(!error, "failed to write the report"))?;
 	Ok(())
 }
 

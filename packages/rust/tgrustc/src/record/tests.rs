@@ -19,15 +19,16 @@ fn an_unchanged_file_has_its_recorded_artifact() {
 }
 
 #[test]
-fn a_record_preserves_the_path_from_the_compilation_output() {
+fn a_metadata_record_preserves_the_path_from_the_compilation_process() {
 	let temp = tempfile::tempdir().unwrap();
-	let path = temp.path().join("libfoo-abc.rlib");
-	fs::write(&path, "contents").unwrap();
+	let path = temp.path().join("libfoo-abc.rmeta");
+	fs::write(&path, "metadata").unwrap();
 	let ancestors = vec![
+		tg::process::Id::new().into(),
 		tg::directory::Id::new(b"output").into(),
 		tg::directory::Id::new(b"build").into(),
 	];
-	let id = tg::file::Id::new(b"library");
+	let id = tg::file::Id::new(b"metadata");
 	let artifact = tg::Artifact::with_id_and_ancestors(id.into(), &ancestors);
 	write(&path, &artifact).unwrap();
 	let recorded = read(&path).unwrap();
