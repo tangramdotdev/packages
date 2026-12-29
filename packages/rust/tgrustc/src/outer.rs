@@ -90,12 +90,12 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	}
 
 	let spawn_args = build_spawn_args(
-		&args.passthrough,
+		&args,
 		&toolchain_artifact,
 		&source,
 		&cwd,
+		&host_dirs.directories,
 		crate::host_cargo(),
-		args.links(),
 	)
 	.await?;
 
@@ -316,7 +316,7 @@ pub(crate) async fn driver() -> tg::Result<tg::command::Executable> {
 	Ok(executable)
 }
 
-// Get the host directories of the artifacts that the sandbox reads its source and the build script's output from, so that the depfiles name them by their host paths.
+// Match the sandbox inputs to their host paths for rustc's path remapping and Cargo's depfiles.
 fn host_dirs(
 	env: &tg::value::Map,
 	source: &source::Source,
@@ -863,19 +863,20 @@ fn rewrite_relative_out_dir(env: &mut tg::value::Map, host: &str, sandbox: &str)
 }
 
 async fn build_spawn_args(
-	passthrough: &[String],
+	args: &Args,
 	toolchain_artifact: &tg::Artifact,
 	source: &source::Source,
 	cwd: &Path,
+	directories: &[(String, PathBuf)],
 	host_cargo: bool,
-	links: bool,
 ) -> tg::Result<tg::value::Array> {
 	let rustc_template = tg::Template::builder()
 		.artifact(toolchain_artifact.clone())
 		.string("/bin/rustc")
 		.build();
 	// Remove the incremental compilation directory, which is a host path that the sandbox cannot create and that would vary the key with the target directory.
-	let passthrough = args::without_incremental(passthrough);
+	let passthrough = args::without_incremental(&args.passthrough);
+	let links = args.links();
 	// Rewrite the arguments concurrently, keeping their order.
 	let mut futures = Vec::with_capacity(passthrough.len());
 	let mut iter = passthrough.iter();
@@ -900,6 +901,17 @@ async fn build_spawn_args(
 		}
 		if let Some(value) = arg.strip_prefix("-L") {
 			futures.push(search_path_args(value, links).boxed_local());
+			continue;
+		}
+		if arg == "--remap-path-prefix" || arg.starts_with("--remap-path-prefix=") {
+			let value = match arg.strip_prefix("--remap-path-prefix=") {
+				Some(value) => value,
+				None => iter
+					.next()
+					.ok_or_else(|| tg::error!("expected a path prefix mapping"))?,
+			};
+			let out_dir = args.out_dir.as_deref().map(Path::new);
+			futures.push(remap_path_args(value, directories, out_dir).boxed_local());
 			continue;
 		}
 		if arg == "--sysroot" || arg.starts_with("--sysroot=") {
@@ -955,6 +967,55 @@ async fn build_spawn_args(
 	spawn_args.extend(values.into_iter().flatten());
 
 	Ok(spawn_args)
+}
+
+// Apply Cargo's path prefixes to the individual inputs that rustc sees in the sandbox.
+async fn remap_path_args(
+	value: &str,
+	directories: &[(String, PathBuf)],
+	out_dir: Option<&Path>,
+) -> tg::Result<Vec<tg::Value>> {
+	let mut mappings = Vec::new();
+	if let Some((from, to)) = value.rsplit_once('=')
+		&& Path::new(from).is_absolute()
+	{
+		let from = Path::new(from);
+		// The last matching rule wins. Put the more specific sandbox paths last.
+		for (sandbox, host) in directories.iter().rev() {
+			let (prefix, destination) = if let Ok(relative) = host.strip_prefix(from) {
+				// Cargo passes workspace sources to rustc as relative paths without a leading dot.
+				let destination = if to == "." {
+					relative.to_owned()
+				} else if relative.as_os_str().is_empty() {
+					PathBuf::from(to)
+				} else {
+					Path::new(to).join(relative)
+				};
+				(PathBuf::from(sandbox), destination)
+			} else if let Ok(suffix) = from.strip_prefix(host) {
+				(Path::new(sandbox).join(suffix), PathBuf::from(to))
+			} else {
+				continue;
+			};
+			let prefix = prefix.to_string_lossy();
+			let (id, subpath) = prefix.split_at(prefix.find('/').unwrap_or(prefix.len()));
+			let mapping = tg::Template::builder()
+				.string("--remap-path-prefix=")
+				.artifact(tg::Artifact::with_id(id.parse()?))
+				.string(format!("{subpath}={}", destination.display()))
+				.build();
+			mappings.push(mapping.into());
+		}
+		// The driver remaps its own output directory. Only generated inputs need Cargo's build directory mapping.
+		if !mappings.is_empty()
+			|| (to == "/cargo/build-dir" && out_dir.is_some_and(|path| path.starts_with(from)))
+		{
+			return Ok(mappings);
+		}
+	}
+	let arg = format!("--remap-path-prefix={value}");
+	let template = proxy::template_from_string(&arg, template_from_path).await?;
+	Ok(vec![template.into()])
 }
 
 // Let the SDK select the linker when Cargo passes a host linker to a sandboxed compilation.

@@ -49,6 +49,7 @@ export {
 	testStableLinkerPassthrough,
 	testStableRunner,
 	testSysLinkCache,
+	testTrimPaths,
 	testVendoredPubUse,
 	testVendoredTransitiveDeps,
 	testXzNative,

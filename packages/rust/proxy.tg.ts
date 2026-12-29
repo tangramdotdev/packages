@@ -1139,6 +1139,50 @@ export async function testCacheHitUnchangedWorkspaceCrates() {
 	tg.assert((await out.text).trim() === "Hello from a workspace!");
 }
 
+/** Cargo trims source and generated paths without making unchanged crates depend on the sandbox or the entire workspace. */
+export async function testTrimPaths() {
+	const fixture = await tests.get("hello-workspace").then(tg.Directory.expect);
+	const source = await tg.directory(fixture, {
+		".cargo/config.toml": tg.file`
+			[profile.release]
+			trim-paths = "object"
+		`,
+		"packages/greeting/build.rs": tg.file`
+			fn main() {
+				let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+				std::fs::write(out.join("generated.rs"), "pub const GENERATED: &str = file!();").unwrap();
+			}
+		`,
+		"packages/greeting/src/lib.rs": tg.file`
+			pub const SOURCE: &str = file!();
+			include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+		`,
+		"packages/cli/src/main.rs": tg.file`
+			fn main() {
+				println!("{}", file!());
+				println!("{}", greeting::SOURCE);
+				println!("{}", greeting::GENERATED);
+			}
+		`,
+	});
+	const { secondResult } = await assertCacheHit({
+		source,
+		modifyPath: "packages/cli/src/main.rs",
+		expectations: { bytes: true, greeting: true, cli: false },
+	});
+	const output = await $`cli > ${tg.output}`
+		.env(secondResult)
+		.then(tg.File.expect);
+	const [main, lib, generated] = (await output.text).trim().split("\n");
+	tg.assert(main === "packages/cli/src/main.rs", `unexpected path: ${main}`);
+	tg.assert(lib === "packages/greeting/src/lib.rs", `unexpected path: ${lib}`);
+	tg.assert(
+		generated?.startsWith("/cargo/build-dir/") &&
+			generated.endsWith("/generated.rs"),
+		`unexpected generated path: ${generated}`,
+	);
+}
+
 export async function testMultiVersionCacheHit() {
 	const source = await tests.get("multi-version").then(tg.Directory.expect);
 	const { second } = await assertCacheHit({
@@ -1973,6 +2017,7 @@ export async function test() {
 		testCacheHitVendoredDeps(),
 		testCacheHitSharedDepsAcrossProjects(),
 		testCacheHitUnchangedWorkspaceCrates(),
+		testTrimPaths(),
 		testSourceFileVariable(),
 		testMultiVersionCacheHit(),
 		testCacheHitWithDepVars(),
