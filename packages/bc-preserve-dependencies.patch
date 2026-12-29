@@ -1,0 +1,13 @@
+Use the build environment's cp to preserve wrapper dependency attributes.
+Create the temporary file under the script's existing noclobber setting.
+
+--- a/scripts/safe-install.sh
++++ b/scripts/safe-install.sh
+@@ -54,5 +54,6 @@
+ ln -s "$src" "$tmp"
+ else
+-cat < "$src" > "$tmp"
++: > "$tmp"
++cp "$src" "$tmp"
+ chmod "$mode" "$tmp"
+ fi
