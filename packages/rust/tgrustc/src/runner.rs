@@ -2,7 +2,7 @@ use {
 	crate::{checkout, driver, outer, source},
 	futures::future,
 	std::{
-		collections::BTreeMap,
+		collections::{BTreeMap, BTreeSet},
 		fs::{self, File},
 		os::unix::process::CommandExt as _,
 		path::{Path, PathBuf},
@@ -282,10 +282,32 @@ async fn build_env(
 
 // Add the inputs that a test finds through the paths that Cargo and rustc gave it.
 async fn add_test_env(env: &mut tg::value::Map, path: &Path) -> tg::Result<()> {
-	// Include the current executables even when Cargo reused the integration test binary.
+	// Cargo sets CARGO_BIN_EXE_* even for a binary that its required features disabled.
 	for (name, path) in std::env::vars().filter(|(name, _)| outer::is_test_executable(name)) {
+		if !test_input_exists(Path::new(&path)).await? {
+			continue;
+		}
 		let executable = outer::template_from_path(&path).await?;
 		env.insert(format!("TGRUSTC_{name}"), executable.into());
+	}
+
+	// Cargo passes a build script's rustc-env values to tests without setting OUT_DIR itself.
+	let mut directories = BTreeSet::new();
+	for (name, value) in env.iter() {
+		let tg::Value::String(value) = value else {
+			continue;
+		};
+		if !outer::is_test_executable(name) && name != "LD_LIBRARY_PATH" {
+			directories.extend(value.split(':').filter_map(output_directory));
+		}
+	}
+	for directory in directories {
+		if !test_input_exists(&directory).await? {
+			continue;
+		}
+		let artifact = outer::checkin(&directory).await?;
+		let template = tg::Template::builder().artifact(artifact).build();
+		outer::rewrite_directory(env, &directory.to_string_lossy(), &template);
 	}
 
 	// Include the artifacts whose paths rustc compiled into the test, such as an `OUT_DIR`.
@@ -305,6 +327,26 @@ async fn add_test_env(env: &mut tg::value::Map, path: &Path) -> tg::Result<()> {
 	}
 
 	Ok(())
+}
+
+// Only a missing input may be omitted from the cache key.
+async fn test_input_exists(path: &Path) -> tg::Result<bool> {
+	tokio::fs::try_exists(path).await.map_err(
+		|source| tg::error!(!source, path = %path.display(), "failed to inspect the test input"),
+	)
+}
+
+// Find the Cargo output directory containing a generated file, including with a separate build directory.
+fn output_directory(value: &str) -> Option<PathBuf> {
+	let path = Path::new(value);
+	if !path.is_absolute() {
+		return None;
+	}
+	let directory = path.ancestors().find(|directory| {
+		directory.ends_with("out") && checkout::profile_directory(directory).is_some()
+	})?;
+
+	Some(directory.to_owned())
 }
 
 // Get the artifacts whose paths an executable contains, ignoring a path that does not exist.
@@ -467,22 +509,29 @@ pub fn run_driver() -> tg::Result<()> {
 }
 
 fn run_test(mut command: Command, output: &Path) -> tg::Result<()> {
-	// Recreate the paths that Cargo passed to `env!` when it compiled the test. The sandbox has a private /tmp.
-	if let Some(directory) = std::env::var_os("TGRUSTC_RUNNER_TMPDIR") {
+	// Recreate Cargo's paths in the private /tmp on Linux. An explicit runner on macOS already sees those paths.
+	if cfg!(target_os = "linux")
+		&& let Some(directory) = std::env::var_os("TGRUSTC_RUNNER_TMPDIR")
+	{
 		fs::create_dir_all(directory).map_err(|error| {
 			tg::error!(!error, "failed to create the test's temporary directory")
 		})?;
 	}
 	for (name, path) in std::env::vars().filter(|(name, _)| outer::is_test_executable(name)) {
 		let key = format!("TGRUSTC_{name}");
-		let executable = std::env::var_os(&key).ok_or_else(|| tg::error!("expected {key}"))?;
+		command.env_remove(&key);
+		if !cfg!(target_os = "linux") {
+			continue;
+		}
+		let Some(executable) = std::env::var_os(&key) else {
+			continue;
+		};
 		let parent = Path::new(&path)
 			.parent()
 			.ok_or_else(|| tg::error!("expected the executable to have a parent"))?;
 		fs::create_dir_all(parent)
 			.and_then(|()| std::os::unix::fs::symlink(executable, &path))
 			.map_err(|error| tg::error!(!error, "failed to link the test executable"))?;
-		command.env_remove(key);
 	}
 	command
 		.env_remove("TGRUSTC_RUNNER_REFERENCES")

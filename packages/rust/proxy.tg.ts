@@ -1254,8 +1254,21 @@ export async function testRunnerTests() {
 		"Cargo.toml": '[workspace]\nmembers = ["app"]\nresolver = "2"\n',
 		"Cargo.lock":
 			'version = 4\n[[package]]\nname = "test-app"\nversion = "0.1.0"\n',
-		"app/Cargo.toml":
-			'[package]\nname = "test-app"\nversion = "0.1.0"\nedition = "2024"\n',
+		"app/Cargo.toml": tg.file`
+			[package]
+			name = "test-app"
+			version = "0.1.0"
+			edition = "2024"
+
+			[features]
+			extra = []
+
+			[[bin]]
+			name = "extra"
+			path = "src/extra.rs"
+			required-features = ["extra"]
+		`,
+		"app/src/extra.rs": "fn main() {}",
 		"app/fixture": "first",
 		"app/src/main.rs": tg.file`
 			fn main() { print!("program"); }
@@ -1271,6 +1284,9 @@ export async function testRunnerTests() {
 		"app/tests/integration.rs": tg.file`
 			#[test]
 			fn integration() {
+				let extra = std::env::var("CARGO_BIN_EXE_extra").unwrap();
+				assert_eq!(extra, env!("CARGO_BIN_EXE_extra"));
+				assert!(!std::path::Path::new(&extra).exists());
 				let output = std::process::Command::new(env!("CARGO_BIN_EXE_test-app")).current_dir("/").output().unwrap();
 				assert!(output.status.success());
 				assert_eq!(output.stdout, b"program");
@@ -1344,6 +1360,7 @@ runner = "windows"
 				let dir = std::env::var("OUT_DIR").unwrap();
 				std::fs::write(format!("{dir}/generated"), "generated").unwrap();
 				std::fs::write(format!("{dir}/libplugin.so"), "").unwrap();
+				println!("cargo::rustc-env=GENERATED_PATH={dir}/generated");
 				println!("cargo::rustc-link-search=native={dir}");
 			}
 		`,
@@ -1358,7 +1375,8 @@ runner = "windows"
 		"tests/integration.rs": tg.file`
 			#[test]
 			fn integration() {
-				for path in [test_app::GENERATED, concat!(env!("OUT_DIR"), "/generated")] {
+				let generated = std::env::var("GENERATED_PATH").unwrap();
+				for path in [test_app::GENERATED, concat!(env!("OUT_DIR"), "/generated"), &generated] {
 					assert_eq!(std::fs::read_to_string(path).unwrap(), "generated");
 				}
 				std::fs::write(concat!(env!("CARGO_TARGET_TMPDIR"), "/result"), "").unwrap();
@@ -1451,6 +1469,23 @@ export async function testRunnerConfigured() {
 	const result = await buildWithStats({ source, subcommand: "test" });
 	const log = await result.get("cargo-stderr.log").then(tg.File.expect);
 	tg.assert(!(await log.text).includes("test_complete"));
+}
+
+/** Changing only a generated file invalidates a test that reads its path at runtime. */
+export async function testRunnerGeneratedFile() {
+	const binary = std.wrap(`cat "$GENERATED_PATH"`);
+	return std.build`
+		export CARGO_MANIFEST_DIR="${tg.directory({ fixture: "input" })}"
+		dir="$PWD/custom build/debug/build/app/0123/out"
+		mkdir -p "$dir"
+		export GENERATED_PATH="$dir/generated"
+		for value in first second; do
+			printf %s "$value" > "$GENERATED_PATH"
+			result=$("${proxy()}/bin/tgrustc" test "${binary}")
+			test "$result" = "$value"
+		done
+		touch "${tg.output}"
+	`.then(tg.File.expect);
 }
 
 /** The runner replays both streams and the original exit code for a cached test failure. */
@@ -1883,6 +1918,7 @@ export async function test() {
 		testRunnerBuildScript(),
 		testRunnerConfigured(),
 		testRunnerFailure(),
+		testRunnerGeneratedFile(),
 		linux ? testRunnerTestPaths() : null,
 		testRunnerTests(),
 		testRunnerWritableWorkspace(),

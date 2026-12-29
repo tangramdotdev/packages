@@ -1,5 +1,7 @@
 use {
-	super::{replace_rerun_paths, shared_libraries, substitutions, target_tmpdir},
+	super::{
+		output_directory, replace_rerun_paths, shared_libraries, substitutions, target_tmpdir,
+	},
 	std::path::{Path, PathBuf},
 };
 
@@ -66,6 +68,24 @@ async fn exported_paths_only_include_existing_paths_outside_the_store() {
 	assert!(!super::is_exported_path(name, store).await.unwrap());
 	directory.close().unwrap();
 	assert!(!super::is_exported_path(name, path).await.unwrap());
+}
+
+#[test]
+fn generated_paths_identify_the_build_script_output_directory() {
+	let directory = "/tmp/custom build/target/debug/build/app/0123/out";
+	for suffix in ["", "/generated", "/nested/out/file"] {
+		assert_eq!(
+			output_directory(&format!("{directory}{suffix}")),
+			Some(PathBuf::from(directory))
+		);
+	}
+	for path in [
+		"relative/build/app/0123/out",
+		"/tmp/other/app/0123/out",
+		"/tmp/build/app/0123/output/file",
+	] {
+		assert_eq!(output_directory(path), None);
+	}
 }
 
 #[test]

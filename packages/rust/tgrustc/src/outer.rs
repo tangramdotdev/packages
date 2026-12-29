@@ -783,8 +783,13 @@ fn rewrite_dir_references(env: &mut tg::value::Map, key: &str, dir: &str) {
 	let Some(tg::Value::Template(dir_template)) = env.get(key).cloned() else {
 		return;
 	};
+	rewrite_directory(env, dir, &dir_template);
+}
+
+// Use the same artifact paths for generated files at compile time and at test time.
+pub(crate) fn rewrite_directory(env: &mut tg::value::Map, dir: &str, dir_template: &tg::Template) {
 	for (name, value) in env.iter_mut() {
-		if name == key || is_test_executable(name) {
+		if is_test_executable(name) || has_secret(value) {
 			continue;
 		}
 		let components = match value {
