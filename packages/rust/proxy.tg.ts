@@ -573,7 +573,7 @@ export async function testProxyMetadata() {
 			test "$(grep -c '"emit":"metadata"' "$dir.log")" = 1
 			grep -F '"artifact":"'"$dir"'/libprobe.rmeta"' "$dir.log"
 			grep -F 'compiler diagnostic' "$dir.log"
-			grep -F '"ancestors":["pcs_' "$dir/.tangram-outputs/libprobe.rmeta"
+			test ! -e "$dir/.tangram-outputs"
 			if grep -F 'cached=false' "$dir.log"; then
 				head -1 "$dir.log" | grep -F '"emit":"metadata"'
 			fi
@@ -908,15 +908,12 @@ export async function testDependencyMacroSource() {
 	return result;
 }
 
-/** Find a file in a directory and its subdirectories whose name matches, skipping the proxy's records. */
+/** Find a file in a directory and its subdirectories whose name matches. */
 async function findFile(
 	directory: tg.Directory,
 	matches: (name: string) => boolean,
 ): Promise<tg.File | undefined> {
 	for (const [name, artifact] of Object.entries(await directory.entries)) {
-		if (name === ".tangram-outputs") {
-			continue;
-		}
 		if (artifact instanceof tg.File && matches(name)) {
 			return artifact;
 		}

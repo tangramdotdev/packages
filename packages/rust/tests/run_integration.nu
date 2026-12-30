@@ -62,21 +62,6 @@ def assert_target_structure [profile: string] {
     assert (($outputs | length) > 0) $"no unit outputs found in ($build_dir)"
 }
 
-# The proxy records each output that it materializes in a `.tangram-outputs` directory beside the outputs.
-def proxy_records [profile: string]: nothing -> list<string> {
-    unit_outputs $profile ".tangram-outputs"
-}
-
-def assert_no_proxy_records [profile: string] {
-    let records = (proxy_records $profile)
-    assert equal ($records | length) 0 $"unexpected .tangram-outputs directories found \(proxy was not expected\): ($records)"
-}
-
-def assert_proxy_records [profile: string] {
-    let records = (proxy_records $profile)
-    assert (($records | length) > 0) "no .tangram-outputs directory found in a unit's output directory (expected proxy involvement)"
-}
-
 # In tg run mode, the proxy materializes writable copies of its outputs rather than symlinks, so that Cargo can fingerprint and overwrite them on later builds.
 def assert_mixed_dep_types [profile: string] {
     let rlibs = (unit_outputs $profile "lib*.rlib")
@@ -202,7 +187,7 @@ def check_proxy_reuse [rust_pkg: path, profile: string, flags: list<string>] {
 
         let r = (^tg -q run --build -x bin/cargo -e $step.item $rust_pkg -- build --frozen --target-dir target/managed --message-format=json-render-diagnostics ...$flags | complete)
         assert equal $r.exit_code 0 $"the build with ($step.item) failed: ($r.stderr)"
-        if $step.index == 0 { assert_proxy_records $"managed/($profile)" }
+        if $step.index == 0 { assert ($r.stderr | str contains "proxy_complete crate_name=bytes ") }
 
         # Cargo can replay the diagnostics of a fresh dependency, so check the proxy on the edited crate.
         let proxied = ($r.stderr | str contains "proxy_complete crate_name=greeting ")
@@ -286,7 +271,7 @@ def main [
     }
 
     assert_target_structure $target_subdir
-    assert_no_proxy_records $target_subdir
+    assert not ($r.stderr | str contains "proxy_complete ")
     check_binary $target_subdir $bin_name $expected_output
 
     print "  modifying source..."
@@ -297,7 +282,7 @@ def main [
     check_incremental $r.stderr "cargo → tg run" $full_count --strict
 
     assert_target_structure $target_subdir
-    assert_no_proxy_records $target_subdir
+    assert not ($r.stderr | str contains "proxy_complete ")
     check_binary $target_subdir $bin_name $expected_output
 
     print "  modifying source..."
@@ -309,7 +294,7 @@ def main [
     check_incremental $r.stderr "tg run → cargo" $full_count --strict
 
     assert_target_structure $target_subdir
-    assert_no_proxy_records $target_subdir
+    assert not ($r.stderr | str contains "proxy_complete ")
     check_binary $target_subdir $bin_name $expected_output
 
     # ── Mode 2: tg run with proxy + passthrough ──────────────────────
@@ -330,7 +315,7 @@ def main [
         let proxy_full_count = ($r.stderr | lines | where { |l| $l =~ "Compiling" } | length)
 
         assert_target_structure $target_subdir
-        assert_proxy_records $target_subdir
+        assert ($r.stderr | str contains "proxy_complete ")
         if $is_fixture { assert_mixed_dep_types $target_subdir }
         check_binary $target_subdir $bin_name $expected_output
 
@@ -378,7 +363,7 @@ def main [
         let nopt_full_count = ($r.stderr | lines | where { |l| $l =~ "Compiling" } | length)
 
         assert_target_structure $target_subdir
-        assert_proxy_records $target_subdir
+        assert ($r.stderr | str contains "proxy_complete ")
         if $is_fixture { assert_mixed_dep_types $target_subdir }
         check_binary $target_subdir $bin_name $expected_output
 
