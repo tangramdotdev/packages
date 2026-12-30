@@ -1,0 +1,15 @@
+add_newline = false
+format = '${custom.tangram}$character'
+
+[custom.tangram]
+description = 'Tangram sandbox slots in use'
+when = true
+shell = ['sh']
+format = '([tg $output]($style) )'
+style = 'dimmed cyan'
+command = '''
+# Print nothing when the server is idle, stopped or slow, so that the module stays hidden.
+timeout -s KILL 0.05s tg --no-start --quiet health --fields processes --json 2>/dev/null |
+    jq -r '.processes | select(.started > 0) | .capacity |
+        "\(.total.sandboxes - .available.sandboxes)/\(.total.sandboxes)"' 2>/dev/null
+'''
