@@ -182,7 +182,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 
 	emit_proxy_complete(&display_name, cached, &timing, &process_id, &command_id);
 
-	forward_logs(&output_dir, &[], Some(metadata)).await?;
+	forward_logs(&output_dir, Ok, Some(metadata)).await?;
 
 	Ok(())
 }
@@ -635,7 +635,7 @@ pub(crate) async fn process_output_or_exit(
 			&& let Ok(output_dir) = object.try_unwrap_directory()
 		{
 			// A failed compilation leaves no metadata for Cargo to use.
-			forward_logs(&output_dir, &[], compiler.then(Vec::new)).await?;
+			forward_logs(&output_dir, Ok, compiler.then(Vec::new)).await?;
 		}
 		eprintln!(
 			"tgrustc: {label} exited {}. tangram log {process_id}",
@@ -1243,22 +1243,13 @@ fn rewrite_arg(arg: &str, source: &source::Source, cwd: &Path) -> tg::Value {
 // Restore Cargo's paths in the logs, leaving the runner's stderr unchanged.
 pub(crate) async fn forward_logs(
 	output_dir: &tg::Directory,
-	substitutions: &[(String, String)],
+	rewrite: impl FnOnce(Vec<u8>) -> tg::Result<Vec<u8>>,
 	metadata: Option<Vec<PathBuf>>,
 ) -> tg::Result<()> {
 	if let Ok(artifact) = output_dir.get("log/stdout").await
 		&& let Ok(file) = artifact.try_unwrap_file()
 	{
-		let bytes = file.bytes().await?;
-		let bytes = if substitutions.is_empty() {
-			bytes
-		} else {
-			let mut text = String::from_utf8_lossy(&bytes).into_owned();
-			for (from, to) in substitutions {
-				text = text.replace(from, to);
-			}
-			text.into_bytes()
-		};
+		let bytes = rewrite(file.bytes().await?)?;
 		let mut stdout = tokio::io::stdout();
 		stdout
 			.write_all(&bytes)

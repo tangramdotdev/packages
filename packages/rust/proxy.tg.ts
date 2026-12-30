@@ -1705,6 +1705,14 @@ echo "cargo:rustc-link-search=native=/producer/store/${library.id}"`);
 		export OUT_DIR="$PWD/out"
 		mkdir "$OUT_DIR"
 		directive=$("${proxy()}/bin/tgrustc" runner "${script}")
+		# The file still exists, but the second command receives only the path in stdout.
+		export CARGO_MANIFEST_DIR="${tg.directory({ other: "other" })}"
+		for attempt in first replay; do
+			if "${proxy()}/bin/tgrustc" runner "${script}" > directives 2> log; then exit 1; fi
+			grep -F 'undeclared artifact' log
+			test ! -s directives
+		done
+		grep -F 'cached=true' log
 		cat "\${directive#cargo:rustc-link-search=native=}/library.txt" > "${tg.output}"
 	`.then(tg.File.expect);
 	tg.assert((await output.text) === "cached library");
