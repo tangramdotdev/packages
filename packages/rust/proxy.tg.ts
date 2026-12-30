@@ -513,17 +513,24 @@ export async function testProxyCompiles() {
 export async function testProxyMetadata() {
 	const rustc = std.wrap(tg`
 		status=0
+		pipeline=false
 		while [ "$#" -gt 0 ]; do
 			case "$1" in
 				--out-dir) shift; out=$1 ;;
+				--json=artifacts) pipeline=true ;;
 				--fail) status=17 ;;
 			esac
 			shift
 		done
 		printf 'provisional' > "$out/libprobe.rmeta"
 		printf '{"$message_type":"artifact","artifact":"%s/libprobe.rmeta","emit":"metadata"}\\n' "$out" >&2
+		if "$pipeline"; then
+			# Leave the compiler running while its metadata child completes.
+			sleep 2
+		else
+			printf 'final' > "$out/libprobe.rmeta"
+		fi
 		echo "compiler diagnostic" >&2
-		printf 'final' > "$out/libprobe.rmeta"
 		exit "$status"
 	`);
 	const toolchain = tg.directory({ "bin/rustc": rustc });
@@ -531,21 +538,57 @@ export async function testProxyMetadata() {
 		compile() {
 			tgrustc rustc --crate-name probe --crate-type lib --emit=metadata,link --out-dir "$@" -
 		}
+		# The cache can index a completed command after its first replay starts.
+		run_probe() {
+			log="$1.log"
+			for attempt in 1 2 3; do
+				compile "$@" 2> "$log" || { cat "$log" >&2; exit 1; }
+				case "$1" in
+					*/second|*/replay) grep -q 'cached=true' "$log" || { sleep 1; continue; } ;;
+				esac
+				return
+			done
+			cat "$log" >&2
+			exit 1
+		}
 		for dir in "$PWD/first" "$PWD/second"; do
-			compile "$dir" 2> "$dir.log" || { cat "$dir.log" >&2; exit 1; }
+			run_probe "$dir"
 			test "$(cat "$dir/libprobe.rmeta")" = final
 			test "$(grep -c '"emit":"metadata"' "$dir.log")" = 1
 			grep -F '"artifact":"'"$dir"'/libprobe.rmeta"' "$dir.log"
 			grep -F 'compiler diagnostic' "$dir.log"
 			grep -F 'proxy_complete crate_name=probe' "$dir.log"
 		done
-		grep -F 'cached=true' second.log
 		status=0
 		compile "$PWD/failed" --fail 2> failed.log || status=$?
 		test "$status" = 17
 		grep -F 'compiler diagnostic' failed.log
 		if grep -F '"emit":"metadata"' failed.log; then exit 1; fi
 		test ! -e failed/libprobe.rmeta
+
+		# An eligible library can report the child outcome before code generation ends.
+		for dir in "$PWD/early" "$PWD/replay"; do
+			run_probe "$dir" --json=artifacts
+			test "$(cat "$dir/libprobe.rmeta")" = provisional
+			test "$(grep -c '"emit":"metadata"' "$dir.log")" = 1
+			grep -F '"artifact":"'"$dir"'/libprobe.rmeta"' "$dir.log"
+			grep -F 'compiler diagnostic' "$dir.log"
+			grep -F '"ancestors":["pcs_' "$dir/.tangram-outputs/libprobe.rmeta"
+			if grep -F 'cached=false' "$dir.log"; then
+				head -1 "$dir.log" | grep -F '"emit":"metadata"'
+			fi
+		done
+
+		# An early notification never overrides a later compiler failure.
+		status=0
+		compile "$PWD/late" --json=artifacts --fail 2> late.log || status=$?
+		test "$status" = 17
+		grep -F 'compiler diagnostic' late.log
+		if grep -F 'cached=false' late.log; then
+			test "$(grep -c '"emit":"metadata"' late.log)" = 1
+		fi
+		test ! -e late/libprobe.rmeta
+		test ! -e late/.tangram-outputs/libprobe.rmeta
 		touch "${tg.output}"
 	`.env(proxy(), { TGRUSTC_SANDBOX_TOOLCHAIN: toolchain });
 }

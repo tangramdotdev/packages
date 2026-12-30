@@ -1,7 +1,7 @@
 use {
 	crate::{
 		args::{self, Args},
-		checkout, driver, launcher, record, source,
+		checkout, driver, launcher, metadata, record, source,
 	},
 	futures::{FutureExt as _, future},
 	std::{
@@ -36,6 +36,7 @@ pub(crate) struct Spawned {
 	pub(crate) command_id: tg::command::Id,
 	pub(crate) outcome: tg::process::Outcome,
 	pub(crate) process_id: tg::process::Id,
+	reported: Option<(String, tg::Artifact)>,
 }
 
 // The phases of one wrapper invocation. `prepare` is the check-ins and the arg
@@ -131,6 +132,10 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		.crate_name
 		.as_deref()
 		.map_or_else(|| "rustc".to_owned(), |c| format!("rustc {c}"));
+	let early = args.out_dir.as_deref().zip(args.early_metadata());
+	if let Some((_, name)) = &early {
+		env.insert(metadata::ENV.to_owned(), name.clone().into());
+	}
 	let process_arg = sandbox(name, executable, spawn_args, env)?;
 
 	// Everything up to here is preparation: the source and driver check-ins,
@@ -147,23 +152,24 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		command_id,
 		outcome,
 		process_id,
-	} = spawn(process_arg).await?;
+		reported,
+	} = spawn(process_arg, early).await?;
 	timing.spawn = spawn_start.elapsed();
 	let display_name = display_crate_name(args.crate_name.as_deref());
 
-	// A failed compile materializes nothing and `process_output_or_exit` does
-	// not return, so emit the timing before it.
+	// A failure after Cargo started dependents still fails the build.
 	if outcome.exit != 0 {
 		emit_proxy_complete(&display_name, cached, &timing, &process_id, &command_id);
 	}
 
 	let output_dir = process_output_or_exit(outcome, &process_id, "the sandbox", true).await?;
 
-	// Check out and record the outputs before Cargo sees rustc's metadata notification and starts the dependent crates.
+	// Check out and record the remaining outputs before forwarding the compiler log.
 	let materialize_start = Instant::now();
 	let mut metadata = Vec::new();
 	if let Some(out_dir) = &args.out_dir {
-		metadata = materialize_outputs(&output_dir, Path::new(out_dir), &host_dirs).await?;
+		metadata =
+			materialize_outputs(&output_dir, Path::new(out_dir), &host_dirs, reported).await?;
 
 		// Leave a launcher in place of a build script's executable, so that Cargo runs the build script through the runner.
 		if build_script {
@@ -208,17 +214,40 @@ pub(crate) fn sandbox(
 }
 
 // Spawn a process and wait for its outcome.
-pub(crate) async fn spawn(arg: tg::process::Arg) -> tg::Result<Spawned> {
+pub(crate) async fn spawn(
+	arg: tg::process::Arg,
+	early: Option<(&str, String)>,
+) -> tg::Result<Spawned> {
 	let process: tg::Process = tg::Process::spawn(arg, tg::process::spawn::Options::default())
 		.boxed()
 		.await?;
 	let process_id = process.id().unwrap_right().clone();
 	let cached = process.cached().unwrap_or(false);
-	let (command, outcome) = future::try_join(
+	let wait = future::try_join(
 		process.command(),
 		process.wait(tg::process::wait::Options::default()),
-	)
-	.await?;
+	);
+	// Stop watching as soon as the compiler finishes. A cache hit already has all outputs.
+	let mut reported = None;
+	let (command, outcome) = if let Some((dir, name)) = early.filter(|_| !cached) {
+		match future::select(Box::pin(wait), Box::pin(metadata::observe(&process, &name))).await {
+			future::Either::Left((result, _)) => result?,
+			future::Either::Right((result, wait)) => {
+				let dir = Path::new(dir);
+				if let Ok(Some((directory, artifact))) = result {
+					metadata::report(&directory, &artifact, dir, &name).await?;
+					reported = Some((name.clone(), artifact));
+				}
+				let result = wait.await;
+				if reported.is_some() && !matches!(&result, Ok((_, outcome)) if outcome.exit == 0) {
+					record::discard(&dir.join(&name));
+				}
+				result?
+			},
+		}
+	} else {
+		wait.await?
+	};
 	let command_id = match command {
 		tg::Either::Left(command) => command.id()?,
 		tg::Either::Right(command) => command.id(),
@@ -229,6 +258,7 @@ pub(crate) async fn spawn(arg: tg::process::Arg) -> tg::Result<Spawned> {
 		command_id,
 		outcome,
 		process_id,
+		reported,
 	};
 	Ok(spawned)
 }
@@ -411,6 +441,7 @@ async fn materialize_outputs(
 	output_dir: &tg::Directory,
 	out_dir: &Path,
 	host_dirs: &DepfilePaths,
+	reported: Option<(String, tg::Artifact)>,
 ) -> tg::Result<Vec<PathBuf>> {
 	let build = output_dir
 		.get("build")
@@ -418,6 +449,16 @@ async fn materialize_outputs(
 		.try_unwrap_directory()
 		.map_err(|_| tg::error!("expected build/ to be a directory"))?;
 
+	// Dependents can be reading the reported file. Verify it and leave it in place.
+	let mut entries = build.entries().await?;
+	let build = if let Some((name, artifact)) = reported {
+		metadata::reconcile(&mut entries, out_dir, &name, &artifact)?;
+		let remaining = tg::Directory::with_entries(entries.clone());
+		remaining.store().await?;
+		remaining
+	} else {
+		build
+	};
 	let (producer_store, consumer_store) = future::try_join(
 		driver::store(output_dir),
 		checkout::entries(&build, out_dir, false),
@@ -425,7 +466,6 @@ async fn materialize_outputs(
 	.await?;
 
 	// Restore the paths that Cargo checks when deciding whether to rebuild the crate.
-	let entries = build.entries().await?;
 	let depfiles = entries
 		.keys()
 		.filter(|name| {
@@ -1252,23 +1292,12 @@ pub(crate) async fn forward_logs(
 fn compiler_stderr(bytes: &[u8], mut metadata: Vec<PathBuf>) -> tg::Result<Vec<u8>> {
 	let mut output = Vec::with_capacity(bytes.len());
 	for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-		let Ok(mut message) = deser_json::from_slice::<BTreeMap<String, deser_json::RawJson>>(line)
-		else {
+		let Some(mut message) = metadata::notification(line) else {
 			output.extend_from_slice(line);
 			continue;
 		};
-		if message
-			.get("$message_type")
-			.is_none_or(|kind| kind.get() != r#""artifact""#)
-			|| message
-				.get("emit")
-				.is_none_or(|emit| emit.get() != r#""metadata""#)
-		{
-			output.extend_from_slice(line);
-			continue;
-		}
 
-		// A failed compilation has no installed metadata, even if rustc wrote a file before failing.
+		// Skip files that were already reported or never installed.
 		let Some(path) = message
 			.get("artifact")
 			.and_then(|path| path.deserialize::<String>().ok())

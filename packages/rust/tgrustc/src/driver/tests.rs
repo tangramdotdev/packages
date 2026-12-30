@@ -1,35 +1,19 @@
-use super::{dependency_source, is_library_output};
-use std::path::Path;
-
-const SOURCE: &str = "dir_018rbr5xc2edneek6cdn0zxqrgkjca22pxseyb2x689w9agjtaa810";
-
-fn args(args: &[&str]) -> Vec<String> {
-	args.iter().map(ToString::to_string).collect()
-}
+use {
+	super::{dependency_source, is_library_output},
+	tangram_client::prelude::*,
+};
 
 #[test]
-fn dependency_source_is_the_source_of_a_crate_in_the_store() {
-	let store = Path::new("/opt/tangram/store");
-	let lib = format!("/opt/tangram/store/{SOURCE}/src/lib.rs");
-	let nested = format!("/opt/tangram/store/{SOURCE}/tracing-0.1.44/src/lib.rs");
-	for (args, expected) in [
-		(
-			args(&["--crate-name", "tracing", &lib, "--cap-lints", "allow"]),
-			true,
-		),
-		(args(&["--cap-lints=warn", &nested]), true),
-		(args(&["--crate-name", "app", &lib]), true),
-		(args(&["--cap-lints", "allow", "src/lib.rs"]), false),
-		(
-			args(&["--cap-lints", "allow", "/elsewhere/src/lib.rs"]),
-			false,
-		),
-		(args(&["--cap-lints", "allow", "-"]), false),
-	] {
-		let source = dependency_source(&args, store).map(|source| source.to_string());
-		let expected = expected.then(|| SOURCE.to_owned());
-		assert_eq!(source, expected, "{args:?}");
-	}
+fn dependency_source_requires_a_command_input() {
+	let source = tg::Artifact::from(tg::Directory::builder().build());
+	let template = tg::Template::builder()
+		.artifact(source.clone())
+		.string("/src/lib.rs")
+		.build();
+	let path = tg::command::Value::String(format!("/store/{}/src/lib.rs", source.id()).into());
+	assert!(dependency_source(&[path]).is_none());
+	let arg = tg::command::Value::String(template.into());
+	assert_eq!(dependency_source(&[arg]).unwrap().id(), source.id());
 }
 
 #[test]

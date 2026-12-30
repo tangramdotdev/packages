@@ -4,6 +4,7 @@ mod args;
 mod checkout;
 mod driver;
 mod launcher;
+mod metadata;
 mod outer;
 mod passthrough;
 mod record;

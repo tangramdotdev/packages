@@ -53,6 +53,14 @@ pub fn read(path: &Path) -> Option<tg::Artifact> {
 	Some(artifact)
 }
 
+// Remove speculative metadata after a failed compilation.
+pub fn discard(path: &Path) {
+	if let Ok(record) = record_path(path) {
+		let _ = fs::remove_file(record);
+	}
+	let _ = fs::remove_file(path);
+}
+
 fn record_path(path: &Path) -> tg::Result<PathBuf> {
 	let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
 		return Err(tg::error!(path = %path.display(), "expected an output file"));

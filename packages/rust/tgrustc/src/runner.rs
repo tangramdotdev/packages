@@ -102,13 +102,13 @@ pub async fn run(kind: Kind) -> tg::Result<()> {
 			(format!("test {filename}"), "test_complete")
 		},
 	};
-	let process_arg = outer::sandbox(name, executable, args, env)?;
 	let outer::Spawned {
 		cached,
 		command_id,
 		outcome,
 		process_id,
-	} = outer::spawn(process_arg).await?;
+		..
+	} = outer::spawn(outer::sandbox(name, executable, args, env)?, None).await?;
 	let elapsed_ms = start.elapsed().as_millis();
 	eprintln!(
 		"{event} crate_name={crate_name} cached={cached} elapsed_ms={elapsed_ms} process_id={process_id} command_id={command_id}"
