@@ -32,19 +32,16 @@ export function source() {
 }
 
 export type Arg = Omit<cargo.Arg, "deps"> & {
+	config?: tg.Directory.Arg;
 	nativeTls?: boolean;
 };
 
 export async function self(...args: tg.Args<Arg>) {
-	const { nativeTls = true } = await tg.Args.apply<
-		Arg,
-		tg.ValueOrMaybeMutationMap<Arg>,
-		Arg
-	>({
-		args,
-		map: (arg) => std.args.optional("nativeTls", arg.nativeTls),
-		reduce: {},
-	});
+	const {
+		config,
+		nativeTls = true,
+		...arg
+	}: cargo.ResolvedArg & Arg = await cargo.arg({ source: source() }, ...args);
 	const deps = nativeTls
 		? std.deps({
 				openssl: {
@@ -55,15 +52,25 @@ export async function self(...args: tg.Args<Arg>) {
 			})
 		: undefined;
 
-	return cargo.build(
+	const output = await cargo.build(
 		{
 			...std.args.optional("deps", deps),
 			disableDefaultFeatures: nativeTls,
 			features: nativeTls ? ["native-tls"] : [],
-			source: source(),
 		},
-		...args,
+		arg,
 	);
+	if (config === undefined) return output;
+
+	const xh = await output.get("bin/xh").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/xh": std.wrap(xh, {
+			env: {
+				XH_CONFIG_DIR: tg.Mutation.setIfUnset(tg.directory(config)),
+			},
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;

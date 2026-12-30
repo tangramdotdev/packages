@@ -23,13 +23,16 @@ export const metadata = {
 };
 
 export type ToolchainArg = {
+	config?: tg.File.Arg;
 	/** The machine the uv executables run on. */
 	host?: string;
 };
 
 /** Download the prebuilt uv executables. */
 export async function self(...args: tg.Args<ToolchainArg>) {
-	const { host: host_ } = await std.packages.applyArgs<ToolchainArg>(...args);
+	const { config, host: host_ } = await std.packages.applyArgs<ToolchainArg>(
+		...args,
+	);
 	const host = host_ ?? std.triple.host();
 	const release = releases[std.triple.archAndOs(host)];
 	tg.assert(release, `unsupported host ${host}`);
@@ -38,11 +41,19 @@ export async function self(...args: tg.Args<ToolchainArg>) {
 	const download = await std.download
 		.extractArchive({ checksum, url })
 		.then(tg.Directory.expect);
-	const executable = (name: string) =>
-		download
+	const executable = async (name: string) => {
+		const binary = await download
 			.get(`uv-${triple}/${name}`)
 			.then(tg.File.expect)
 			.then((file) => tg.file(file, { executable: true }));
+		if (config === undefined) return binary;
+		return std.wrap(binary, {
+			env: {
+				UV_CONFIG_FILE: tg.Mutation.setIfUnset(tg.file(config)),
+			},
+			host,
+		});
+	};
 	const output = await tg.directory({
 		"bin/uv": executable("uv"),
 		"bin/uvx": executable("uvx"),

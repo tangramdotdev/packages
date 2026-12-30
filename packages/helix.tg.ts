@@ -11,7 +11,10 @@ export const metadata = {
 	provides: { binaries: ["hx"] },
 };
 
-export type Arg = { host?: string };
+export type Arg = {
+	config?: tg.File.Arg;
+	host?: string;
+};
 
 export async function self(...args: tg.Args<Arg>) {
 	const arg = await std.packages.applyArgs<Arg>(...args);
@@ -31,7 +34,11 @@ export async function self(...args: tg.Args<Arg>) {
 	const runtime = await root.get("runtime").then(tg.Directory.expect);
 
 	// Keep the grammars, queries, and themes with the editor.
-	const hx = await std.wrap(binary, { host, env: { HELIX_RUNTIME: runtime } });
+	const hx = await std.wrap(binary, {
+		args: arg.config === undefined ? [] : ["--config", tg.file(arg.config)],
+		env: { HELIX_RUNTIME: runtime },
+		host,
+	});
 	return tg.directory({ "bin/hx": hx, "share/helix/runtime": runtime });
 }
 
@@ -49,6 +56,20 @@ const checksums: Record<string, tg.Checksum> = {
 };
 
 export async function test() {
+	const contents = '[editor]\nline-number = "relative"\n';
+	const config = await tg.file(contents);
+	const plain = await tg.build(self);
+	const configured = await tg.build(self, { config });
+	tg.assert(plain.id !== configured.id);
+	const runtime = "share/helix/runtime";
+	tg.assert(
+		(await plain.get(runtime)).id === (await configured.get(runtime)).id,
+	);
+	tg.assert((await self({ config: contents })).id === configured.id);
+	tg.assert((await self({ config: { contents } })).id === configured.id);
+	const cleared = await self({ config }, { config: tg.Mutation.unset() });
+	tg.assert(cleared.id === plain.id);
+
 	const spec = std.assert.defaultSpec(metadata);
 	return await std.assert.pkg(self, spec);
 }

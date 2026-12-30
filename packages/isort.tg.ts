@@ -31,16 +31,32 @@ export function source() {
 	});
 }
 
-export type Arg = std.args.BasePackageArg;
+export type Arg = std.args.BasePackageArg & {
+	config?: tg.File.Arg;
+};
 
 export async function self(...args: tg.Args<Arg>) {
-	const { source: source_, ...options } = await std.packages.applyArgs<Arg>(
-		...args,
-	);
-	return python.build({
+	const {
+		config,
+		source: source_,
+		...options
+	} = await std.packages.applyArgs<Arg>(...args);
+	const output = await python.build({
 		...options,
 		source: source_ ?? source(),
 		version: metadata.version,
+	});
+	if (config === undefined) return output;
+
+	const isort = await output.get("bin/isort").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/isort": std.wrap(isort, {
+			args: [
+				"--settings-path",
+				tg`${tg.directory({ ".isort.cfg": tg.file(config) })}/.isort.cfg`,
+			],
+			host: options.host,
+		}),
 	});
 }
 

@@ -30,13 +30,15 @@ export function source() {
 	});
 }
 
-export type Arg = cargo.Arg;
+export type Arg = cargo.Arg & {
+	config?: tg.File.Arg;
+};
 
-export function self(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
 	// The repository is a workspace, so select the one member that produces the
 	// binary. Its default features include `self-update`, which pulls in rustls
 	// and ureq for a code path that can never run from a Tangram artifact.
-	return cargo.build(
+	const { config, ...arg }: cargo.ResolvedArg & Arg = await cargo.arg(
 		{
 			disableDefaultFeatures: true,
 			packages: [metadata.name],
@@ -44,6 +46,20 @@ export function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const output = await cargo.build(arg);
+	if (config === undefined) return output;
+
+	const cargoNextest = await output
+		.get(`bin/${metadata.name}`)
+		.then(tg.File.expect);
+	return tg.directory(output, {
+		[`bin/${metadata.name}`]: std.wrap(cargoNextest, {
+			env: {
+				NEXTEST_USER_CONFIG_FILE: tg.Mutation.setIfUnset(tg.file(config)),
+			},
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;

@@ -37,13 +37,14 @@ const RELEASES: { [key: string]: { checksum: tg.Checksum; url: string } } = {
 };
 
 export type ToolchainArg = {
+	config?: tg.File.Arg;
 	host?: string;
 };
 
 export async function self(
 	...args: tg.Args<ToolchainArg>
 ): Promise<tg.Directory> {
-	const { host } = await std.packages.applyArgs<ToolchainArg>(...args);
+	const { config, host } = await std.packages.applyArgs<ToolchainArg>(...args);
 	const system = std.triple.archAndOs(host);
 	tg.assert(
 		system in RELEASES,
@@ -69,6 +70,9 @@ export async function self(
 			[bin]: std.wrap(file, {
 				env: {
 					GOROOT: go,
+					...(config !== undefined && bin === `bin/${metadata.run}`
+						? { GOENV: tg.Mutation.setIfUnset(tg.file(config)) }
+						: {}),
 				},
 			}),
 		});

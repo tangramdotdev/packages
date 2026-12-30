@@ -46,16 +46,20 @@ export function deps() {
 	});
 }
 
-export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
+export type Arg = std.autotools.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
-	const arg = await std.autotools.arg(
+	const options = await std.autotools.arg(
 		{
 			source: source(),
 			deps,
 		},
 		...args,
 	);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
 
 	// Resolve the Perl interpreter for the installed scripts.
 	const { perl: perlArtifact } = await std.deps.artifacts(deps, arg);
@@ -80,7 +84,10 @@ export async function self(...args: tg.Args<Arg>) {
 	const m4Artifact = m4.self({ build: arg.build, host: arg.host });
 	const env = {
 		autom4te_perllibdir: macroDirectory,
-		AUTOM4TE_CFG: tg`${macroDirectory}/autom4te.cfg`,
+		AUTOM4TE_CFG:
+			config === undefined
+				? tg`${macroDirectory}/autom4te.cfg`
+				: tg.file(config),
 		M4: tg.Mutation.setIfUnset(tg`${m4Artifact}/bin/m4`),
 		M4PATH: tg.Mutation.suffix(macroDirectory, ":"),
 		PERL5LIB: tg.Mutation.suffix(macroDirectory, ":"),

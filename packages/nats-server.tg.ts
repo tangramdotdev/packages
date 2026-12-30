@@ -30,10 +30,27 @@ export function source() {
 	});
 }
 
-export type Arg = go.Arg;
+export type Arg = go.Arg & {
+	config?: tg.File.Arg;
+};
 
-export function self(...args: tg.Args<Arg>) {
-	return go.build({ source: source(), cgo: false }, ...args);
+export async function self(...args: tg.Args<Arg>) {
+	const { config, ...arg }: go.ResolvedArg & Arg = await go.arg(
+		{ source: source(), cgo: false },
+		...args,
+	);
+	const output = await go.build(arg);
+	if (config === undefined) return output;
+
+	const natsServer = await output
+		.get(`bin/${metadata.name}`)
+		.then(tg.File.expect);
+	return tg.directory(output, {
+		[`bin/${metadata.name}`]: std.wrap(natsServer, {
+			args: ["-c", tg.file(config)],
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;

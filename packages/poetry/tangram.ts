@@ -38,6 +38,7 @@ export function source() {
 }
 
 export type Arg = std.args.BasePackageArg & {
+	config?: tg.Directory.Arg;
 	requirements?: tg.File;
 };
 
@@ -45,6 +46,7 @@ export type Arg = std.args.BasePackageArg & {
 export async function self(...args: tg.Args<Arg>) {
 	const {
 		build,
+		config,
 		host,
 		requirements: requirements_,
 		bootstrap,
@@ -58,7 +60,7 @@ export async function self(...args: tg.Args<Arg>) {
 		? null
 		: std.env.compose(cmake({ host: build }), ninja({ host: build }));
 
-	return python.build({
+	const output = await python.build({
 		build,
 		host,
 		source: await source(),
@@ -66,6 +68,17 @@ export async function self(...args: tg.Args<Arg>) {
 		...std.args.optional("sandbox", sandbox),
 		...std.args.optional("env", env),
 		python: { requirements, requirementsEnv },
+	});
+	if (config === undefined) return output;
+
+	const poetry = await output.get("bin/poetry").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/poetry": std.wrap(poetry, {
+			env: {
+				POETRY_CONFIG_DIR: tg.Mutation.setIfUnset(tg.directory(config)),
+			},
+			host,
+		}),
 	});
 }
 

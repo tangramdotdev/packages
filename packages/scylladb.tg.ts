@@ -18,11 +18,12 @@ export const metadata = {
 };
 
 export type Arg = {
+	config?: tg.File.Arg;
 	host?: string;
 };
 
 export async function self(...args: tg.Args<Arg>) {
-	const { host: host_ } = await std.packages.applyArgs<Arg>(...args);
+	const { config, host: host_ } = await std.packages.applyArgs<Arg>(...args);
 	const host = host_ ?? std.triple.host();
 	std.assert.supportedHost(host, metadata);
 	const arch = std.triple.arch(host);
@@ -55,6 +56,7 @@ export async function self(...args: tg.Args<Arg>) {
 	const ldso = await libDir.get("ld.so").then(tg.File.expect);
 	const interpreter = { kind: "ld-linux" as const, executable: ldso };
 	const scylla = await std.wrap(scyllaBinary, {
+		args: config === undefined ? [] : ["--options-file", tg.file(config)],
 		interpreter,
 		libraryPaths: [libDir],
 	});

@@ -33,6 +33,7 @@ export async function source() {
 }
 
 export type Arg = std.args.Execution & {
+	config?: tg.File.Arg;
 	env?: std.env.Arg;
 	host?: string;
 	nodejs?: Omit<node.Arg, "deps">;
@@ -41,14 +42,27 @@ export type Arg = std.args.Execution & {
 
 export async function self(...args: tg.Args<Arg>) {
 	const {
+		config,
 		nodejs = {},
 		source: source_,
 		...options
 	} = await std.packages.applyArgs<Arg>(...args);
-	return node.build(
+	const output = await node.build(
 		{ ...options, source: source_ ?? source(), packageLock },
 		nodejs,
 	);
+	if (config === undefined) return output;
+
+	const eslint = await output.get("bin/eslint").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/eslint": std.wrap(eslint, {
+			args: [
+				"--config",
+				tg`${tg.directory({ "eslint.config.mjs": tg.file(config) })}/eslint.config.mjs`,
+			],
+			host: options.host,
+		}),
+	});
 }
 
 export default self;

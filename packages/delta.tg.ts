@@ -37,10 +37,26 @@ export function deps() {
 	});
 }
 
-export type Arg = cargo.Arg & std.deps.Arg<typeof deps>;
+export type Arg = cargo.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
-export function self(...args: tg.Args<Arg>) {
-	return cargo.build({ deps, source: source() }, ...args);
+export async function self(...args: tg.Args<Arg>) {
+	const { config, ...arg }: cargo.ResolvedArg & Arg = await cargo.arg(
+		{ deps, source: source() },
+		...args,
+	);
+	const output = await cargo.build(arg);
+	if (config === undefined) return output;
+
+	const delta = await output.get("bin/delta").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/delta": std.wrap(delta, {
+			args: ["--config", tg.file(config)],
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;

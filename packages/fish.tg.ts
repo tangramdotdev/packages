@@ -36,10 +36,13 @@ export function deps() {
 	});
 }
 
-export type Arg = cargo.Arg & std.deps.Arg<typeof deps>;
+export type Arg = cargo.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
-export function self(...args: tg.Args<Arg>) {
-	return cargo.build(
+export async function self(...args: tg.Args<Arg>) {
+	const { config, ...arg }: cargo.ResolvedArg & Arg = await cargo.arg(
 		{
 			deps,
 			// Fail the build if the manual pages for `--help` cannot be embedded.
@@ -52,6 +55,16 @@ export function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const output = await cargo.build(arg);
+	if (config === undefined) return output;
+
+	const fish = await output.get("bin/fish").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/fish": std.wrap(fish, {
+			args: ["--init-command", tg`source "${tg.file(config)}"`],
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;

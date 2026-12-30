@@ -51,11 +51,14 @@ export function deps() {
 	});
 }
 
-export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
+export type Arg = std.autotools.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
 	const caCertificates = await std.caCertificates();
-	const output = await std.autotools.build(
+	const options = await std.autotools.arg(
 		{
 			deps,
 			source: source(),
@@ -74,13 +77,16 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
-	return addCaCertificatesDependency(output, caCertificates);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
+	const output = await std.autotools.build(arg);
+	return addCaCertificatesDependency(output, caCertificates, config);
 }
 
 /** Libcurl records the path of its CA bundle only as a string, so nothing makes the certificates directory a dependency of the output. Add the directory as a dependency of the shared library, and name the bundle in the curl executable's wrapper so that curl finds it wherever it runs. Binaries that link the static library also embed the path as a string, and this function cannot cover them. */
 async function addCaCertificatesDependency(
 	output: tg.Directory,
 	caCertificates: tg.Directory,
+	config: Arg["config"],
 ): Promise<tg.Directory> {
 	await caCertificates.store();
 	const dependencies = { [caCertificates.id]: caCertificates };
@@ -105,6 +111,8 @@ async function addCaCertificatesDependency(
 	const curl = await output.tryGet("bin/curl");
 	if (curl instanceof tg.File) {
 		replacements["bin/curl"] = std.wrap(curl, {
+			args:
+				config === undefined ? [] : ["--disable", "--config", tg.file(config)],
 			env: {
 				CURL_CA_BUNDLE: tg.Mutation.setIfUnset(
 					tg`${caCertificates}/ca-bundle.crt`,

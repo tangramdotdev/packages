@@ -26,10 +26,25 @@ export function source() {
 	});
 }
 
-export type Arg = cargo.Arg;
+export type Arg = cargo.Arg & {
+	config?: tg.File.Arg;
+};
 
-export function self(...args: tg.Args<Arg>) {
-	return cargo.build({ source: source() }, ...args);
+export async function self(...args: tg.Args<Arg>) {
+	const { config, ...arg }: cargo.ResolvedArg & Arg = await cargo.arg(
+		{ source: source() },
+		...args,
+	);
+	const output = await cargo.build(arg);
+	if (config === undefined) return output;
+
+	const starship = await output.get("bin/starship").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/starship": std.wrap(starship, {
+			env: { STARSHIP_CONFIG: tg.Mutation.setIfUnset(tg.file(config)) },
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;

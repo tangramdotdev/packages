@@ -31,14 +31,28 @@ export function source() {
 	});
 }
 
-export type Arg = cargo.Arg;
+export type Arg = cargo.Arg & {
+	config?: tg.File.Arg;
+};
 
 export async function self(...args: tg.Args<Arg>) {
-	const arg = await cargo.arg(
+	const { config, ...arg }: cargo.ResolvedArg & Arg = await cargo.arg(
 		{ source: source(), memory: { min: 4 * 1024 ** 3, max: 4 * 1024 ** 3 } },
 		...args,
 	);
-	return cargo.build(arg, std.args.optional("env", await bindgenEnv(arg)));
+	const output = await cargo.build(
+		arg,
+		std.args.optional("env", await bindgenEnv(arg)),
+	);
+	if (config === undefined) return output;
+
+	const nu = await output.get("bin/nu").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/nu": std.wrap(nu, {
+			args: ["--config", tg.file(config)],
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;

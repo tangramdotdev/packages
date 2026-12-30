@@ -31,10 +31,28 @@ export function deps() {
 	return std.deps({ zlib: zlib.self });
 }
 
-export type Arg = cargo.Arg & std.deps.Arg<typeof deps>;
+export type Arg = cargo.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.Directory.Arg;
+	};
 
-export function self(...args: tg.Args<Arg>) {
-	return cargo.build({ deps, source: source() }, ...args);
+export async function self(...args: tg.Args<Arg>) {
+	const { config, ...arg }: cargo.ResolvedArg & Arg = await cargo.arg(
+		{ deps, source: source() },
+		...args,
+	);
+	const output = await cargo.build(arg);
+	if (config === undefined) return output;
+
+	const eza = await output.get("bin/eza").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/eza": std.wrap(eza, {
+			env: {
+				EZA_CONFIG_DIR: tg.Mutation.setIfUnset(tg.directory(config)),
+			},
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;

@@ -37,10 +37,13 @@ export function deps() {
 	});
 }
 
-export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
+export type Arg = std.autotools.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
-export function self(...args: tg.Args<Arg>) {
-	return std.autotools.build(
+export async function self(...args: tg.Args<Arg>) {
+	const options = await std.autotools.arg(
 		{
 			source: source(),
 			deps,
@@ -52,6 +55,17 @@ export function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
+	const output = await std.autotools.build(arg);
+	if (config === undefined) return output;
+
+	const vim = await output.get("bin/vim").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/vim": std.wrap(vim, {
+			args: ["-u", tg.file(config)],
+			host: arg.host,
+		}),
+	});
 }
 
 export default self;

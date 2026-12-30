@@ -21,18 +21,30 @@ export const metadata = {
 	},
 };
 
-export type Arg = std.args.BasePackageArg;
+export type Arg = std.args.BasePackageArg & {
+	config?: tg.File.Arg;
+};
 
 export async function self(...args: tg.Args<Arg>) {
-	const { build, host } = await std.packages.applyArgs<Arg>(...args);
+	const { build, config, host } = await std.packages.applyArgs<Arg>(...args);
 	const os = std.triple.os(host);
+	let output;
 	if (os === "linux") {
-		return downloadLinuxPrebuilt(build, host);
+		output = await downloadLinuxPrebuilt(build, host);
 	} else if (os === "darwin") {
-		return downloadMacosPrebuilt(build, host);
+		output = await downloadMacosPrebuilt(build, host);
 	} else {
 		return tg.unreachable(`unrecognized os ${os}`);
 	}
+	if (config === undefined) return output;
+
+	const fdbmonitor = await output.get("bin/fdbmonitor").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/fdbmonitor": std.wrap(fdbmonitor, {
+			args: ["--conffile", tg.file(config)],
+			host,
+		}),
+	});
 }
 
 export default self;

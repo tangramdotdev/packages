@@ -33,10 +33,13 @@ export function deps() {
 	});
 }
 
-export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
+export type Arg = std.autotools.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
-	return std.autotools.build(
+	const options = await std.autotools.arg(
 		{
 			deps,
 			source: source(),
@@ -47,6 +50,17 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
+	const output = await std.autotools.build(arg);
+	if (config === undefined) return output;
+
+	const bash = await output.get("bin/bash").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/bash": std.wrap(bash, {
+			args: ["--rcfile", tg.file(config)],
+			host: arg.host,
+		}),
+	});
 }
 
 export default self;

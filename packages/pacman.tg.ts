@@ -50,11 +50,14 @@ export function deps() {
 	});
 }
 
-export type Arg = meson.BuildArg & std.deps.Arg<typeof deps>;
+export type Arg = meson.BuildArg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
 	// The configuration needs Python. Install the configuration in the package rather than in `/etc`, and leave out the documentation, the translations, the downloads with curl, the signature checks with GPGME, and the seccomp filter of the file command.
-	const resolved = await meson.arg(
+	const options = await meson.arg(
 		{
 			deps,
 			source: source(),
@@ -75,6 +78,7 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const { config, ...resolved }: typeof options & Pick<Arg, "config"> = options;
 	std.assert.supportedHost(resolved.host, metadata);
 
 	// The linker needs rpath-link to find the libraries that libarchive links when it links the programs.
@@ -110,8 +114,18 @@ export async function self(...args: tg.Args<Arg>) {
 		interpreter,
 	});
 
-	return tg.directory(output, {
+	const directory = await tg.directory(output, {
 		["bin/makepkg"]: wrappedMakepkg,
+	});
+	if (config === undefined) return directory;
+
+	const path = `bin/${metadata.run}`;
+	const binary = await output.get(path).then(tg.File.expect);
+	return tg.directory(directory, {
+		[path]: std.wrap(binary, {
+			args: ["--config", tg.file(config)],
+			host: resolved.host,
+		}),
 	});
 }
 

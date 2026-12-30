@@ -97,6 +97,8 @@ export function deps() {
 
 export type Arg = std.autotools.Arg &
 	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+
 		/** Optional set of requirements, either as a requirements.txt file or as a string passed to pip install.
 		 *
 		 * Hashes are required!
@@ -116,7 +118,7 @@ export type Arg = std.autotools.Arg &
 /** Build and create a python environment. */
 export async function self(...args: tg.Args<Arg>) {
 	// Extract custom options first.
-	const customOptions = await tg.Args.apply<
+	const { config, ...customOptions } = await tg.Args.apply<
 		Arg,
 		tg.ValueOrMaybeMutationMap<Arg>,
 		Arg
@@ -174,7 +176,7 @@ export async function self(...args: tg.Args<Arg>) {
 		}
 	}
 
-	const arg = await std.autotools.arg(
+	const options = await std.autotools.arg(
 		{
 			source: customOptions.source ?? (await source(customOptions)),
 			// Build in a copy of the source when optimizing, because the tests that the profiling run executes remove files beside the modules in the source's `Lib` directory.
@@ -190,6 +192,7 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const { config: _, ...arg }: typeof options & Pick<Arg, "config"> = options;
 
 	const output = await std.autotools.build(arg);
 	const installOptions = {
@@ -266,10 +269,19 @@ export async function self(...args: tg.Args<Arg>) {
 
 	if (requirementsArg) {
 		const deps = requirements.install(python, requirementsArg, installOptions);
-		return tg.directory(python, deps);
+		python = tg.directory(python, deps);
 	}
+	if (config === undefined) return python;
 
-	return python;
+	return tg.directory(python, {
+		[`bin/python${versionString(pythonVersionString)}`]: std.wrap(
+			pythonInterpreter,
+			{
+				env: { PYTHONSTARTUP: tg.Mutation.setIfUnset(tg.file(config)) },
+				host,
+			},
+		),
+	});
 }
 
 export default self;

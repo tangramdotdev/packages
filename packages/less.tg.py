@@ -12,6 +12,10 @@
 
 from __future__ import annotations
 
+from typing import cast
+
+from tangram.file import FileInput
+
 import ncurses
 import pcre2
 import std
@@ -61,9 +65,19 @@ async def self(*args: tg.Value.Type) -> tg.Directory:
         },
     }
     options = await std.autotools.arg.build(arg, *args)
+    config = cast(dict[str, FileInput], options).pop("config", None)
     if options.get("sandbox") is False:
-        return await std.autotools.build.run(options)
-    return await std.autotools.build.build(options)
+        output = await std.autotools.build.run(options)
+    else:
+        output = await std.autotools.build.build(options)
+    if config is None:
+        return output
+
+    path = "bin/" + metadata["run"]
+    binary = tg.File.expect(await output.get(path))
+    env = {"LESSKEYIN": await tg.Mutation.set_if_unset(await tg.file(config))}
+    wrapped = await std.wrap.build(binary, {"env": env, "host": options["host"]})
+    return await tg.directory(output, {path: wrapped})
 
 
 default = self

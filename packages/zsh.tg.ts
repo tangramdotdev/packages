@@ -33,10 +33,13 @@ export function deps() {
 	});
 }
 
-export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
+export type Arg = std.autotools.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.Directory.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
-	const output = await std.autotools.build(
+	const options = await std.autotools.arg(
 		{
 			source: source(),
 			deps,
@@ -66,16 +69,20 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
+	const output = await std.autotools.build(arg);
 
 	// Zsh looks for its functions in the build directory unless `FPATH` is set.
-	const zsh = await std.wrap(output.get("bin/zsh").then(tg.File.expect), {
-		env: {
-			FPATH: tg.Mutation.suffix(
-				tg`${output}/share/zsh/${metadata.version}/functions`,
-				":",
-			),
-		},
-	});
+	const env: std.env.ArgObject = {
+		FPATH: await tg.Mutation.suffix(
+			tg`${output}/share/zsh/${metadata.version}/functions`,
+			":",
+		),
+	};
+	if (config !== undefined) {
+		env.ZDOTDIR = await tg.Mutation.setIfUnset(tg.directory(config));
+	}
+	const zsh = std.wrap(output.get("bin/zsh").then(tg.File.expect), { env });
 	return tg.directory(output, {
 		"bin/zsh": zsh,
 		[`bin/zsh-${metadata.version}`]: tg.symlink("zsh"),
@@ -105,6 +112,17 @@ export async function wrapScript(script: tg.File) {
 }
 
 export async function test() {
+	const configured = await self({
+		config: {
+			".zshenv": "greeting=hello\n",
+			".zshrc": 'greeting+=" world"\n',
+		},
+	});
+	const executable = await configured.get("bin/zsh").then(tg.File.expect);
+	await tg
+		.run({ executable, args: ["-ic", '[[ "$greeting" = "hello world" ]]'] })
+		.sandbox();
+
 	const spec = std.assert.defaultSpec(metadata);
 	await std.assert.pkg(self, spec);
 

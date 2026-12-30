@@ -44,6 +44,52 @@ A package can name an executable in its metadata without changing the output dir
 
 For a relative symlink in the output, pass a basename to a builder. For example, `rust.build({ source, run: "myExec" })` creates `bin/run` pointing to `myExec` in the same directory. The builder checks that the target is executable and preserves an existing `bin/run` by rejecting a conflicting request. Omitting `run` leaves the directory unchanged.
 
+## Configuring a program at runtime
+
+Pass `config` to the program's default export or `self`. Programs that read a single file accept `tg.File.Arg`, such as a string or an imported file. Programs that read a directory accept `tg.Directory.Arg`, such as a map of filenames to contents or an imported directory.
+
+```ts
+import git from "git" with { source: "../packages/packages/git.tg.ts" };
+import * as std from "std" with { source: "../packages/packages/std" };
+import zsh from "zsh" with { source: "../packages/packages/zsh.tg.ts" };
+import config from "./gitconfig" with { type: "file" };
+
+export function env() {
+    return std.env(
+        git({ config }),
+        zsh({ config: { ".zshenv": "export EDITOR=hx\n", ".zshrc": "alias ll='ls -l'\n" } }),
+    );
+}
+```
+
+Omit `config` to keep the program's usual behavior. To clear a config set by an earlier argument, use `git({ config }, { config: tg.Mutation.unset() })`. The package attaches the file or directory to the finished executable, so editing the config reuses the build. For toolchains, pass `config` to the toolchain itself, such as `rust({ config })` for Cargo. Python and Ruby skip runtime configuration in bootstrap mode.
+
+The configuration becomes part of a read-only artifact. Keep credentials and other private state out of it. The wrapper leaves `HOME` alone. The program may still read or write its usual state there.
+
+| Program | Configuration directory | Example entries |
+| --- | --- | --- |
+| eza | `EZA_CONFIG_DIR` | `theme.yml` |
+| GitHub CLI | `GH_CONFIG_DIR` | `config.yml` |
+| HTTPie | `HTTPIE_CONFIG_DIR` | `config.json` |
+| Poetry | `POETRY_CONFIG_DIR` | `config.toml` |
+| Sphinx | `sphinx-build -c` | `conf.py`, `_templates/` |
+| xh | `XH_CONFIG_DIR` | `config.json` |
+| Zsh | `ZDOTDIR` | `.zshenv`, `.zprofile`, `.zshrc` |
+
+| Programs | Configuration file |
+| --- | --- |
+| Bash, Dash, Fish, Nushell | Interactive Bash rc file, Dash `ENV`, Fish initialization script, Nushell `config.nu` |
+| Helix, Vim, Starship | Helix `config.toml`, Vim `vimrc`, Starship `starship.toml` |
+| Git, Delta | Global Git config, Git config with a `[delta]` section |
+| Bat, Bottom, fd, fzf, Less, ripgrep, Tealdeer | Bat options, Bottom TOML, fd ignore patterns, fzf options, Less key source, ripgrep options, Tealdeer TOML |
+| curl, Wget | curl options, `wgetrc` |
+| Bun, Go, Node.js, Rust, cargo-nextest | `bunfig.toml`, Go environment file, Node.js JSON, Cargo TOML, nextest user TOML |
+| Lua, Python, Ruby | Lua startup script, interactive Python startup script, IRB startup script |
+| docformatter, ESLint, isort, uv | `pyproject.toml`, `eslint.config.mjs`, `.isort.cfg`, `uv.toml` for uv and uvx |
+| APT, Autoconf, pacman, RPM | `apt.conf` for `apt-ftparchive`, `autom4te.cfg`, `pacman.conf`, `rpmrc` |
+| GnuPG, OpenSSL | `gpg.conf` for `gpg`, `openssl.cnf` for the command-line tools |
+| FoundationDB, NATS CLI, NATS Server, PostgreSQL, ScyllaDB, SQLite | `foundationdb.conf` for `fdbmonitor`, NATS context JSON, server config, `postgresql.conf` for `postgres`, Scylla YAML, startup SQL for `sqlite3` |
+
 ## Caching Autoconf checks
 
 `std.autotools.build` passes `--config-cache` when the default `configure` script advertises the option. Recursive configure scripts can then reuse checks through `config.cache` in the build directory. Each build starts with its own cache because dependencies and compiler flags can change the answers.

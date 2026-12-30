@@ -24,10 +24,12 @@ export async function source() {
 		.then(std.directory.unwrap);
 }
 
-export type Arg = std.autotools.Arg;
+export type Arg = std.autotools.Arg & {
+	config?: tg.File.Arg;
+};
 
-export function self(...args: tg.Args<Arg>) {
-	return std.autotools.build(
+export async function self(...args: tg.Args<Arg>) {
+	const options = await std.autotools.arg(
 		{
 			source: source(),
 			phases: {
@@ -42,6 +44,17 @@ export function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
+	const output = await std.autotools.build(arg);
+	if (config === undefined) return output;
+
+	const dash = await output.get("bin/dash").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/dash": std.wrap(dash, {
+			env: { ENV: tg.Mutation.setIfUnset(tg.file(config)) },
+			host: arg.host,
+		}),
+	});
 }
 
 export default self;

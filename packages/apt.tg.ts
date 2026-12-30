@@ -60,11 +60,14 @@ export function deps() {
 	});
 }
 
-export type Arg = cmake.BuildArg & std.deps.Arg<typeof deps>;
+export type Arg = cmake.BuildArg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
 	// Build only `apt-ftparchive` and the libraries it links, which generate the indexes of a repository. The package manager, its download methods, the documentation, the tests, and the translations are left out.
-	const arg = await cmake.arg(
+	const options = await cmake.arg(
 		{
 			deps,
 			source: source(),
@@ -91,6 +94,7 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
 	std.assert.supportedHost(arg.host, metadata);
 
 	// Point the Berkeley DB lookup at the dependency, since it searches only fixed include directories, and set the values that the configuration otherwise asks a Debian system for: the architecture tables of dpkg, the architecture, and the group of root.
@@ -120,10 +124,21 @@ export async function self(...args: tg.Args<Arg>) {
 			" ",
 		),
 	});
-	return cmake.build(
+	const output = await cmake.build(
 		{ ...arg, env },
 		{ phases: { configure: { args: configureArgs } } },
 	);
+	if (config === undefined) return output;
+
+	const aptFtparchive = await output
+		.get("bin/apt-ftparchive")
+		.then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/apt-ftparchive": std.wrap(aptFtparchive, {
+			env: { APT_CONFIG: tg.Mutation.setIfUnset(tg.file(config)) },
+			host: arg.host,
+		}),
+	});
 }
 
 export default self;
