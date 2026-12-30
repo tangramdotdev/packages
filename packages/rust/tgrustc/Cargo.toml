@@ -29,6 +29,7 @@ tangram_client = { default-features = false, git = "https://github.com/tangramdo
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = ["fs", "rt", "sync"] }
 which = "8"
+xattr = "1"
 
 [profile.release]
 codegen-units = 1

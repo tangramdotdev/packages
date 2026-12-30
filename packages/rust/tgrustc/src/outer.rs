@@ -15,6 +15,7 @@ use {
 	tokio::io::AsyncWriteExt as _,
 };
 
+mod reuse;
 #[cfg(test)]
 mod tests;
 
@@ -45,6 +46,7 @@ pub(crate) struct Spawned {
 struct Timing {
 	materialize: Duration,
 	prepare: Duration,
+	reused: usize,
 	spawn: Duration,
 }
 
@@ -76,10 +78,11 @@ fn emit_proxy_complete(
 	command_id: &tg::command::Id,
 ) {
 	let prepare_ms = timing.prepare.as_millis();
+	let reused = timing.reused;
 	let elapsed_ms = timing.spawn.as_millis();
 	let materialize_ms = timing.materialize.as_millis();
 	eprintln!(
-		"proxy_complete crate_name={display_name} cached={cached} prepare_ms={prepare_ms} elapsed_ms={elapsed_ms} materialize_ms={materialize_ms} process_id={process_id} command_id={command_id}"
+		"proxy_complete crate_name={display_name} cached={cached} prepare_ms={prepare_ms} elapsed_ms={elapsed_ms} materialize_ms={materialize_ms} process_id={process_id} command_id={command_id} reused_dirs={reused}"
 	);
 }
 
@@ -96,7 +99,12 @@ pub async fn run(args: Args) -> tg::Result<()> {
 
 	// Prepare the compiler, source, and environment for the sandbox.
 	let (source, executable) = future::try_join(source::checkin(&args, &cwd), driver()).await?;
-	let (mut env, toolchain_artifact, files) = build_env(&args.rustc, &source).await?;
+	let (environment, directories) = future::join(
+		build_env(&args.rustc, &source),
+		reuse::load(&args, &executable),
+	)
+	.await;
+	let (mut env, toolchain_artifact, files) = environment?;
 	let host_dirs = host_dirs(&env, &source, files);
 
 	// Procedural macros can open files relative to the crate when Cargo runs rustc there. Workspace members can have a different working directory.
@@ -127,6 +135,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		&cwd,
 		&host_dirs.directories,
 		crate::host_cargo(),
+		directories.as_ref(),
 	)
 	.await?;
 
@@ -144,6 +153,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	// and the arg and env rewriting.
 	let mut timing = Timing {
 		prepare: run_start.elapsed(),
+		reused: directories.as_ref().map_or(0, |dirs| dirs.reused.get()),
 		..Timing::default()
 	};
 
@@ -172,6 +182,8 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	if let Some(out_dir) = &args.out_dir {
 		metadata =
 			materialize_outputs(&output_dir, Path::new(out_dir), &host_dirs, reported).await?;
+
+		reuse::remember(&args, Path::new(out_dir), &process_id);
 
 		// Leave a launcher in place of a build script's executable, so that Cargo runs the build script through the runner.
 		if build_script {
@@ -836,6 +848,7 @@ async fn build_spawn_args(
 	cwd: &Path,
 	directories: &[InputPath],
 	host_cargo: bool,
+	reuse: Option<&reuse::Directories>,
 ) -> tg::Result<tg::value::Array> {
 	let rustc_template = tg::Template::builder()
 		.artifact(toolchain_artifact.clone())
@@ -859,7 +872,7 @@ async fn build_spawn_args(
 			let value = iter
 				.next()
 				.ok_or_else(|| tg::error!("-L was the last argument; expected a value"))?;
-			futures.push(search_path_args(value, links).boxed_local());
+			futures.push(search_path_args(value, links, reuse).boxed_local());
 			continue;
 		}
 		if let Some(value) = arg.strip_prefix("--extern=") {
@@ -867,7 +880,7 @@ async fn build_spawn_args(
 			continue;
 		}
 		if let Some(value) = arg.strip_prefix("-L") {
-			futures.push(search_path_args(value, links).boxed_local());
+			futures.push(search_path_args(value, links, reuse).boxed_local());
 			continue;
 		}
 		if arg == "--sysroot" || arg.starts_with("--sysroot=") {
@@ -1033,8 +1046,12 @@ async fn extern_args(value: &str) -> tg::Result<Vec<tg::Value>> {
 	Ok(vec!["--extern".to_owned().into(), value])
 }
 
-async fn search_path_args(value: &str, links: bool) -> tg::Result<Vec<tg::Value>> {
-	let Some(value) = rewrite_search_path(value, links).await? else {
+async fn search_path_args(
+	value: &str,
+	links: bool,
+	reuse: Option<&reuse::Directories>,
+) -> tg::Result<Vec<tg::Value>> {
+	let Some(value) = rewrite_search_path(value, links, reuse).await? else {
 		return Ok(Vec::new());
 	};
 	Ok(vec!["-L".to_owned().into(), value])
@@ -1057,7 +1074,11 @@ fn display_crate_name(crate_name: Option<&str>) -> String {
 // path (`.rlib`, `.rmeta`, `.so`, `.dylib`, `.a`). Anything else (notably
 // cargo's `.d` depfiles, whose content embeds per-process sandbox paths)
 // makes the checkin non-deterministic.
-async fn rewrite_search_path(value: &str, links: bool) -> tg::Result<Option<tg::Value>> {
+async fn rewrite_search_path(
+	value: &str,
+	links: bool,
+	reuse: Option<&reuse::Directories>,
+) -> tg::Result<Option<tg::Value>> {
 	let (prefix, path) = match value.split_once('=') {
 		Some((kind, p)) => (format!("{kind}="), p),
 		None => (String::new(), value),
@@ -1074,7 +1095,8 @@ async fn rewrite_search_path(value: &str, links: bool) -> tg::Result<Option<tg::
 	if !p.is_absolute() || !p.is_dir() {
 		return Ok(Some(tg::Value::String(value.to_owned())));
 	}
-	let artifact = checkin_loadable_search_path(p, links).await?;
+	let reuse = reuse.filter(|_| prefix == "dependency=" && !links);
+	let artifact = checkin_loadable_search_path(p, links, reuse).await?;
 	let template = tg::Template::with_components([
 		tg::template::Component::String(prefix),
 		tg::template::Component::Artifact(artifact),
@@ -1082,7 +1104,11 @@ async fn rewrite_search_path(value: &str, links: bool) -> tg::Result<Option<tg::
 	Ok(Some(tg::Value::Template(template)))
 }
 
-async fn checkin_loadable_search_path(p: &Path, links: bool) -> tg::Result<tg::Artifact> {
+async fn checkin_loadable_search_path(
+	p: &Path,
+	links: bool,
+	reuse: Option<&reuse::Directories>,
+) -> tg::Result<tg::Artifact> {
 	let loadable = |ext: &str| matches!(ext, "rlib" | "rmeta" | "so" | "dylib" | "a");
 	let mut dir = tokio::fs::read_dir(p)
 		.await
@@ -1107,6 +1133,11 @@ async fn checkin_loadable_search_path(p: &Path, links: bool) -> tg::Result<tg::A
 		paths.push((name, path));
 	}
 	retain_search_path_entries(&mut paths, links);
+	if let Some(directories) = reuse
+		&& let Some(directory) = reuse::find(directories, &paths)
+	{
+		return Ok(directory.into());
+	}
 	let entries = checkin_entries(paths).await?;
 	let directory = tg::directory::Builder::with_entries(entries).build();
 	Ok(tg::Artifact::Directory(directory))
