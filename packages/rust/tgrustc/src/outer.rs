@@ -113,7 +113,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	let build_script =
 		std::env::var_os("TGRUSTC_PROXY_BUILD_SCRIPTS").is_some() && args.is_build_script();
 	let test = std::env::var_os("TGRUSTC_PROXY_TESTS").is_some() && args.emits_executable();
-	if test && env.contains_key("OUT_DIR") {
+	if test {
 		env.insert("TGRUSTC_DRIVER".to_owned(), "test".to_owned().into());
 	}
 	if build_script || test {
