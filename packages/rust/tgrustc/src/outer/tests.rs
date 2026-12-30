@@ -564,3 +564,25 @@ fn only_installed_metadata_is_reported_once() {
 		format!("{diagnostic}{installed}\n{depfile}non-json\n").as_bytes()
 	);
 }
+
+#[test]
+fn only_plain_rust_libraries_can_skip_lock_processing() {
+	use tg::file::xattrs;
+	let tmp = tempfile::tempdir().unwrap();
+	let path = tmp.path().join("libtest.rlib");
+	std::fs::write(&path, b"library").unwrap();
+	let source = tg::Reference::with_object(tg::Directory::builder().build().id().into());
+	let write = |reference| {
+		xattrs::write_dependencies(&path, &[reference], xattrs::Options::default()).unwrap();
+	};
+	assert!(super::library_references(&path).is_none());
+	write(tg::Reference::with_path("source".into()));
+	assert!(super::library_references(&path).is_none());
+	write(source.clone());
+	assert_eq!(super::library_references(&path), Some(vec![source]));
+	let link = tmp.path().join("link.rmeta");
+	std::os::unix::fs::symlink(&path, &link).unwrap();
+	assert!(super::library_references(&link).is_none());
+	xattrs::write_lock(&path, b"existing").unwrap();
+	assert!(super::library_references(&path).is_none());
+}

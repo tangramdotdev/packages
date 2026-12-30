@@ -1197,11 +1197,42 @@ async fn checkin_entries(
 	paths: Vec<(String, PathBuf)>,
 ) -> tg::Result<BTreeMap<String, tg::Artifact>> {
 	let entries = future::try_join_all(paths.into_iter().map(|(name, path)| async move {
-		let artifact = checkin(&path).await?;
+		// Compiler libraries refer directly to their source and generated files.
+		// They have no specifiers to lock. Keep all ordinary checkin verification.
+		let lock = if library_references(&path).is_some() {
+			None
+		} else {
+			Some(tg::checkin::Lock::default())
+		};
+		let (artifact, _) = checkin_path(&path, lock).await?;
 		Ok::<_, tg::Error>((name, artifact))
 	}))
 	.await?;
 	Ok(entries.into_iter().collect())
+}
+
+// Limit the fast path to ordinary Rust library outputs with direct dependencies.
+fn library_references(path: &Path) -> Option<Vec<tg::Reference>> {
+	if !driver::is_library_output(path.file_name()?.to_str()?)
+		|| !path.symlink_metadata().ok()?.is_file()
+		|| tg::file::xattrs::read_lock(path).ok()?.is_some()
+		|| tg::file::xattrs::read_module(path).ok()?.is_some()
+	{
+		return None;
+	}
+	let dependencies = tg::file::xattrs::read(path).ok()?.dependencies?;
+	dependencies
+		.iter()
+		.all(|reference| {
+			matches!(reference.node(), tg::reference::Node::Id(_))
+				&& reference.export().is_none()
+				&& *reference.options()
+					== tg::reference::Options {
+						name: reference.options().name.clone(),
+						..Default::default()
+					}
+		})
+		.then_some(dependencies)
 }
 
 fn resolve_rustc(rustc: &str) -> tg::Result<PathBuf> {
@@ -1242,15 +1273,19 @@ pub(crate) fn prepend_sdk_to_path(env: &mut tg::value::Map, sdk: tg::Artifact) {
 }
 
 pub(crate) async fn checkin(path: &Path) -> tg::Result<tg::Artifact> {
-	let (artifact, _) = checkin_path(path).await?;
+	let (artifact, _) = checkin_path(path, Some(tg::checkin::Lock::default())).await?;
 	Ok(artifact)
 }
 
-async fn checkin_path(path: &Path) -> tg::Result<(tg::Artifact, tg::Template)> {
+async fn checkin_path(
+	path: &Path,
+	lock: Option<tg::checkin::Lock>,
+) -> tg::Result<(tg::Artifact, tg::Template)> {
 	let arg = tg::checkin::Arg {
 		options: tg::checkin::Options {
 			deterministic: true,
 			ignore: true,
+			lock,
 			root: true,
 			watch: Some(false),
 			..Default::default()
@@ -1375,7 +1410,7 @@ fn compiler_stderr(bytes: &[u8], mut metadata: Vec<PathBuf>) -> tg::Result<Vec<u
 
 // These paths have already been separated by the caller's argument/environment grammar.
 pub(crate) async fn template_from_path(path: &str) -> tg::Result<tg::Template> {
-	let (_, template) = checkin_path(Path::new(path)).await?;
+	let (_, template) = checkin_path(Path::new(path), Some(tg::checkin::Lock::default())).await?;
 	Ok(template)
 }
 
