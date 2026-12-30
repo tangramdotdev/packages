@@ -182,3 +182,33 @@ fn an_executable_in_a_target_directory_without_a_tag_finds_the_store() {
 	assert!(!root.join(".tangram").exists());
 	assert_eq!(profile_directory(&root.join("debug/deps")), None);
 }
+
+#[test]
+fn compiler_probes_keep_the_store_out_of_generated_files() {
+	let tmp = tempfile::tempdir().unwrap();
+	let store = tmp.path().join("store");
+	fs::create_dir(&store).unwrap();
+	for tagged in [false, true] {
+		let target = tmp.path().join(if tagged { "tagged" } else { "untagged" });
+		let profile = target.join("debug");
+		let generated = profile.join("build/probe/abc/out");
+		fs::create_dir_all(&generated).unwrap();
+		if tagged {
+			fs::write(target.join("CACHEDIR.TAG"), "").unwrap();
+		}
+		link_compiler_store(&store, &generated, Some(&generated)).unwrap();
+		assert!(!generated.join(".tangram").exists());
+		let root = if tagged { target } else { profile };
+		assert_eq!(fs::read_link(root.join(".tangram/store")).unwrap(), store);
+	}
+}
+
+#[test]
+fn compiler_probes_without_a_cargo_ancestor_still_link_the_store() {
+	let tmp = tempfile::tempdir().unwrap();
+	let store = tmp.path().join("store");
+	let output = tmp.path().join("out");
+	fs::create_dir(&store).unwrap();
+	link_compiler_store(&store, &output, Some(&output)).unwrap();
+	assert_eq!(fs::read_link(output.join(".tangram/store")).unwrap(), store);
+}
