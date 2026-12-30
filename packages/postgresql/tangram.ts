@@ -90,14 +90,21 @@ export function deps() {
 	});
 }
 
-export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
+export type Arg = std.autotools.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
-	const { deps: config, ...arg } = await std.autotools.arg(
-		{ deps, source: source() },
-		...args,
-	);
-	const depsEnv = await std.deps.env(config ?? undefined, arg, { utils: false });
+	const options = await std.autotools.arg({ deps, source: source() }, ...args);
+	const {
+		config,
+		deps: dependencies,
+		...arg
+	}: typeof options & Pick<Arg, "config"> = options;
+	const depsEnv = await std.deps.env(dependencies ?? undefined, arg, {
+		utils: false,
+	});
 	const os = std.triple.os(arg.host);
 	const configureArgs: tg.Unresolved<Array<tg.Template.Arg>> = [
 		"--disable-rpath",
@@ -127,11 +134,20 @@ export async function self(...args: tg.Args<Arg>) {
 		}
 	}
 
-	return await std.autotools.build({
+	const output = await std.autotools.build({
 		...arg,
 		env: std.env.compose(depsEnv, env),
 		phases: { configure: { args: configureArgs } },
 		setRuntimeLibraryPath: os === "darwin" || arg.build === arg.host,
+	});
+	if (config === undefined) return output;
+
+	const postgres = await output.get("bin/postgres").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/postgres": std.wrap(postgres, {
+			args: ["-c", tg`config_file=${tg.file(config)}`],
+			host: arg.host,
+		}),
 	});
 }
 
@@ -160,7 +176,9 @@ export async function testCross() {
 		triples?.includes(std.triple.archAndOs(host)),
 		`expected a PostgreSQL server for ${host}`,
 	);
-	const config = await directory.get("include/pg_config.h").then(tg.File.expect);
+	const config = await directory
+		.get("include/pg_config.h")
+		.then(tg.File.expect);
 	tg.assert(
 		(await config.text).includes("#define USE_ICU 1"),
 		"the cross-compiled PostgreSQL server lacks ICU support",

@@ -90,11 +90,14 @@ export function deps() {
 	});
 }
 
-export type Arg = cmake.BuildArg & std.deps.Arg<typeof deps>;
+export type Arg = cmake.BuildArg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
 	// Use OpenSSL for digests and signatures, and the legacy OpenPGP parser instead of Sequoia, so that the build needs neither Rust nor libgcrypt and `rpmsign` and `rpmkeys` can create and verify signatures with RSA, DSA, ECDSA, and Ed25519 keys. Leave out the manual pages, which need scdoc, the Python bindings, the plugins, OpenMP, the translations, and the integrations with SELinux, D-Bus, audit, fapolicyd, ACLs, and readline.
-	const arg = await cmake.arg(
+	const options = await cmake.arg(
 		{
 			deps,
 			source: source(),
@@ -123,6 +126,7 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
 	std.assert.supportedHost(arg.host, metadata);
 
 	// The linker needs rpath-link to find the libraries that librpm and librpmio link when it links the programs.
@@ -155,6 +159,10 @@ export async function self(...args: tg.Args<Arg>) {
 			continue;
 		}
 		wrapped[`bin/${name}`] = std.wrap(artifact, {
+			args:
+				config !== undefined && metadata.provides.binaries.includes(name)
+					? ["--rcfile", tg.file(config)]
+					: [],
 			env: {
 				MAGIC: tg.Mutation.setIfUnset(magic),
 				RPM_CONFIGDIR: tg.Mutation.setIfUnset(configDir),

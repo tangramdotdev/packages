@@ -48,10 +48,24 @@ export function deps() {
 	});
 }
 
-export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
+export type Arg = std.autotools.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
-export function self(...args: tg.Args<Arg>) {
-	return std.autotools.build({ source: source(), deps }, ...args);
+export async function self(...args: tg.Args<Arg>) {
+	const options = await std.autotools.arg({ source: source(), deps }, ...args);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
+	const output = await std.autotools.build(arg);
+	if (config === undefined) return output;
+
+	const sqlite3 = await output.get("bin/sqlite3").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/sqlite3": std.wrap(sqlite3, {
+			args: ["-init", tg.file(config)],
+			host: arg.host,
+		}),
+	});
 }
 
 export default self;

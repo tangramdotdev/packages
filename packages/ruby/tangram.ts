@@ -63,10 +63,14 @@ export function deps() {
 	});
 }
 
-export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
+export type Arg = std.autotools.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
-	const arg = await std.autotools.arg({ source: source() }, ...args);
+	const options = await std.autotools.arg({ source: source() }, ...args);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
 	const { build, host } = arg;
 	const sourceDir = await std.patch(arg.source, skipUpdateGems, arg);
 	const artifacts = await std.deps.artifacts(deps, arg);
@@ -159,7 +163,12 @@ export async function self(...args: tg.Args<Arg>) {
 	for (const name of binNames) {
 		bin = tg.directory(bin, {
 			[name]: std.wrap({
-				env: std.env.compose(libYamlArtifact ?? null),
+				env: std.env.compose(
+					libYamlArtifact ?? null,
+					name === "irb" && config !== undefined
+						? { IRBRC: tg.Mutation.setIfUnset(tg.file(config)) }
+						: null,
+				),
 				executable: tg.symlink(tg`${ruby}/bin/${name}`),
 				interpreter: rubyBin,
 			}),

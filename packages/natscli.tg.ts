@@ -30,10 +30,12 @@ export function source() {
 	});
 }
 
-export type Arg = go.Arg;
+export type Arg = go.Arg & {
+	config?: tg.File.Arg;
+};
 
-export function self(...args: tg.Args<Arg>) {
-	return go.build(
+export async function self(...args: tg.Args<Arg>) {
+	const { config, ...arg }: go.ResolvedArg & Arg = await go.arg(
 		{
 			source: source(),
 			cgo: false,
@@ -44,6 +46,20 @@ export function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const output = await go.build(arg);
+	if (config === undefined) return output;
+
+	const nats = await output.get("bin/nats").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/nats": std.wrap(nats, {
+			env: {
+				NATS_CONTEXT: tg.Mutation.setIfUnset(
+					tg`${tg.directory({ "context.json": tg.file(config) })}/context.json`,
+				),
+			},
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;

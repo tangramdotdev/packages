@@ -35,7 +35,8 @@ export async function source() {
 	});
 }
 
-type Arg = std.args.Execution & {
+export type Arg = std.args.Execution & {
+	config?: tg.Directory.Arg;
 	build?: string;
 	python?: python.BuildArg;
 	host?: string;
@@ -44,11 +45,12 @@ type Arg = std.args.Execution & {
 
 export async function self(...args: tg.Args<Arg>) {
 	const {
+		config,
 		python: overrides = {},
 		source: source_,
 		...options
 	} = await std.packages.applyArgs<Arg>(...args);
-	return python.build(
+	const output = await python.build(
 		{
 			...options,
 			source: source_ ?? source(),
@@ -57,6 +59,18 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		overrides,
 	);
+	if (config === undefined) return output;
+
+	const directory = tg.directory(config);
+	const bin: Record<string, tg.Unresolved<tg.File>> = {};
+	for (const name of metadata.provides.binaries) {
+		const binary = await output.get(`bin/${name}`).then(tg.File.expect);
+		bin[name] = std.wrap(binary, {
+			env: { HTTPIE_CONFIG_DIR: tg.Mutation.setIfUnset(directory) },
+			host: options.host,
+		});
+	}
+	return tg.directory(output, { bin });
 }
 
 export default self;

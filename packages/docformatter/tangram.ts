@@ -31,7 +31,8 @@ export function source() {
 	});
 }
 
-type Arg = {
+export type Arg = {
+	config?: tg.File.Arg;
 	build?: string;
 	host?: string;
 	source?: tg.Directory;
@@ -40,18 +41,33 @@ type Arg = {
 export async function self(...args: tg.Args<Arg>) {
 	const {
 		build,
+		config,
 		host,
 		source: source_,
 	} = await std.packages.applyArgs<Arg>(...args);
 
 	// Exclude untokenize from pip requirements - it can't build on Python 3.14.
 	// Vendor it as a pure Python module instead.
-	return poetry.build({
+	const output = await poetry.build({
 		build,
 		source: source_ ?? (await source()),
 		host,
 		exclude: ["untokenize"],
 		sitePackages: { "untokenize.py": untokenizeModule },
+	});
+	if (config === undefined) return output;
+
+	const docformatter = await output
+		.get("bin/docformatter")
+		.then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/docformatter": std.wrap(docformatter, {
+			args: [
+				"--config",
+				tg`${tg.directory({ "pyproject.toml": tg.file(config) })}/pyproject.toml`,
+			],
+			host,
+		}),
 	});
 }
 

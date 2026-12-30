@@ -32,10 +32,12 @@ function source() {
 	});
 }
 
-export type Arg = std.autotools.Arg;
+export type Arg = std.autotools.Arg & {
+	config?: tg.File.Arg;
+};
 
 export async function self(...args: tg.Args<Arg>) {
-	const arg = await std.autotools.arg(
+	const options = await std.autotools.arg(
 		{
 			source: source(),
 			buildInTree: true,
@@ -44,6 +46,7 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
 
 	// Build the OS/arch-specific configure command.
 	const { arch: hostArch, os: hostOs } = std.triple.components(arg.host);
@@ -86,9 +89,17 @@ export async function self(...args: tg.Args<Arg>) {
 	});
 
 	// Replace the `c_rehash` perl script with the `rehash` command of the `openssl` executable, which is its C implementation and runs wherever the package does.
-	const openssl = output.get("bin/openssl").then(tg.File.expect);
+	const binary = output.get(`bin/${metadata.run}`).then(tg.File.expect);
+	const openssl =
+		config === undefined
+			? binary
+			: std.wrap(binary, {
+					env: { OPENSSL_CONF: tg.Mutation.setIfUnset(tg.file(config)) },
+					host: arg.host,
+				});
 
 	return tg.directory(output, {
+		[`bin/${metadata.run}`]: openssl,
 		["bin/c_rehash"]: std.wrap(openssl, { args: ["rehash"], host: arg.host }),
 		["share/pkgconfig"]: tg.symlink("../lib/pkgconfig"),
 	});

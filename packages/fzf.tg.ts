@@ -28,10 +28,25 @@ export function source() {
 	});
 }
 
-export type Arg = go.Arg;
+export type Arg = go.Arg & {
+	config?: tg.File.Arg;
+};
 
-export function self(...args: tg.Args<Arg>) {
-	return go.build({ source: source() }, ...args);
+export async function self(...args: tg.Args<Arg>) {
+	const { config, ...arg }: go.ResolvedArg & Arg = await go.arg(
+		{ source: source() },
+		...args,
+	);
+	const output = await go.build(arg);
+	if (config === undefined) return output;
+
+	const fzf = await output.get("bin/fzf").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/fzf": std.wrap(fzf, {
+			env: { FZF_DEFAULT_OPTS_FILE: tg.Mutation.setIfUnset(tg.file(config)) },
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;

@@ -27,10 +27,12 @@ export function source() {
 	});
 }
 
-export type Arg = go.Arg;
+export type Arg = go.Arg & {
+	config?: tg.Directory.Arg;
+};
 
-export function self(...args: tg.Args<Arg>) {
-	return go.build(
+export async function self(...args: tg.Args<Arg>) {
+	const { config, ...arg }: go.ResolvedArg & Arg = await go.arg(
 		{
 			source: source(),
 			cgo: false,
@@ -42,6 +44,16 @@ export function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const output = await go.build(arg);
+	if (config === undefined) return output;
+
+	const gh = await output.get("bin/gh").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/gh": std.wrap(gh, {
+			env: { GH_CONFIG_DIR: tg.directory(config) },
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;

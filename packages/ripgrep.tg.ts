@@ -36,12 +36,27 @@ export function deps() {
 	});
 }
 
-export type Arg = cargo.Arg & std.deps.Arg<typeof deps>;
+export type Arg = cargo.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
-	const arg = await cargo.arg({ deps, source: source() }, ...args);
+	const { config, ...arg }: cargo.ResolvedArg & Arg = await cargo.arg(
+		{ deps, source: source() },
+		...args,
+	);
 	const enabled = await std.deps.enabled(deps, arg, "pcre2");
-	return cargo.build(arg, { features: enabled ? ["pcre2"] : [] });
+	const output = await cargo.build(arg, { features: enabled ? ["pcre2"] : [] });
+	if (config === undefined) return output;
+
+	const rg = await output.get("bin/rg").then(tg.File.expect);
+	return tg.directory(output, {
+		"bin/rg": std.wrap(rg, {
+			env: { RIPGREP_CONFIG_PATH: tg.Mutation.setIfUnset(tg.file(config)) },
+			host: arg.target ?? arg.host,
+		}),
+	});
 }
 
 export default self;
@@ -54,6 +69,11 @@ export async function runtime(...args: tg.Args<Arg>) {
 }
 
 export async function test() {
+	const directory = await self({ config: "--ignore-case\n" });
+	const executable = await directory.get("bin/rg").then(tg.File.expect);
+	const input = tg.file("Tangram\n");
+	await tg.run({ executable, args: ["--quiet", "tangram", input] }).sandbox();
+
 	const spec = std.assert.defaultSpec(metadata);
 	return await std.assert.pkg(self, spec);
 }

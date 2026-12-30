@@ -15,12 +15,13 @@ export const metadata = {
 };
 
 export type Arg = {
+	config?: tg.File.Arg;
 	host?: string;
 };
 
 /** Download a pre-compiled binary and wrap it. */
 export async function self(...args: tg.Args<Arg>) {
-	const { host: host_ } = await std.packages.applyArgs<Arg>(...args);
+	const { config, host: host_ } = await std.packages.applyArgs<Arg>(...args);
 	const { name, version } = metadata;
 	const tag = `${name}-v${version}`;
 	const host = host_ ?? std.triple.host();
@@ -44,7 +45,14 @@ export async function self(...args: tg.Args<Arg>) {
 		.then(tg.File.expect)
 		.then((f) => tg.file(f, { executable: true }));
 	return tg.directory({
-		"bin/bun": std.wrap(bun),
+		[`bin/${metadata.run}`]: std.wrap(bun, {
+			args:
+				config === undefined
+					? []
+					: [
+							tg`--config=${tg.directory({ "bunfig.toml": tg.file(config) })}/bunfig.toml`,
+						],
+		}),
 		"bin/bunx": tg.symlink("bun"),
 	});
 }
@@ -64,6 +72,14 @@ const binaryChecksums: { [key: string]: tg.Checksum } = {
 };
 
 export async function test() {
+	const directory = await self({ config: '[define]\n"ANSWER" = "42"\n' });
+	const executable = await directory
+		.get(`bin/${metadata.run}`)
+		.then(tg.File.expect);
+	await tg
+		.run({ executable, args: ["-e", "if (ANSWER !== 42) process.exit(1)"] })
+		.sandbox();
+
 	const spec = std.assert.defaultSpec(metadata);
 	return await std.assert.pkg(self, spec);
 }

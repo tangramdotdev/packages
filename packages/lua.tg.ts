@@ -30,10 +30,12 @@ export function source() {
 		.then(std.directory.unwrap);
 }
 
-export type Arg = std.autotools.Arg;
+export type Arg = std.autotools.Arg & {
+	config?: tg.File.Arg;
+};
 
 export async function self(...args: tg.Args<Arg>) {
-	const arg = await std.autotools.arg(
+	const options = await std.autotools.arg(
 		{
 			buildInTree: true,
 			order: ["prepare", "build", "install"],
@@ -42,6 +44,7 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
 
 	// Build without readline, build the static library as position independent code, so that shared libraries such as librpmio can link it, and write a pkg-config file, which the upstream Makefile does not install.
 	const platform =
@@ -67,9 +70,19 @@ Cflags: -I\${includedir}
 	});
 	const output = await std.autotools.build({ ...arg, phases });
 	const pkgConfigFile = tg.file(pkgConfig);
-	return tg.directory(output, {
+	const directory = await tg.directory(output, {
 		["lib/pkgconfig/lua.pc"]: pkgConfigFile,
 		[`lib/pkgconfig/lua${majorMinor}.pc`]: tg.symlink("lua.pc"),
+	});
+	if (config === undefined) return directory;
+
+	const path = `bin/${metadata.run}`;
+	const binary = await output.get(path).then(tg.File.expect);
+	return tg.directory(directory, {
+		[path]: std.wrap(binary, {
+			env: { LUA_INIT: tg.Mutation.setIfUnset(tg`@${tg.file(config)}`) },
+			host: arg.host,
+		}),
 	});
 }
 

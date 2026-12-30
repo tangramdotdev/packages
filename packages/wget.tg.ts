@@ -46,10 +46,13 @@ export function deps() {
 	});
 }
 
-export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
+export type Arg = std.autotools.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
-	const arg = await std.autotools.arg(
+	const options = await std.autotools.arg(
 		{
 			source: source(),
 			deps,
@@ -59,6 +62,7 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
 
 	const setRuntimeLibraryPath =
 		std.triple.os(arg.host) === "linux" ? true : arg.setRuntimeLibraryPath;
@@ -71,6 +75,10 @@ export async function self(...args: tg.Args<Arg>) {
 	// Wrap the binary to include the CA certificates.
 	const wgetFile = tg.File.expect(await output.get("bin/wget"));
 	const wrappedWget = std.wrap(wgetFile, {
+		env:
+			config === undefined
+				? {}
+				: { WGETRC: tg.Mutation.setIfUnset(tg.file(config)) },
 		args: [tg`--ca-certificate=${std.caCertificates()}/cacert.pem`],
 	});
 	return tg.directory(output, {

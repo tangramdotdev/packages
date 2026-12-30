@@ -51,10 +51,13 @@ export function deps() {
 	});
 }
 
-export type Arg = std.autotools.Arg & std.deps.Arg<typeof deps>;
+export type Arg = std.autotools.Arg &
+	std.deps.Arg<typeof deps> & {
+		config?: tg.File.Arg;
+	};
 
 export async function self(...args: tg.Args<Arg>) {
-	const arg = await std.autotools.arg(
+	const options = await std.autotools.arg(
 		{
 			source: source(),
 			deps,
@@ -67,7 +70,7 @@ export async function self(...args: tg.Args<Arg>) {
 		},
 		...args,
 	);
-
+	const { config, ...arg }: typeof options & Pick<Arg, "config"> = options;
 	const setRuntimeLibraryPath =
 		std.triple.os(arg.host) === "linux" ? true : arg.setRuntimeLibraryPath;
 
@@ -87,17 +90,16 @@ export async function self(...args: tg.Args<Arg>) {
 		...(setRuntimeLibraryPath !== undefined ? { setRuntimeLibraryPath } : {}),
 	});
 
-	// Wrap the git binary with GIT_EXEC_PATH so it can find its helper programs.
-	const wrappedGit = await std.wrap(
-		tg.symlink({ artifact: output, path: "bin/git" }),
-		{
+	const path = `bin/${metadata.run}`;
+	return tg.directory(output, {
+		[path]: std.wrap(tg.symlink({ artifact: output, path }), {
 			env: {
 				GIT_EXEC_PATH: tg`${output}/libexec/git-core`,
+				...(config === undefined
+					? {}
+					: { GIT_CONFIG_GLOBAL: tg.Mutation.setIfUnset(tg.file(config)) }),
 			},
-		},
-	);
-	return tg.directory(output, {
-		["bin/git"]: wrappedGit,
+		}),
 	});
 }
 

@@ -76,7 +76,12 @@ export const metadata = {
 };
 
 import { distribution, VERSION } from "./compiler.tg.ts";
-import { configure, rustTriple, tools, type ToolchainArg } from "./tools.tg.ts";
+import {
+	configure,
+	rustTriple,
+	tools,
+	type Arg as ToolchainArg,
+} from "./tools.tg.ts";
 export { rustTriple, type ToolchainArg, VERSION };
 
 export async function self(...args: tg.Args<ToolchainArg>) {

@@ -40,16 +40,31 @@ export function source() {
 	});
 }
 
-export type Arg = std.args.BasePackageArg;
+export type Arg = std.args.BasePackageArg & {
+	config?: tg.Directory.Arg;
+};
 
 export async function self(...args: tg.Args<Arg>) {
-	const { source: source_, ...options } = await std.packages.applyArgs<Arg>(
-		...args,
-	);
-	return python.build({
+	const {
+		config,
+		source: source_,
+		...options
+	} = await std.packages.applyArgs<Arg>(...args);
+	const output = await python.build({
 		...options,
 		source: source_ ?? source(),
 		python: { requirements },
+	});
+	if (config === undefined) return output;
+
+	const sphinxBuild = await output
+		.get(`bin/${metadata.run}`)
+		.then(tg.File.expect);
+	return tg.directory(output, {
+		[`bin/${metadata.run}`]: std.wrap(sphinxBuild, {
+			args: ["-c", tg.directory(config)],
+			host: options.host,
+		}),
 	});
 }
 

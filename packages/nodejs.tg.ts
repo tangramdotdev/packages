@@ -14,6 +14,7 @@ export const metadata = {
 };
 
 export type ToolchainArg = {
+	config?: tg.File.Arg;
 	/** An optional openssl.cnf file. Empty by default. */
 	opensslCnf?: tg.File | tg.Symlink;
 	host?: string;
@@ -80,9 +81,13 @@ export async function self(...args: tg.Args<ToolchainArg>) {
 	const opensslCnf = resolved.opensslCnf ?? tg.file``;
 
 	const unwrapped = artifact
-		.then((d) => d.get("bin/node"))
+		.then((d) => d.get(`bin/${metadata.run}`))
 		.then(tg.File.expect);
 	const wrapped = std.wrap(unwrapped, {
+		args:
+			resolved.config === undefined
+				? []
+				: [tg`--experimental-config-file=${tg.file(resolved.config)}`],
 		env: {
 			SSL_CERT_FILE: tg`${std.caCertificates()}/cacert.pem`,
 			OPENSSL_CONF: opensslCnf,
@@ -90,7 +95,7 @@ export async function self(...args: tg.Args<ToolchainArg>) {
 	});
 
 	return tg.directory(artifact, {
-		["bin/node"]: wrapped,
+		[`bin/${metadata.run}`]: wrapped,
 	});
 }
 

@@ -17,6 +17,10 @@ export type ToolchainArg = {
 	sdk?: std.sdk.Arg;
 };
 
+export type Arg = ToolchainArg & {
+	config?: tg.File.Arg;
+};
+
 export function rustTriple(triple: string): string {
 	return std.sdk.canonicalTriple(triple);
 }
@@ -27,12 +31,8 @@ export async function tools(...args: tg.Args<ToolchainArg>) {
 }
 
 /** Configure the compilers and SDKs shared by the toolchain and the standalone Rust directory. */
-export async function configure(...args: tg.Args<ToolchainArg>) {
-	const arg = await tg.Args.apply<
-		ToolchainArg,
-		tg.ValueOrMaybeMutationMap<ToolchainArg>,
-		ToolchainArg
-	>({
+export async function configure(...args: tg.Args<Arg>) {
+	const arg = await tg.Args.apply<Arg, tg.ValueOrMaybeMutationMap<Arg>, Arg>({
 		args,
 		map: (arg) => arg,
 		reduce: { sdk: std.sdk.mergeArg, targets: "append" },
@@ -82,12 +82,17 @@ export async function configure(...args: tg.Args<ToolchainArg>) {
 	} else if (direct) {
 		env.RUSTC_WRAPPER = await tg.Mutation.setIfUnset(direct);
 	}
+	const binary = rust.get("bin/cargo").then(tg.File.expect);
+	const cargoArgs =
+		arg.config === undefined ? [] : ["--config", tg.file(arg.config)];
 	const cargo =
 		proxy || crossTarget
 			? std.wrap(std.wrap.defaultShell({ includeUtils: false }), {
 					args: [
 						cargoScript,
-						tg`${rust}/bin/cargo`,
+						arg.config === undefined
+							? tg`${rust}/bin/cargo`
+							: std.wrap(binary, { args: cargoArgs, host }),
 						proxy ? tg`${proxy}/bin/tgrustc` : "",
 						direct ?? "",
 						crossTarget,
@@ -96,7 +101,7 @@ export async function configure(...args: tg.Args<ToolchainArg>) {
 					],
 					env,
 				})
-			: std.wrap(rust.get("bin/cargo").then(tg.File.expect), { env });
+			: std.wrap(binary, { args: cargoArgs, env });
 
 	// Give plain rustc the SDK linker without changing the compiler Cargo passes to its wrappers.
 	const rustc = linux
