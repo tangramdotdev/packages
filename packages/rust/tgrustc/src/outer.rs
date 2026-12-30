@@ -319,7 +319,7 @@ async fn build_env(
 	let mut env = environment().await?;
 	let variables = live_variables(&env);
 	let values = future::try_join_all(variables.map(|(name, raw)| async move {
-		let value = proxy::environment_value(&name, &raw, template_from_path).await?;
+		let value = proxy::environment_value(&name, &raw, template_from_root).await?;
 		Ok::<_, tg::Error>((name, value))
 	}));
 
@@ -731,7 +731,7 @@ async fn dir_env_value(key: &str) -> tg::Result<Option<tg::Value>> {
 	};
 	let path = Path::new(&path_str);
 	if !path.is_absolute() || !path.is_dir() {
-		return proxy::environment_value(key, &path_str, template_from_path)
+		return proxy::environment_value(key, &path_str, template_from_root)
 			.await
 			.map(Some);
 	}
@@ -904,7 +904,7 @@ async fn build_spawn_args(
 		let future = async move {
 			let value = rewrite_arg(&raw, source, cwd);
 			let value = if let tg::Value::String(raw) = &value {
-				proxy::template_from_string(raw, template_from_path)
+				proxy::template_from_string(raw, template_from_root)
 					.await?
 					.into()
 			} else {
@@ -1049,7 +1049,7 @@ async fn rewrite_search_path(value: &str, links: bool) -> tg::Result<Option<tg::
 	};
 	let p = Path::new(path);
 	if proxy::is_artifact_path(p)? {
-		let template = proxy::template_from_string(value, template_from_path).await?;
+		let template = proxy::template_from_string(value, template_from_root).await?;
 		return Ok(Some(template.into()));
 	}
 	// For a target unit, Cargo's new build-dir layout passes a host `dependency=` directory that it never creates. Rustc ignores a missing search directory, so drop it rather than let its absolute path vary the command.
@@ -1362,4 +1362,16 @@ fn compiler_stderr(bytes: &[u8], mut metadata: Vec<PathBuf>) -> tg::Result<Vec<u
 pub(crate) async fn template_from_path(path: &str) -> tg::Result<tg::Template> {
 	let (_, template) = checkin_path(Path::new(path)).await?;
 	Ok(template)
+}
+
+// The shared rewriter passes just the store root, leaving any suffix
+// in the template. Select its handle from the declared Cargo inputs.
+pub(crate) async fn template_from_root(path: &str) -> tg::Result<tg::Template> {
+	let id = Path::new(path)
+		.file_name()
+		.and_then(|name| name.to_str())
+		.and_then(|name| name.parse().ok())
+		.ok_or_else(|| tg::error!("expected a store root"))?;
+	let artifact = crate::inputs::get(&id).await?;
+	Ok(tg::Template::builder().artifact(artifact).build())
 }

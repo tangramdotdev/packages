@@ -93,7 +93,7 @@ pub async fn run(kind: Kind) -> tg::Result<()> {
 	let mut args = vec![tg::Value::Template(binary_template)];
 	for arg in extra_args {
 		args.push(
-			proxy::template_from_string(&arg, outer::template_from_path)
+			proxy::template_from_string(&arg, outer::template_from_root)
 				.await?
 				.into(),
 		);
@@ -303,7 +303,7 @@ async fn build_env(
 		let value = if is_exported_path(&name, &raw).await? {
 			tg::Value::Template(outer::template_from_path(&raw).await?)
 		} else {
-			proxy::environment_value(&name, &raw, outer::template_from_path).await?
+			proxy::environment_value(&name, &raw, outer::template_from_root).await?
 		};
 		Ok::<_, tg::Error>((name, value))
 	}));
@@ -431,7 +431,7 @@ async fn library_path(value: &str) -> tg::Result<tg::Template> {
 		}
 		let path = Path::new(entry);
 		if !path.is_absolute() || !path.is_dir() || proxy::is_artifact_path(path)? {
-			let entry = proxy::template_from_string(entry, outer::template_from_path).await?;
+			let entry = proxy::template_from_string(entry, outer::template_from_root).await?;
 			template = template.components(entry.components);
 			continue;
 		}
