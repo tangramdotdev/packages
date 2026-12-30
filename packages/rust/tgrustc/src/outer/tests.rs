@@ -1,7 +1,7 @@
 use {
 	super::{
-		DepfilePaths, build_spawn_args, escape_depfile_env_value, host_codegen_option, inherited,
-		is_extern_sibling, remove_reported_metadata, retain_search_path_entries,
+		DepfilePaths, InputPath, build_spawn_args, escape_depfile_env_value, host_codegen_option,
+		inherited, is_extern_sibling, is_metadata_notification, retain_search_path_entries,
 		rewrite_depfile_contents, rewrite_depfile_paths, rewrite_dir_references,
 		unescape_depfile_env_value,
 	},
@@ -136,7 +136,7 @@ fn depfile_paths_use_host_dirs() {
 	let artifact: tg::Artifact = tg::Directory::with_entries(BTreeMap::new()).into();
 	let id = artifact.id();
 	let host_dirs = DepfilePaths {
-		directories: vec![(id.to_string(), PathBuf::from("/target/build/out"))],
+		directories: vec![InputPath::new(&artifact, "/target/build/out", "")],
 		relative_out_dir: None,
 	};
 	for store in SANDBOX_STORES {
@@ -157,7 +157,7 @@ fn depfile_paths_escape_host_dirs() {
 	let artifact: tg::Artifact = tg::Directory::with_entries(BTreeMap::new()).into();
 	let id = artifact.id();
 	let host_dirs = DepfilePaths {
-		directories: vec![(id.to_string(), PathBuf::from("/target dir/out"))],
+		directories: vec![InputPath::new(&artifact, "/target dir/out", "")],
 		relative_out_dir: None,
 	};
 	for store in SANDBOX_STORES {
@@ -199,15 +199,9 @@ fn depfile_paths_restore_grafted_outputs_and_relative_environment() {
 	);
 	let host_dirs = DepfilePaths {
 		directories: vec![
-			(
-				format!("{id}/app/../.tgrustc-out-dir"),
-				PathBuf::from("/target dir/out"),
-			),
-			(
-				format!("{id}/.tgrustc-out-dir"),
-				PathBuf::from("/target dir/out"),
-			),
-			(id.to_string(), PathBuf::from("/project")),
+			InputPath::new(&artifact, "/target dir/out", "/app/../.tgrustc-out-dir"),
+			InputPath::new(&artifact, "/target dir/out", "/.tgrustc-out-dir"),
+			InputPath::new(&artifact, "/project", ""),
 		],
 		relative_out_dir: Some((
 			"../../target dir/out".to_owned(),
@@ -256,7 +250,7 @@ fn depfile_rewrite_skips_other_compilations() {
 	std::fs::write(out_dir.path().join("other.d"), &contents).unwrap();
 	let depfiles = vec!["this.d".to_owned()];
 	let host_dirs = DepfilePaths {
-		directories: vec![(id.to_string(), PathBuf::from("/target/build/out"))],
+		directories: vec![InputPath::new(&artifact, "/target/build/out", "")],
 		relative_out_dir: None,
 	};
 	crate::runtime()
@@ -467,8 +461,14 @@ fn host_linker_options_preserve_artifact_references() {
 #[tokio::test]
 async fn remap_path_prefixes_follow_the_checked_in_inputs() {
 	let path = Path::new("/work=space/packages/member");
-	let source = Source::new(tg::Directory::builder().build().into(), path);
-	let directories = [(source.artifact.id().to_string(), path.to_owned())];
+	let ancestors = [
+		tg::process::Id::new().into(),
+		tg::directory::Id::new(b"source").into(),
+	];
+	let id = tg::directory::Id::new(b"member");
+	let artifact = tg::Artifact::with_id_and_ancestors(id.into(), &ancestors);
+	let source = Source::new(artifact, path);
+	let directories = [InputPath::new(&source.artifact, path, "/member")];
 	let mut args = compiler_args(&[
 		"--remap-path-scope=object",
 		"--remap-path-prefix",
@@ -482,11 +482,16 @@ async fn remap_path_prefixes_follow_the_checked_in_inputs() {
 	let spawn = build_spawn_args(&args, &source.artifact, &source, path, &directories, false)
 		.await
 		.unwrap();
+	let tg::Value::Template(mapping) = &spawn[2] else {
+		panic!("expected a path mapping");
+	};
+	let input = mapping.artifacts().next().unwrap();
+	assert_eq!(input.state().ancestors(), ancestors);
 	assert_eq!(
 		spawn[1..].iter().map(render).collect::<Vec<_>>(),
 		[
 			"--remap-path-scope=object",
-			"--remap-path-prefix=/checked-in-out=packages/member",
+			"--remap-path-prefix=/checked-in-out/member=packages/member",
 			"--remap-path-prefix=/other=/cargo/build-dir",
 			"--remap-path-prefix=/work=space/packages/member2=/other",
 			"--remap-path-prefix=relative=/relative",
@@ -542,27 +547,17 @@ fn externs_hold_only_the_metadata_when_cargo_names_it() {
 }
 
 #[test]
-fn reported_metadata_stays_in_place_only_if_the_output_holds_the_same_metadata() {
-	let reported = tg::Artifact::from(tg::File::with_contents("reported"));
-	let other = tg::Artifact::from(tg::File::with_contents("other"));
-	let library = tg::Artifact::from(tg::File::with_contents("library"));
-	let entries = |metadata: Option<&tg::Artifact>| {
-		let mut entries = BTreeMap::from([("liba-1.rlib".to_owned(), library.clone())]);
-		if let Some(metadata) = metadata {
-			entries.insert("liba-1.rmeta".to_owned(), metadata.clone());
-		}
-		entries
-	};
-	for (metadata, same, names) in [
-		(Some(&reported), true, &["liba-1.rlib"][..]),
-		(Some(&other), false, &["liba-1.rlib", "liba-1.rmeta"]),
-		(None, true, &["liba-1.rlib"]),
+fn a_failed_compilation_suppresses_only_the_metadata_notification() {
+	assert!(is_metadata_notification(
+		br#"{"$message_type":"artifact","artifact":"/output/build/liba-1.rmeta","emit":"metadata"}
+"#,
+	));
+	for line in [
+		&br#"{"$message_type":"artifact","artifact":"/output/build/a-1.d","emit":"dep-info"}"#[..],
+		br#"{"$message_type":"diagnostic","message":"failed to link"}"#,
+		b"error: failed to link",
+		b"",
 	] {
-		let mut entries = entries(metadata);
-		assert_eq!(
-			remove_reported_metadata(&mut entries, "liba-1.rmeta", &reported),
-			same,
-		);
-		assert_eq!(entries.into_keys().collect::<Vec<_>>(), names);
+		assert!(!is_metadata_notification(line));
 	}
 }

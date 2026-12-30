@@ -141,11 +141,6 @@ impl Args {
 			|| self.passthrough.iter().any(|arg| arg == "--test")
 	}
 
-	// Whether rustc writes the metadata of the compilation, which Cargo reads to start the crate's dependents before rustc generates code.
-	pub fn emits_metadata(&self) -> bool {
-		self.values("--emit").contains(&"metadata")
-	}
-
 	// Whether the compilation links its dependencies, which then must have their libraries rather than only their metadata. A compilation of a library that does not link, which is an `rlib`, needs only the metadata of its dependencies.
 	pub fn links(&self) -> bool {
 		let crate_types = self.values("--crate-type");

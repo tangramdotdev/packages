@@ -108,7 +108,7 @@ pub async fn run(kind: Kind) -> tg::Result<()> {
 		command_id,
 		outcome,
 		process_id,
-	} = outer::spawn(process_arg, None).await?;
+	} = outer::spawn(process_arg).await?;
 	let elapsed_ms = start.elapsed().as_millis();
 	eprintln!(
 		"{event} crate_name={crate_name} cached={cached} elapsed_ms={elapsed_ms} process_id={process_id} command_id={command_id}"
@@ -158,13 +158,13 @@ fn substitutions(
 	source_dir: &Path,
 	sandbox_store: &Path,
 	store: &Path,
-	files: &[(String, PathBuf)],
+	files: &[outer::InputPath],
 ) -> Vec<(String, String)> {
 	let relative_out_dir = source::relative_path(Path::new(manifest_dir), Path::new(out_dir));
 	let sandbox_store = sandbox_store.display().to_string();
-	let files = files.iter().map(|(sandbox, path)| {
-		let sandbox = format!("{sandbox_store}/{sandbox}");
-		(sandbox, path.display().to_string())
+	let files = files.iter().map(|input| {
+		let sandbox = input.sandbox_path(&sandbox_store);
+		(sandbox, input.host.display().to_string())
 	});
 	files
 		.chain([
@@ -214,7 +214,7 @@ async fn build_env(
 	path: &Path,
 	source_template: tg::Template,
 	manifest_subpath: &str,
-) -> tg::Result<(tg::value::Map, Vec<(String, PathBuf)>)> {
+) -> tg::Result<(tg::value::Map, Vec<outer::InputPath>)> {
 	// The driver sets these paths relative to its own sandbox.
 	let mut env = outer::environment()?;
 	for name in ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"] {

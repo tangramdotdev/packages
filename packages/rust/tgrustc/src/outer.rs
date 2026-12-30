@@ -1,25 +1,33 @@
-use crate::{
-	args::{self, Args},
-	checkout, driver, early, launcher, record, source,
+use {
+	crate::{
+		args::{self, Args},
+		checkout, driver, launcher, record, source,
+	},
+	futures::{FutureExt as _, future},
+	std::{
+		borrow::Cow,
+		collections::{BTreeMap, BTreeSet},
+		io::Write as _,
+		path::{Path, PathBuf},
+		time::{Duration, Instant},
+	},
+	tangram_client::prelude::*,
+	tokio::io::AsyncWriteExt as _,
 };
-use futures::{FutureExt as _, StreamExt as _, future};
-use std::{
-	borrow::Cow,
-	collections::{BTreeMap, BTreeSet},
-	io::Write as _,
-	path::{Path, PathBuf},
-	sync::Mutex,
-	time::{Duration, Instant},
-};
-use tangram_client::prelude::*;
-use tokio::io::AsyncWriteExt;
 
 #[cfg(test)]
 mod tests;
 
 struct DepfilePaths {
-	directories: Vec<(String, PathBuf)>,
+	directories: Vec<InputPath>,
 	relative_out_dir: Option<(String, String)>,
+}
+
+// Keep the original input handle for the command and render its path only when rewriting text.
+pub(crate) struct InputPath {
+	artifact: tg::Artifact,
+	pub(crate) host: PathBuf,
+	subpath: String,
 }
 
 // A process that the proxy spawned, with the ID of its command and its outcome.
@@ -37,6 +45,26 @@ struct Timing {
 	materialize: Duration,
 	prepare: Duration,
 	spawn: Duration,
+}
+
+impl InputPath {
+	#[must_use]
+	pub(crate) fn new(
+		artifact: &tg::Artifact,
+		host: impl Into<PathBuf>,
+		subpath: impl Into<String>,
+	) -> Self {
+		Self {
+			artifact: artifact.clone(),
+			host: host.into(),
+			subpath: subpath.into(),
+		}
+	}
+
+	#[must_use]
+	pub(crate) fn sandbox_path(&self, store: &str) -> String {
+		format!("{store}/{}{}", self.artifact.id(), self.subpath)
+	}
 }
 
 fn emit_proxy_complete(
@@ -112,20 +140,14 @@ pub async fn run(args: Args) -> tg::Result<()> {
 		..Timing::default()
 	};
 
-	// Materialize the metadata and report it to Cargo while the compilation runs, so that Cargo starts the crate's dependents before rustc generates code, as it does for a compilation that it runs itself.
-	let early = args
-		.out_dir
-		.as_ref()
-		.filter(|_| args.emits_metadata())
-		.map(|out_dir| Early::new(PathBuf::from(out_dir)));
-
+	// Get every artifact through the process outcome so the client retains its ancestors.
 	let spawn_start = Instant::now();
 	let Spawned {
 		cached,
 		command_id,
 		outcome,
 		process_id,
-	} = spawn(process_arg, early.as_ref()).await?;
+	} = spawn(process_arg).await?;
 	timing.spawn = spawn_start.elapsed();
 	let display_name = display_crate_name(args.crate_name.as_deref());
 
@@ -137,17 +159,11 @@ pub async fn run(args: Args) -> tg::Result<()> {
 
 	let output_dir = process_output_or_exit(outcome, &process_id, "the sandbox", true).await?;
 
-	// Materialize the outputs before forwarding the logs. Cargo starts the crate's dependents when rustc's stderr reports the metadata, and a dependent that starts before the outputs are in place reads an incomplete `-L dependency=` directory.
+	// Check out and record the outputs before Cargo sees rustc's metadata notification and starts the dependent crates.
 	let materialize_start = Instant::now();
-	let reported = early.as_ref().and_then(Early::reported);
 	if let Some(out_dir) = &args.out_dir {
-		materialize_outputs(
-			&output_dir,
-			Path::new(out_dir),
-			&host_dirs,
-			reported.as_ref(),
-		)
-		.await?;
+		materialize_outputs(&output_dir, Path::new(out_dir), &host_dirs).await?;
+
 		// Leave a launcher in place of a build script's executable, so that Cargo runs the build script through the runner.
 		if build_script {
 			launcher::install(Path::new(out_dir), &args)?;
@@ -157,86 +173,9 @@ pub async fn run(args: Args) -> tg::Result<()> {
 
 	emit_proxy_complete(&display_name, cached, &timing, &process_id, &command_id);
 
-	// Leave out rustc's report of the metadata if the proxy already reported it, so that Cargo receives it once.
-	forward_logs(&output_dir, &[], reported.is_some()).await
-}
+	forward_logs(&output_dir, &[], false).await?;
 
-// The metadata of a compilation that the proxy materializes and reports to Cargo while the compilation runs.
-pub(crate) struct Early {
-	out_dir: PathBuf,
-	reported: Mutex<Option<(String, tg::Artifact)>>,
-}
-
-impl Early {
-	fn new(out_dir: PathBuf) -> Self {
-		Self {
-			out_dir,
-			reported: Mutex::new(None),
-		}
-	}
-
-	// Get the name and the artifact of the metadata that the proxy reported.
-	fn reported(&self) -> Option<(String, tg::Artifact)> {
-		self.reported.lock().unwrap().clone()
-	}
-
-	// Tell Cargo as soon as the metadata is ready.
-	async fn report(&self, report: early::Report) -> tg::Result<()> {
-		if self.reported.lock().unwrap().is_some() {
-			return Ok(());
-		}
-		let artifact = tg::Artifact::with_id(report.artifact);
-		let directory =
-			tg::Directory::with_entries([(report.name.clone(), artifact.clone())].into());
-		directory.store().await?;
-		checkout::entries(&directory, &self.out_dir, false).await?;
-		let path = self.out_dir.join(&report.name);
-		record::write(&path, &artifact)?;
-		self.reported
-			.lock()
-			.unwrap()
-			.replace((report.name, artifact));
-		let mut stderr = std::io::stderr().lock();
-		writeln!(stderr, "{}", early::metadata_notification(&path))
-			.and_then(|()| stderr.flush())
-			.map_err(|error| tg::error!(!error, "failed to report the metadata"))?;
-		Ok(())
-	}
-
-	// Read the reports on the stdout of a running process until the process finishes.
-	async fn read(&self, process: &tg::Process, mut finished: tokio::sync::oneshot::Receiver<()>) {
-		let options = tg::process::stdio::read::Options {
-			streams: vec![tg::process::stdio::Stream::Stdout],
-			..Default::default()
-		};
-		let Ok(Some(mut stream)) = process.try_read_stdio(options).await else {
-			return;
-		};
-		let mut buffer = Vec::new();
-		loop {
-			let future::Either::Left((Some(Ok(chunk)), _)) =
-				future::select(stream.next(), &mut finished).await
-			else {
-				return;
-			};
-			buffer.extend_from_slice(&chunk.bytes);
-			while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-				let line = buffer.drain(..=position).collect::<Vec<_>>();
-				let Some(report) = std::str::from_utf8(&line)
-					.ok()
-					.and_then(early::Report::parse)
-				else {
-					continue;
-				};
-				if let Err(error) = self.report(report).await {
-					eprintln!(
-						"tgrustc: failed to report the metadata early: {}",
-						error.trace()
-					);
-				}
-			}
-		}
-	}
+	Ok(())
 }
 
 // Compilations, build scripts and tests use the same sandbox and logging settings.
@@ -267,30 +206,18 @@ pub(crate) fn sandbox(
 	})
 }
 
-// Spawn a single process with its complete environment. Read early metadata only while a new compilation runs.
-pub(crate) async fn spawn(arg: tg::process::Arg, early: Option<&Early>) -> tg::Result<Spawned> {
+// Spawn a process and wait for its outcome.
+pub(crate) async fn spawn(arg: tg::process::Arg) -> tg::Result<Spawned> {
 	let process: tg::Process = tg::Process::spawn(arg, tg::process::spawn::Options::default())
 		.boxed()
 		.await?;
 	let process_id = process.id().unwrap_right().clone();
 	let cached = process.cached().unwrap_or(false);
-	let wait = future::try_join(
+	let (command, outcome) = future::try_join(
 		process.command(),
 		process.wait(tg::process::wait::Options::default()),
-	);
-	let (command, outcome) = match early.filter(|_| !cached) {
-		Some(early) => {
-			let (finished, receiver) = tokio::sync::oneshot::channel();
-			let wait = async move {
-				let output = wait.await;
-				let _ = finished.send(());
-				output
-			};
-			let (output, ()) = future::join(wait, early.read(&process, receiver)).await;
-			output?
-		},
-		None => wait.await?,
-	};
+	)
+	.await?;
 	let command_id = match command {
 		tg::Either::Left(command) => command.id()?,
 		tg::Either::Right(command) => command.id(),
@@ -317,34 +244,28 @@ pub(crate) async fn driver() -> tg::Result<tg::command::Executable> {
 }
 
 // Match the sandbox inputs to their host paths for rustc's path remapping and Cargo's depfiles.
-fn host_dirs(
-	env: &tg::value::Map,
-	source: &source::Source,
-	files: Vec<(String, PathBuf)>,
-) -> DepfilePaths {
-	let id = source.artifact.id();
-	let mut directories = vec![(id.to_string(), source.directory.clone())];
+fn host_dirs(env: &tg::value::Map, source: &source::Source, files: Vec<InputPath>) -> DepfilePaths {
+	let mut directories = vec![InputPath::new(&source.artifact, &source.directory, "")];
 	directories.extend(files);
 	if let Some(out_dir) = std::env::var_os("OUT_DIR") {
 		let out_dir = PathBuf::from(out_dir);
 		if let Some((_, relative)) = &source.relative_out_dir {
-			directories.push((format!("{id}/{}", source::OUT_DIR_NAME), out_dir.clone()));
+			let subpath = format!("/{}", source::OUT_DIR_NAME);
+			directories.push(InputPath::new(&source.artifact, &out_dir, subpath));
 			if let Some(path) = &source.path {
-				directories.push((
-					format!("{id}/{}/{relative}", path.display()),
-					out_dir.clone(),
-				));
+				let subpath = format!("/{}/{relative}", path.display());
+				directories.push(InputPath::new(&source.artifact, &out_dir, subpath));
 			}
 		}
 		if let Some(tg::Value::Template(template)) = env.get("OUT_DIR")
 			&& let [tg::template::Component::Artifact(artifact)] = template.components.as_slice()
 		{
-			directories.push((artifact.id().to_string(), out_dir));
+			directories.push(InputPath::new(artifact, out_dir, ""));
 		}
 	}
 
 	// Replace the generated directory's aliases before the source root that contains them.
-	directories.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+	directories.sort_by_key(|input| std::cmp::Reverse(input.subpath.len()));
 	let relative_out_dir = source.relative_out_dir.clone();
 
 	DepfilePaths {
@@ -357,7 +278,7 @@ fn host_dirs(
 async fn build_env(
 	rustc: &str,
 	source: &source::Source,
-) -> tg::Result<(tg::value::Map, tg::Artifact, Vec<(String, PathBuf)>)> {
+) -> tg::Result<(tg::value::Map, tg::Artifact, Vec<InputPath>)> {
 	let mut env = environment()?;
 	let variables = live_variables(&env);
 	let values = future::try_join_all(variables.map(|(name, raw)| async move {
@@ -407,9 +328,7 @@ async fn build_env(
 }
 
 // Check in each file of the Cargo source that a variable names by its host path, such as one that Cargo's configuration sets relative to the workspace, so that the path resolves in the sandbox. Return the path of each file in the sandbox's store and its host path.
-pub(crate) async fn checkin_source_files(
-	env: &mut tg::value::Map,
-) -> tg::Result<Vec<(String, PathBuf)>> {
+pub(crate) async fn checkin_source_files(env: &mut tg::value::Map) -> tg::Result<Vec<InputPath>> {
 	let Some(source_dir) = std::env::var_os("TGRUSTC_SOURCE_DIR").map(PathBuf::from) else {
 		return Ok(Vec::new());
 	};
@@ -437,7 +356,7 @@ pub(crate) async fn checkin_source_files(
 			continue;
 		};
 		let subpath = format!("/{}", subpath.display());
-		files.push((format!("{}{subpath}", artifact.id()), path));
+		files.push(InputPath::new(&artifact, path, &subpath));
 		let template = tg::Template::with_components([
 			tg::template::Component::Artifact(artifact),
 			tg::template::Component::String(subpath),
@@ -483,7 +402,6 @@ fn append_spawn_log(process_id: &tg::process::Id) {
 		.append(true)
 		.open(&log_path)
 	{
-		use std::io::Write;
 		let _ = writeln!(f, "{process_id}");
 	}
 }
@@ -492,7 +410,6 @@ async fn materialize_outputs(
 	output_dir: &tg::Directory,
 	out_dir: &Path,
 	host_dirs: &DepfilePaths,
-	reported: Option<&(String, tg::Artifact)>,
 ) -> tg::Result<()> {
 	let build = output_dir
 		.get("build")
@@ -500,37 +417,22 @@ async fn materialize_outputs(
 		.try_unwrap_directory()
 		.map_err(|_| tg::error!("expected build/ to be a directory"))?;
 
-	// Leave the reported metadata in place while dependents read it unless the final artifact differs.
-	let mut stale = None;
-	let materialized = match reported {
-		Some((name, artifact)) => {
-			let mut entries = build.entries().await?;
-			if !remove_reported_metadata(&mut entries, name, artifact) {
-				stale = Some(name);
-			}
-			let directory = tg::Directory::with_entries(entries);
-			directory.store().await?;
-			directory
-		},
-		None => build.clone(),
-	};
 	let (producer_store, consumer_store) = future::try_join(
 		driver::store(output_dir),
-		checkout::entries(&materialized, out_dir, false),
+		checkout::entries(&build, out_dir, false),
 	)
 	.await?;
-	// Cargo's incremental fingerprint check `stat`s each depfile entry; the
-	// sandbox-internal paths do not exist on the host, so without this rewrite
-	// every rebuild reads as "stale: missing X".
-	let depfiles = build
-		.entries()
-		.await?
-		.into_keys()
+
+	// Restore the paths that Cargo checks when deciding whether to rebuild the crate.
+	let entries = build.entries().await?;
+	let depfiles = entries
+		.keys()
 		.filter(|name| {
 			Path::new(name)
 				.extension()
 				.is_some_and(|extension| extension == "d")
 		})
+		.cloned()
 		.collect::<Vec<_>>();
 	rewrite_depfile_paths(
 		out_dir,
@@ -542,38 +444,13 @@ async fn materialize_outputs(
 	.await?;
 
 	// Record the artifact of each output file other than the depfiles, whose contents no longer match their artifacts.
-	for (name, artifact) in materialized.entries().await? {
+	for (name, artifact) in entries {
 		if artifact.is_file() && !depfiles.contains(&name) {
 			record::write(&out_dir.join(name), &artifact)?;
 		}
 	}
 
-	// Fail the compilation whose reported metadata was replaced, because Cargo started the crate's dependents with the metadata that the proxy reported, which the outputs no longer match.
-	if let Some(name) = stale {
-		return Err(tg::error!(
-			%name,
-			"the metadata that the proxy reported to Cargo differs from the metadata of the compilation's output, so build again"
-		));
-	}
-
 	Ok(())
-}
-
-// Remove the metadata that the proxy reported from the outputs to materialize if the output holds the same metadata, and return whether it does. An output without the metadata has nothing to replace it with.
-fn remove_reported_metadata(
-	entries: &mut BTreeMap<String, tg::Artifact>,
-	name: &str,
-	artifact: &tg::Artifact,
-) -> bool {
-	let Some(output) = entries.get(name) else {
-		return true;
-	};
-	if output.id() != artifact.id() {
-		return false;
-	}
-	entries.remove(name);
-
-	true
 }
 
 // Replace the sandbox path of each artifact in the depfiles that this compilation produced with its host directory, both in the paths of files and in the values of environment variables, such as `# env-dep:OUT_DIR=`, which Cargo compares with the values that it sets. Rewrite only this compilation's depfiles, because Cargo can share its output directory between compilations, and the directories of two compilations with the same contents are one artifact.
@@ -616,7 +493,7 @@ fn rewrite_depfile_contents(
 	let replacements = host_dirs
 		.directories
 		.iter()
-		.map(|(id, host_dir)| (format!("{sandbox_store}/{id}"), host_dir.as_path()))
+		.map(|input| (input.sandbox_path(&sandbox_store), input.host.as_path()))
 		.chain([(sandbox_store.clone(), store)])
 		.map(|(sandbox_dir, host_dir)| {
 			let host_dir = host_dir.display().to_string();
@@ -702,7 +579,7 @@ pub(crate) async fn process_output_or_exit(
 			&& let Ok(object) = output.clone().try_unwrap_object()
 			&& let Ok(output_dir) = object.try_unwrap_directory()
 		{
-			// A failed compilation has no new metadata to report. Cargo may already have received the early notification.
+			// A failed compilation leaves no metadata for Cargo to use.
 			forward_logs(&output_dir, &[], without_metadata).await?;
 		}
 		eprintln!(
@@ -867,7 +744,7 @@ async fn build_spawn_args(
 	toolchain_artifact: &tg::Artifact,
 	source: &source::Source,
 	cwd: &Path,
-	directories: &[(String, PathBuf)],
+	directories: &[InputPath],
 	host_cargo: bool,
 ) -> tg::Result<tg::value::Array> {
 	let rustc_template = tg::Template::builder()
@@ -925,7 +802,7 @@ async fn build_spawn_args(
 			raw = Cow::Owned(format!("--remap-path-prefix={value}"));
 		}
 		if let Some(value) = raw.strip_prefix("--remap-path-prefix=")
-			&& let Some(mappings) = remap_path_prefix(value, directories, args.out_dir.as_deref())?
+			&& let Some(mappings) = remap_path_prefix(value, directories, args.out_dir.as_deref())
 		{
 			futures.push(future::ok(mappings).boxed_local());
 			continue;
@@ -973,22 +850,20 @@ async fn build_spawn_args(
 // Apply Cargo's path prefixes to the checked-in inputs. Leave unrelated mappings to the usual argument handling.
 fn remap_path_prefix(
 	value: &str,
-	directories: &[(String, PathBuf)],
+	directories: &[InputPath],
 	out_dir: Option<&str>,
-) -> tg::Result<Option<Vec<tg::Value>>> {
-	let Some((from, to)) = value.rsplit_once('=') else {
-		return Ok(None);
-	};
+) -> Option<Vec<tg::Value>> {
+	let (from, to) = value.rsplit_once('=')?;
 	let from = Path::new(from);
 	if !from.is_absolute() {
-		return Ok(None);
+		return None;
 	}
 	// Cargo passes workspace sources as relative paths without a leading dot.
 	let to = if to == "." { "" } else { to };
 	let mut mappings = Vec::new();
 	// The last matching rule wins, so the more specific sandbox paths come last.
-	for (sandbox, host) in directories.iter().rev() {
-		let Ok(relative) = host.strip_prefix(from) else {
+	for input in directories.iter().rev() {
+		let Ok(relative) = input.host.strip_prefix(from) else {
 			continue;
 		};
 		let destination = if relative.as_os_str().is_empty() {
@@ -996,18 +871,17 @@ fn remap_path_prefix(
 		} else {
 			Path::new(to).join(relative)
 		};
-		let (id, subpath) = sandbox.split_at(sandbox.find('/').unwrap_or(sandbox.len()));
 		let mapping = tg::Template::builder()
 			.string("--remap-path-prefix=")
-			.artifact(tg::Artifact::with_id(id.parse()?))
-			.string(format!("{subpath}={}", destination.display()))
+			.artifact(input.artifact.clone())
+			.string(format!("{}={}", input.subpath, destination.display()))
 			.build();
 		mappings.push(mapping.into());
 	}
 	// The driver remaps its own output directory. Only generated inputs need Cargo's build directory mapping.
 	let build_dir =
 		to == "/cargo/build-dir" && out_dir.is_some_and(|path| Path::new(path).starts_with(from));
-	Ok((build_dir || !mappings.is_empty()).then_some(mappings))
+	(build_dir || !mappings.is_empty()).then_some(mappings)
 }
 
 // Let the SDK select the linker when Cargo passes a host linker to a sandboxed compilation.
@@ -1315,7 +1189,7 @@ fn rewrite_arg(arg: &str, source: &source::Source, cwd: &Path) -> tg::Value {
 		.into()
 }
 
-// Restore Cargo's paths in the logs and skip metadata already reported to Cargo.
+// Restore Cargo's paths in the logs and suppress metadata notifications for failed compilations.
 pub(crate) async fn forward_logs(
 	output_dir: &tg::Directory,
 	substitutions: &[(String, String)],
@@ -1351,7 +1225,7 @@ pub(crate) async fn forward_logs(
 		let bytes = if without_metadata {
 			bytes
 				.split_inclusive(|byte| *byte == b'\n')
-				.filter(|line| !early::is_metadata_notification(line))
+				.filter(|line| !is_metadata_notification(line))
 				.flatten()
 				.copied()
 				.collect()
@@ -1369,6 +1243,18 @@ pub(crate) async fn forward_logs(
 			.map_err(|error| tg::error!(!error, "failed to flush stderr"))?;
 	}
 	Ok(())
+}
+
+// Rustc can report the metadata before a later stage of the compilation fails.
+fn is_metadata_notification(line: &[u8]) -> bool {
+	let Ok(message) = deser_json::from_slice::<BTreeMap<String, String>>(line) else {
+		return false;
+	};
+	message
+		.get("$message_type")
+		.is_some_and(|kind| kind == "artifact")
+		&& message.get("emit").is_some_and(|emit| emit == "metadata")
+		&& message.contains_key("artifact")
 }
 
 // These paths have already been separated by the caller's argument/environment grammar.

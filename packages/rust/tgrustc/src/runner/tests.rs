@@ -2,7 +2,9 @@ use {
 	super::{
 		output_directory, replace_rerun_paths, shared_libraries, substitutions, target_tmpdir,
 	},
+	crate::outer::InputPath,
 	std::path::{Path, PathBuf},
+	tangram_client::prelude::*,
 };
 
 #[test]
@@ -27,11 +29,16 @@ fn rerun_paths_name_the_source() {
 
 #[test]
 fn logs_name_the_files_of_the_source_and_the_store_by_their_host_paths() {
-	let files = [(
-		"dir_0/shared/read.txt".to_owned(),
-		PathBuf::from("/work/shared/read.txt"),
+	let artifact = tg::Directory::builder().build().into();
+	let files = [InputPath::new(
+		&artifact,
+		"/work/shared/read.txt",
+		"/shared/read.txt",
 	)];
-	let stdout = "cargo:rerun-if-changed=/Users/user/.tangram/store/dir_0/shared/read.txt\ncargo:rustc-link-search=native=/Users/user/.tangram/store/dir_1/lib\ncargo:rerun-if-changed=@@TGRUSTC_SOURCE@@/app/build.rs\ncargo:rustc-env=GENERATED=@@TGRUSTC_RELATIVE_OUT_DIR@@/generated.rs\n";
+	let id = artifact.id();
+	let stdout = format!(
+		"cargo:rerun-if-changed=/Users/user/.tangram/store/{id}/shared/read.txt\ncargo:rustc-link-search=native=/Users/user/.tangram/store/dir_1/lib\ncargo:rerun-if-changed=@@TGRUSTC_SOURCE@@/app/build.rs\ncargo:rustc-env=GENERATED=@@TGRUSTC_RELATIVE_OUT_DIR@@/generated.rs\n"
+	);
 	for store in ["/Users/user/.tangram/store", "/host/store"] {
 		let substitutions = substitutions(
 			"/work/app",
@@ -43,7 +50,7 @@ fn logs_name_the_files_of_the_source_and_the_store_by_their_host_paths() {
 		);
 		let stdout = substitutions
 			.iter()
-			.fold(stdout.to_owned(), |stdout, (from, to)| {
+			.fold(stdout.clone(), |stdout, (from, to)| {
 				stdout.replace(from, to)
 			});
 		assert_eq!(

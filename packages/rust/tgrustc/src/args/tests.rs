@@ -56,19 +56,6 @@ fn source_skips_probes_and_stdin() {
 }
 
 #[test]
-fn emits_metadata_requires_the_output_directory() {
-	for (passthrough, expected) in [
-		(&["--emit=dep-info,metadata,link"][..], true),
-		(&["--emit", "metadata"], true),
-		(&["--emit=metadata=/tmp/libcrate.rmeta,link"], false),
-		(&["--emit=dep-info,link"], false),
-	] {
-		let args = parse(passthrough);
-		assert_eq!(args.emits_metadata(), expected, "{passthrough:?}");
-	}
-}
-
-#[test]
 fn links_unless_every_crate_type_is_a_library() {
 	for (passthrough, expected) in [
 		(&["--crate-type", "lib"][..], false),
