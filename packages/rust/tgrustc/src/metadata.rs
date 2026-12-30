@@ -1,7 +1,12 @@
 use {
 	crate::{checkout, record},
 	futures::StreamExt as _,
-	std::{collections::BTreeMap, io::Write as _, path::Path},
+	std::{
+		collections::BTreeMap,
+		fs,
+		io::Write as _,
+		path::{Path, PathBuf},
+	},
 	tangram_client::prelude::*,
 };
 
@@ -23,7 +28,6 @@ pub fn notification(line: &[u8]) -> Option<BTreeMap<String, deser_json::RawJson<
 pub async fn publish(sandbox: tg::sandbox::Id, name: &str, path: &Path) -> tg::Result<()> {
 	let file = crate::outer::checkin(path).await?;
 	let command = command(name, file)?;
-	command.store().await?;
 	let arg = tg::process::Arg {
 		command: Some(tg::Either::Right(command)),
 		name: CHILD.into(),
@@ -105,43 +109,93 @@ fn validate(
 	Ok((command(name, file.clone())?.id() == *id).then_some(file))
 }
 
-// Install the outcome and its provenance before Cargo starts dependent crates.
-pub async fn report(
-	directory: &tg::Directory,
-	file: &tg::Artifact,
-	out_dir: &Path,
-	name: &str,
-) -> tg::Result<()> {
-	checkout::entries(directory, out_dir, false).await?;
-	let path = out_dir.join(name);
-	record::write(&path, file)?;
-	let path = deser_json::to_string(&path.to_string_lossy())
-		.map_err(|error| tg::error!(!error, "failed to encode the metadata path"))?;
-	let mut stderr = std::io::stderr().lock();
-	writeln!(
-		stderr,
-		r#"{{"$message_type":"artifact","artifact":{path},"emit":"metadata"}}"#
-	)
-	.and_then(|()| stderr.flush())
-	.map_err(|error| tg::error!(!error, "failed to report the metadata"))?;
-	Ok(())
+// Keep track of our own installation until the compiler confirms it.
+pub struct Reported {
+	path: PathBuf,
+	state: String,
+	record: Option<fs::File>,
+	file: tg::Artifact,
+	confirmed: bool,
 }
 
-// Cargo may already be building dependents against this exact file.
-pub fn reconcile(
-	entries: &mut BTreeMap<String, tg::Artifact>,
-	out_dir: &Path,
-	name: &str,
-	artifact: &tg::Artifact,
-) -> tg::Result<()> {
-	if entries
-		.remove(name)
-		.is_none_or(|output| output.id() != artifact.id())
-	{
-		record::discard(&out_dir.join(name));
-		return Err(
-			tg::error!(%name, "the final compiler output does not match the metadata reported to Cargo"),
-		);
+impl Reported {
+	pub async fn install(
+		directory: &tg::Directory,
+		file: tg::Artifact,
+		out_dir: &Path,
+		name: &str,
+	) -> tg::Result<Self> {
+		// Finish the checkout before replacing an existing Cargo output.
+		fs::create_dir_all(out_dir)
+			.map_err(|error| tg::error!(!error, "failed to create the output directory"))?;
+		let staging = tempfile::tempdir_in(out_dir)
+			.map_err(|error| tg::error!(!error, "failed to stage the metadata"))?;
+		checkout::entries(directory, staging.path(), false).await?;
+		let reported = Self::place(&staging.path().join(name), out_dir.join(name), file)?;
+
+		// Notify Cargo only after both the file and its record are in place.
+		let path = deser_json::to_string(&reported.path.to_string_lossy())
+			.map_err(|error| tg::error!(!error, "failed to encode the metadata path"))?;
+		let mut stderr = std::io::stderr().lock();
+		writeln!(
+			stderr,
+			r#"{{"$message_type":"artifact","artifact":{path},"emit":"metadata"}}"#
+		)
+		.and_then(|()| stderr.flush())
+		.map_err(|error| tg::error!(!error, "failed to report the metadata"))?;
+
+		Ok(reported)
 	}
-	Ok(())
+
+	fn place(staged: &Path, path: PathBuf, file: tg::Artifact) -> tg::Result<Self> {
+		let state = record::state(staged).ok_or_else(|| tg::error!("missing staged metadata"))?;
+		fs::rename(staged, &path)
+			.map_err(|error| tg::error!(!error, "failed to install the metadata"))?;
+		let mut reported = Self {
+			path,
+			state,
+			file,
+			record: None,
+			confirmed: false,
+		};
+		reported.record = Some(record::write(&reported.path, &reported.file)?);
+		Ok(reported)
+	}
+
+	pub fn reconcile(&self, entries: &mut BTreeMap<String, tg::Artifact>) -> tg::Result<()> {
+		let name = self.path.file_name().unwrap().to_str().unwrap();
+		if entries
+			.remove(name)
+			.is_none_or(|output| output.id() != self.file.id())
+		{
+			return Err(
+				tg::error!(%name, "the final compiler output does not match the metadata reported to Cargo"),
+			);
+		}
+		Ok(())
+	}
+
+	pub fn confirm(mut self) -> tg::Result<()> {
+		if record::state(&self.path).as_ref() != Some(&self.state) {
+			return Err(
+				tg::error!(path = %self.path.display(), "the reported metadata changed during compilation"),
+			);
+		}
+		self.confirmed = true;
+		Ok(())
+	}
+}
+
+impl Drop for Reported {
+	fn drop(&mut self) {
+		if self.confirmed {
+			return;
+		}
+		if let Some(record) = &self.record {
+			record::discard(&self.path, record);
+		}
+		if record::state(&self.path).as_ref() == Some(&self.state) {
+			let _ = fs::remove_file(&self.path);
+		}
+	}
 }

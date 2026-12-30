@@ -36,7 +36,7 @@ pub(crate) struct Spawned {
 	pub(crate) command_id: tg::command::Id,
 	pub(crate) outcome: tg::process::Outcome,
 	pub(crate) process_id: tg::process::Id,
-	reported: Option<(String, tg::Artifact)>,
+	reported: Option<metadata::Reported>,
 }
 
 // The phases of one wrapper invocation. `prepare` is the check-ins and the arg
@@ -233,16 +233,20 @@ pub(crate) async fn spawn(
 		match future::select(Box::pin(wait), Box::pin(metadata::observe(&process, &name))).await {
 			future::Either::Left((result, _)) => result?,
 			future::Either::Right((result, wait)) => {
-				let dir = Path::new(dir);
-				if let Ok(Some((directory, artifact))) = result {
-					metadata::report(&directory, &artifact, dir, &name).await?;
-					reported = Some((name.clone(), artifact));
+				let installation = match result {
+					Ok(Some((directory, artifact))) => {
+						metadata::Reported::install(&directory, artifact, Path::new(dir), &name)
+							.await
+							.map(Some)
+					},
+					_ => Ok(None),
+				};
+				// Preserve compiler diagnostics and exit status even if installation failed.
+				let result = wait.await?;
+				if result.1.exit == 0 {
+					reported = installation?;
 				}
-				let result = wait.await;
-				if reported.is_some() && !matches!(&result, Ok((_, outcome)) if outcome.exit == 0) {
-					record::discard(&dir.join(&name));
-				}
-				result?
+				result
 			},
 		}
 	} else {
@@ -441,7 +445,7 @@ async fn materialize_outputs(
 	output_dir: &tg::Directory,
 	out_dir: &Path,
 	host_dirs: &DepfilePaths,
-	reported: Option<(String, tg::Artifact)>,
+	reported: Option<metadata::Reported>,
 ) -> tg::Result<Vec<PathBuf>> {
 	let build = output_dir
 		.get("build")
@@ -451,8 +455,8 @@ async fn materialize_outputs(
 
 	// Dependents can be reading the reported file. Verify it and leave it in place.
 	let mut entries = build.entries().await?;
-	let build = if let Some((name, artifact)) = reported {
-		metadata::reconcile(&mut entries, out_dir, &name, &artifact)?;
+	let build = if let Some(reported) = &reported {
+		reported.reconcile(&mut entries)?;
 		let remaining = tg::Directory::with_entries(entries.clone());
 		remaining.store().await?;
 		remaining
@@ -499,6 +503,9 @@ async fn materialize_outputs(
 		}
 	}
 
+	if let Some(reported) = reported {
+		reported.confirm()?;
+	}
 	Ok(metadata)
 }
 

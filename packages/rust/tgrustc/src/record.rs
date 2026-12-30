@@ -14,7 +14,7 @@ mod tests;
 const DIRECTORY: &str = ".tangram-outputs";
 
 // Record the artifact that the file at a path was materialized from, with the state of the file, so that a later compilation that reads the file can name the artifact without checking the file in again.
-pub fn write(path: &Path, artifact: &tg::Artifact) -> tg::Result<()> {
+pub fn write(path: &Path, artifact: &tg::Artifact) -> tg::Result<fs::File> {
 	let record = record_path(path)?;
 	let state = state(path).ok_or_else(
 		|| tg::error!(path = %path.display(), "failed to read the output's metadata"),
@@ -34,11 +34,11 @@ pub fn write(path: &Path, artifact: &tg::Artifact) -> tg::Result<()> {
 		.map_err(|error| tg::error!(!error, "failed to create the record's temporary file"))?;
 	fs::write(temporary.path(), contents)
 		.map_err(|error| tg::error!(!error, "failed to write the record"))?;
-	temporary
+	let installed = temporary
 		.persist(&record)
 		.map_err(|error| tg::error!(!error, "failed to install the record"))?;
 
-	Ok(())
+	Ok(installed)
 }
 
 // Get the artifact that the file at a path was materialized from, if the file has a record and has not changed since.
@@ -53,12 +53,15 @@ pub fn read(path: &Path) -> Option<tg::Artifact> {
 	Some(artifact)
 }
 
-// Remove speculative metadata after a failed compilation.
-pub fn discard(path: &Path) {
-	if let Ok(record) = record_path(path) {
+// Remove only the record this invocation installed.
+pub fn discard(path: &Path, installed: &fs::File) {
+	if let Ok(record) = record_path(path)
+		&& let Ok(current) = record.symlink_metadata()
+		&& let Ok(previous) = installed.metadata()
+		&& (current.dev(), current.ino()) == (previous.dev(), previous.ino())
+	{
 		let _ = fs::remove_file(record);
 	}
-	let _ = fs::remove_file(path);
 }
 
 fn record_path(path: &Path) -> tg::Result<PathBuf> {
@@ -69,8 +72,8 @@ fn record_path(path: &Path) -> tg::Result<PathBuf> {
 }
 
 // Get the state of a file that changes when its contents do, which is its inode, its size, and its modification time.
-fn state(path: &Path) -> Option<String> {
-	let metadata = fs::metadata(path).ok()?;
+pub fn state(path: &Path) -> Option<String> {
+	let metadata = fs::symlink_metadata(path).ok()?;
 	if !metadata.is_file() {
 		return None;
 	}
