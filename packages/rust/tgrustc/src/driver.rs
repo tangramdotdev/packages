@@ -64,25 +64,13 @@ pub fn run() -> tg::Result<()> {
 		.arg(&remap)
 		.env_remove(metadata::ENV);
 	let runtime = crate::runtime()?;
-	let mut inputs = None;
-	let status = if let Ok(name) = std::env::var(metadata::ENV) {
-		let path = build.join(&name);
-		run_pipelined(&mut command, &mut stderr_file, &path, || {
-			// Publication is optional. The compiler outcome is always authoritative.
-			let Ok(context) = runtime.block_on(compiler_inputs()) else {
-				return;
-			};
-			let (sandbox, command) = inputs.insert(context);
-			if path.symlink_metadata().is_ok_and(|info| info.is_file())
-				&& attach_dependencies(&path, dependency_source(&command.args), []).is_ok()
-			{
-				let _ = runtime.block_on(metadata::publish(sandbox.clone(), &name, &path));
-			}
-		})?
+	let (status, mut inputs) = if let Ok(name) = std::env::var(metadata::ENV) {
+		run_pipelined(&mut command, &mut stderr_file, &build, &name, &runtime)?
 	} else {
-		command
+		let status = command
 			.status()
-			.map_err(|error| tg::error!(!error, "failed to run rustc {rustc}"))?
+			.map_err(|error| tg::error!(!error, "failed to run rustc {rustc}"))?;
+		(status, None)
 	};
 
 	// Remove the sandbox process ID from the depfile targets.
@@ -131,17 +119,24 @@ pub fn run() -> tg::Result<()> {
 	std::process::exit(code);
 }
 
+type CompilerInputs = (tg::sandbox::Id, std::sync::Arc<tg::command::Object>);
+
 // Keep the complete stderr log, including the notification for later cache hits.
 fn run_pipelined(
 	command: &mut Command,
 	log: &mut File,
-	path: &Path,
-	publish: impl FnOnce(),
-) -> tg::Result<ExitStatus> {
+	build: &Path,
+	name: &str,
+	runtime: &tokio::runtime::Runtime,
+) -> tg::Result<(ExitStatus, Option<CompilerInputs>)> {
 	let mut child = command
 		.stderr(Stdio::piped())
 		.spawn()
 		.map_err(|error| tg::error!(!error, "failed to spawn rustc"))?;
+	// Resolve the command while rustc compiles. A failed lookup only skips early
+	// publication. Successful compilations still require the inputs below.
+	let inputs = runtime.block_on(compiler_inputs()).ok();
+	let path = build.join(name);
 	let mut reader = BufReader::new(child.stderr.take().unwrap());
 	let mut line = Vec::new();
 	loop {
@@ -160,19 +155,27 @@ fn run_pipelined(
 			&& let Ok(reported) = artifact.deserialize::<String>()
 			&& Path::new(&reported) == path
 		{
-			publish();
+			if let Some((sandbox, command)) = &inputs
+				&& matches!(child.try_wait(), Ok(None))
+				&& attach_dependencies(&path, dependency_source(&command.args), []).is_ok()
+				&& let Ok(file) = runtime.block_on(crate::outer::checkin(&path))
+				&& matches!(child.try_wait(), Ok(None))
+			{
+				let _ = runtime.block_on(metadata::publish(sandbox.clone(), name, file));
+			}
 			std::io::copy(&mut reader, log)
 				.map_err(|error| tg::error!(!error, "failed to log rustc stderr"))?;
 			break;
 		}
 	}
-	child
+	let status = child
 		.wait()
-		.map_err(|error| tg::error!(!error, "failed to wait for rustc"))
+		.map_err(|error| tg::error!(!error, "failed to wait for rustc"))?;
+	Ok((status, inputs))
 }
 
 // Get the compiler inputs before their paths were rendered.
-async fn compiler_inputs() -> tg::Result<(tg::sandbox::Id, std::sync::Arc<tg::command::Object>)> {
+async fn compiler_inputs() -> tg::Result<CompilerInputs> {
 	let process = crate::inputs::current_process()
 		.await?
 		.ok_or_else(|| tg::error!("expected the compiler process"))?;
