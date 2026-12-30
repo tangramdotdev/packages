@@ -112,9 +112,11 @@ pub async fn run(args: Args) -> tg::Result<()> {
 	// Link the executables that run in the sandbox with the SDK wrapper, including its signature on macOS.
 	let build_script =
 		std::env::var_os("TGRUSTC_PROXY_BUILD_SCRIPTS").is_some() && args.is_build_script();
-	if build_script
-		|| (std::env::var_os("TGRUSTC_PROXY_TESTS").is_some() && args.emits_executable())
-	{
+	let test = std::env::var_os("TGRUSTC_PROXY_TESTS").is_some() && args.emits_executable();
+	if test && env.contains_key("OUT_DIR") {
+		env.insert("TGRUSTC_DRIVER".to_owned(), "test".to_owned().into());
+	}
+	if build_script || test {
 		env.remove("TANGRAM_LINKER_PASSTHROUGH");
 	}
 

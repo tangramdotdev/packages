@@ -6,6 +6,7 @@ use {
 		io::{BufRead as _, BufReader, Write as _},
 		os::unix::{
 			ffi::{OsStrExt as _, OsStringExt as _},
+			fs::PermissionsExt as _,
 			process::ExitStatusExt as _,
 		},
 		path::{Path, PathBuf},
@@ -70,9 +71,9 @@ pub fn run() -> tg::Result<()> {
 			let Ok(context) = runtime.block_on(compiler_inputs()) else {
 				return;
 			};
-			let (sandbox, source) = inputs.insert(context);
+			let (sandbox, command) = inputs.insert(context);
 			if path.symlink_metadata().is_ok_and(|info| info.is_file())
-				&& attach_source(&path, source.as_ref()).is_ok()
+				&& attach_dependency(&path, dependency_source(&command.args).as_ref()).is_ok()
 			{
 				let _ = runtime.block_on(metadata::publish(sandbox.clone(), &name, &path));
 			}
@@ -88,19 +89,33 @@ pub fn run() -> tg::Result<()> {
 
 	// Include the source in both outputs even if rustc replaced the early file.
 	if status.success() {
+		let test = std::env::var("TGRUSTC_DRIVER").is_ok_and(|mode| mode == "test");
 		for entry in fs::read_dir(&build)
 			.map_err(|error| tg::error!(!error, "failed to read the build directory"))?
 		{
 			let entry =
 				entry.map_err(|error| tg::error!(!error, "failed to read a compiler output"))?;
-			if !entry.file_name().to_str().is_some_and(is_library_output) {
+			let library = entry.file_name().to_str().is_some_and(is_library_output);
+			let executable = test
+				&& entry
+					.path()
+					.symlink_metadata()
+					.is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0);
+			if !library && !executable {
 				continue;
 			}
-			let (_, source) = match &mut inputs {
+			let (_, command) = match &mut inputs {
 				Some(inputs) => inputs,
 				None => inputs.insert(runtime.block_on(compiler_inputs())?),
 			};
-			attach_source(&entry.path(), source.as_ref())?;
+			// Cargo does not pass OUT_DIR when it runs the test. Keep the
+			// directory that rustc saw with the executable that can open it.
+			let dependency = if library {
+				dependency_source(&command.args)
+			} else {
+				command.env.get("OUT_DIR").and_then(output_directory)
+			};
+			attach_dependency(&entry.path(), dependency.as_ref())?;
 		}
 	}
 
@@ -150,8 +165,8 @@ fn run_pipelined(
 		.map_err(|error| tg::error!(!error, "failed to wait for rustc"))
 }
 
-// Get the source from the compiler command, before its arguments were rendered as paths.
-async fn compiler_inputs() -> tg::Result<(tg::sandbox::Id, Option<tg::Artifact>)> {
+// Get the compiler inputs before their paths were rendered.
+async fn compiler_inputs() -> tg::Result<(tg::sandbox::Id, std::sync::Arc<tg::command::Object>)> {
 	let principal = tg::init()?
 		.whoami(tg::whoami::Arg {
 			location: Some(tg::Location::Local(tg::location::Local::default()).into()),
@@ -167,13 +182,21 @@ async fn compiler_inputs() -> tg::Result<(tg::sandbox::Id, Option<tg::Artifact>)
 		.sandbox
 		.clone()
 		.ok_or_else(|| tg::error!("expected a compiler sandbox"))?;
-	let source = match process.command().await? {
-		tg::Either::Left(data) => {
-			dependency_source(&tg::command::Object::try_from_data(data)?.args)
-		},
-		tg::Either::Right(command) => dependency_source(&command.args().await?),
+	let command = match process.command().await? {
+		tg::Either::Left(data) => tg::command::Object::try_from_data(data)?.into(),
+		tg::Either::Right(command) => command.object().await?,
 	};
-	Ok((sandbox, source))
+	Ok((sandbox, command))
+}
+
+fn output_directory(value: &tg::command::Value) -> Option<tg::Artifact> {
+	let tg::command::Value::String(tg::Value::Template(template)) = value else {
+		return None;
+	};
+	let [tg::template::Component::Artifact(artifact)] = template.components.as_slice() else {
+		return None;
+	};
+	Some(artifact.clone())
 }
 
 fn dependency_source(args: &[tg::command::Value]) -> Option<tg::Artifact> {
@@ -200,15 +223,15 @@ pub(crate) fn is_library_output(name: &str) -> bool {
 
 // Record the dependency on the local file for Tangram's output checkin. Never
 // replace the file while rustc may still be writing it.
-fn attach_source(path: &Path, source: Option<&tg::Artifact>) -> tg::Result<()> {
-	let Some(source) = source else {
+fn attach_dependency(path: &Path, dependency: Option<&tg::Artifact>) -> tg::Result<()> {
+	let Some(dependency) = dependency else {
 		return Ok(());
 	};
 	if !path.symlink_metadata().is_ok_and(|info| info.is_file()) {
 		return Err(tg::error!(path = %path.display(), "expected a regular compiler output"));
 	}
 	let mut dependencies = tg::file::xattrs::read_dependencies(path)?.unwrap_or_default();
-	let reference = tg::Reference::with_object(source.id().into());
+	let reference = tg::Reference::with_object(dependency.id().into());
 	if !dependencies.contains(&reference) {
 		dependencies.push(reference);
 		tg::file::xattrs::write_dependencies(

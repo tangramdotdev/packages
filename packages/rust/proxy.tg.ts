@@ -1632,6 +1632,31 @@ export async function testRunnerConfigured() {
 	tg.assert(!(await log.text).includes("test_complete"));
 }
 
+/** Cargo does not pass OUT_DIR to the runner. The test has only the path rustc compiled into it. */
+export async function testRunnerCompiledPath() {
+	const source = await tg.directory({
+		"Cargo.toml":
+			'[package]\nname = "generated"\nversion = "0.1.0"\nedition = "2024"\n[lib]\ndoctest = false\n',
+		"Cargo.lock":
+			'version = 4\n[[package]]\nname = "generated"\nversion = "0.1.0"\n',
+		"build.rs": tg.file`
+			fn main() {
+				let dir = std::env::var("OUT_DIR").unwrap();
+				std::fs::write(format!("{dir}/message"), "hello").unwrap();
+			}
+		`,
+		"src/lib.rs": tg.file`
+			#[test]
+			fn generated() {
+				let path = concat!(env!("OUT_DIR"), "/message");
+				assert_eq!(std::fs::read_to_string(path).unwrap(), "hello");
+			}
+		`,
+	});
+	const result = await buildWithStats({ source, subcommand: "test" });
+	tg.assert((await parseStats(result, "test_complete"))?.length === 1);
+}
+
 /** Changing only a generated file invalidates a test that reads its path at runtime. */
 export async function testRunnerGeneratedFile() {
 	const binary = std.wrap(`cat "$GENERATED_PATH"`);
@@ -2081,6 +2106,7 @@ export async function test() {
 		testRunnerBuildScript(),
 		testRunnerConfigured(),
 		testRunnerFailure(),
+		testRunnerCompiledPath(),
 		testRunnerGeneratedFile(),
 		linux ? testRunnerTestPaths() : null,
 		testRunnerTests(),
