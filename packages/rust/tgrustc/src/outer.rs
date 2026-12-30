@@ -316,7 +316,7 @@ async fn build_env(
 	rustc: &str,
 	source: &source::Source,
 ) -> tg::Result<(tg::value::Map, tg::Artifact, Vec<InputPath>)> {
-	let mut env = environment()?;
+	let mut env = environment().await?;
 	let variables = live_variables(&env);
 	let values = future::try_join_all(variables.map(|(name, raw)| async move {
 		let value = proxy::environment_value(&name, &raw, template_from_path).await?;
@@ -654,10 +654,25 @@ pub(crate) async fn process_output_or_exit(
 }
 
 // Inherit Cargo's environment while letting the sandbox provide its connection, working directory and temporary directory.
-pub(crate) fn environment() -> tg::Result<tg::value::Map> {
+pub(crate) async fn environment() -> tg::Result<tg::value::Map> {
 	let mut env = tg::process::env::env()?;
 	let host = crate::host_cargo();
 	env.retain(|name, value| inherited(name, value, host));
+	// The serialized environment can be stale after a shell override. Preserve
+	// secret references without letting an environment string supply a handle.
+	for (name, value) in &mut env {
+		if !has_secret(value) {
+			*value = std::env::var(name)
+				.map_err(|error| tg::error!(!error, "missing live environment variable"))?
+				.into();
+		} else if let tg::Value::Template(template) = value {
+			for component in &mut template.components {
+				if let tg::template::Component::Artifact(artifact) = component {
+					*artifact = crate::inputs::get(&artifact.id()).await?;
+				}
+			}
+		}
+	}
 	Ok(env)
 }
 
@@ -688,7 +703,10 @@ pub(crate) fn live_variables(env: &tg::value::Map) -> impl Iterator<Item = (Stri
 		{
 			return None;
 		}
-		Some((name.clone(), std::env::var(name).ok()?))
+		let tg::Value::String(raw) = value else {
+			return None;
+		};
+		Some((name.clone(), raw.clone()))
 	})
 }
 
@@ -713,7 +731,9 @@ async fn dir_env_value(key: &str) -> tg::Result<Option<tg::Value>> {
 	};
 	let path = Path::new(&path_str);
 	if !path.is_absolute() || !path.is_dir() {
-		return Ok(Some(path_str.into()));
+		return proxy::environment_value(key, &path_str, template_from_path)
+			.await
+			.map(Some);
 	}
 	let artifact = checkin(path).await?;
 	let template = tg::Template::builder().artifact(artifact).build();
@@ -1028,6 +1048,10 @@ async fn rewrite_search_path(value: &str, links: bool) -> tg::Result<Option<tg::
 		None => (String::new(), value),
 	};
 	let p = Path::new(path);
+	if proxy::is_artifact_path(p)? {
+		let template = proxy::template_from_string(value, template_from_path).await?;
+		return Ok(Some(template.into()));
+	}
 	// For a target unit, Cargo's new build-dir layout passes a host `dependency=` directory that it never creates. Rustc ignores a missing search directory, so drop it rather than let its absolute path vary the command.
 	if prefix == "dependency=" && p.is_absolute() && !p.exists() {
 		return Ok(None);
@@ -1203,11 +1227,11 @@ pub(crate) fn prepend_sdk_to_path(env: &mut tg::value::Map, sdk: tg::Artifact) {
 }
 
 pub(crate) async fn checkin(path: &Path) -> tg::Result<tg::Artifact> {
-	let output = checkin_path(path).await?;
-	Ok(tg::Artifact::with_id(output.artifact))
+	let (artifact, _) = checkin_path(path).await?;
+	Ok(artifact)
 }
 
-pub(crate) async fn checkin_path(path: &Path) -> tg::Result<tg::checkin::Output> {
+async fn checkin_path(path: &Path) -> tg::Result<(tg::Artifact, tg::Template)> {
 	let arg = tg::checkin::Arg {
 		options: tg::checkin::Options {
 			deterministic: true,
@@ -1220,7 +1244,27 @@ pub(crate) async fn checkin_path(path: &Path) -> tg::Result<tg::checkin::Output>
 			.map_err(|error| tg::error!(!error, "invalid checkin path"))?,
 		updates: vec![],
 	};
-	tg::checkin(arg).await
+	let output = tg::checkin(arg).await?;
+	let (root, path) = match output.source {
+		// Only a local checkin creates an artifact. A store checkin can
+		// simply echo the ID in the path, even without loading the object.
+		tg::checkin::Source::Path { .. } => (tg::Artifact::with_id(output.artifact.clone()), None),
+		tg::checkin::Source::Store { id, path } => (crate::inputs::get(&id).await?, path),
+	};
+	let mut template = tg::Template::builder().artifact(root.clone());
+	let artifact = if let Some(path) = path {
+		template = template.string(format!("/{}", path.display()));
+		let directory = root
+			.try_unwrap_directory()
+			.map_err(|_| tg::error!("expected a directory input"))?;
+		directory.get(path).await?
+	} else {
+		root
+	};
+	if artifact.id() != output.artifact {
+		return Err(tg::error!("the store path does not match the Cargo input"));
+	}
+	Ok((artifact, template.build()))
 }
 
 // Resolve relative Rust source paths from Cargo's working directory.
@@ -1316,6 +1360,6 @@ fn compiler_stderr(bytes: &[u8], mut metadata: Vec<PathBuf>) -> tg::Result<Vec<u
 
 // These paths have already been separated by the caller's argument/environment grammar.
 pub(crate) async fn template_from_path(path: &str) -> tg::Result<tg::Template> {
-	let output = checkin_path(Path::new(path)).await?;
-	Ok(proxy::template_from_checkin(output))
+	let (_, template) = checkin_path(Path::new(path)).await?;
+	Ok(template)
 }

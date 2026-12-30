@@ -26,12 +26,25 @@ export function rustTriple(triple: string): string {
 }
 
 export async function tools(...args: tg.Args<ToolchainArg>) {
-	const { rust, sdks } = await configure(...args);
-	return std.env.compose(...sdks, rust);
+	const env = await cargoEnvironment(...args);
+	if (env.TGRUSTC_TOOL_INPUTS) await bindHostInputs(env);
+	return env;
+}
+
+/** Package builds add their own dependencies before binding host inputs. */
+export async function cargoEnvironment(...args: tg.Args<ToolchainArg>) {
+	const { rust, sdks, inputs } = await configure(false, ...args);
+	return std.env.compose(
+		...sdks,
+		rust,
+		inputs.length
+			? { TGRUSTC_TOOL_INPUTS: tg.Template.join(":", ...inputs) }
+			: null,
+	);
 }
 
 /** Configure the compilers and SDKs shared by the toolchain and the standalone Rust directory. */
-export async function configure(...args: tg.Args<Arg>) {
+export async function configure(standalone: boolean, ...args: tg.Args<Arg>) {
 	const arg = await tg.Args.apply<Arg, tg.ValueOrMaybeMutationMap<Arg>, Arg>({
 		args,
 		map: (arg) => arg,
@@ -82,6 +95,20 @@ export async function configure(...args: tg.Args<Arg>) {
 	} else if (direct) {
 		env.RUSTC_WRAPPER = await tg.Mutation.setIfUnset(direct);
 	}
+	// Cargo adds rustc's sysroot libraries to the loader path for scripts
+	// and tests. The wrapped compiler declares that installation.
+	const inputs: Array<tg.Artifact> = [];
+	if (proxy) {
+		const driver = await rust.get("bin/rustc").then(tg.File.expect);
+		const roots = tg.Value.objects([
+			env,
+			proxy,
+			...sdks,
+			...(await driver.dependencyObjects),
+		]);
+		inputs.push(...roots.filter(tg.Artifact.is));
+		if (standalone) await bindHostInputs(env, inputs);
+	}
 	const binary = rust.get("bin/cargo").then(tg.File.expect);
 	const cargoArgs =
 		arg.config === undefined ? [] : ["--config", tg.file(arg.config)];
@@ -113,6 +140,7 @@ export async function configure(...args: tg.Args<Arg>) {
 			...(rustc ? { "bin/rustc": rustc } : {}),
 		}),
 		sdks,
+		inputs,
 	};
 }
 
@@ -336,4 +364,20 @@ function lldFilterScript(variable: string) {
 function tripleToEnvVar(triple: string, upcase = false) {
 	const name = triple.replaceAll("-", "_");
 	return upcase ? name.toUpperCase() : name;
+}
+
+/** An unsandboxed command has no process identity. Give the host proxy a
+ * completed result to read, keeping the process locator out of rustc commands. */
+export async function bindHostInputs(
+	env: std.env.EnvObject,
+	...extra: Array<tg.Value>
+) {
+	const objects = tg.Value.objects([env, ...extra]).filter(tg.Artifact.is);
+	const process = await tg.spawn(toolchainInputs, objects).sandbox(true);
+	await process.output();
+	env.TGRUSTC_TOOLCHAIN_PROCESS = String(process.id);
+}
+
+export function toolchainInputs(inputs: Array<tg.Artifact>) {
+	return [...new Map(inputs.map((input) => [input.id, input])).values()];
 }

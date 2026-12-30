@@ -27,7 +27,7 @@ proxy = { path = "../../std/packages/proxy" }
 rustix = { version = "1", features = ["stdio"] }
 tangram_client = { default-features = false, git = "https://github.com/tangramdotdev/tangram", rev = "7be63508d6178b18afbfaabb948f78bf855f4727" }
 tempfile = "3"
-tokio = { version = "1", default-features = false, features = ["fs", "rt"] }
+tokio = { version = "1", default-features = false, features = ["fs", "rt", "sync"] }
 which = "8"
 
 [profile.release]

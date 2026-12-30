@@ -3,6 +3,7 @@ use tangram_client::prelude::*;
 mod args;
 mod checkout;
 mod driver;
+mod inputs;
 mod launcher;
 mod metadata;
 mod outer;

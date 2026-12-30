@@ -1632,6 +1632,28 @@ export async function testRunnerConfigured() {
 	tg.assert(!(await log.text).includes("test_complete"));
 }
 
+/** Only a command input can supply a path to the test runner. */
+export async function testRunnerArgumentInput() {
+	const directory = await tg.directory({ fixture: "declared" });
+	const reader = std.wrap('cat "$1"');
+	const manifest = tg.directory({ "Cargo.toml": "" });
+	const tools = await proxy();
+	const output = await std.build`
+		export CARGO_MANIFEST_DIR="${manifest}"
+		"${tools}/bin/tgrustc" test "${reader}" "${directory}/fixture" > "${tg.output}"
+	`.then(tg.File.expect);
+	tg.assert((await output.text) === "declared");
+
+	// This separate command contains the same text, but no directory input.
+	await std.build`
+		export CARGO_MANIFEST_DIR="${manifest}"
+		proxy="${tools}"
+		if "$proxy/bin/tgrustc" test "${reader}" "\${proxy%/*}/${directory.id}/fixture" 2> log; then exit 1; fi
+		grep -F 'not a declared Cargo input' log
+		touch "${tg.output}"
+	`;
+}
+
 /** Cargo does not pass OUT_DIR to the runner. The test has only the path rustc compiled into it. */
 export async function testRunnerCompiledPath() {
 	const source = await tg.directory({
@@ -2114,6 +2136,7 @@ export async function test() {
 		testRunnerBuildScript(),
 		testRunnerConfigured(),
 		testRunnerFailure(),
+		testRunnerArgumentInput(),
 		testRunnerCompiledPath(),
 		testRunnerGeneratedFile(),
 		linux ? testRunnerTestPaths() : null,
