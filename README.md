@@ -18,3 +18,11 @@ Run the repository scripts with `tg run` from the repository:
 - `tg run .#publish` publishes the packages in one `tg publish --force`, which also creates the builds that each package lists in its `builds` metadata.
 
 Each script runs on every package unless arguments after `--` name packages, such as `tg run .#check -- jq ripgrep` or `tg run .#test -- ./packages/jq.tg.ts`. Arguments that start with `-` are passed to the `tg` subcommand, such as `tg run .#publish -- --dry-run` or `tg run .#test -- --retry jq`. Pass a flag's value with `=`, such as `--remote=name`.
+
+## Artifact provenance
+
+Pass artifacts between processes through command inputs and process outcomes. Keep the original handles when following dependencies. An ID can identify a supplied handle, but knowing an ID does not establish access to the artifact.
+
+Run `tg run .#checkProvenance` to list uses of `with_id`, `withId` and their ancestor variants by file and line. It searches tracked and non-ignored untracked Rust and TypeScript files, including tests, and exits unsuccessfully on any match. During migration, `tg run .#check` warns about matches. Targeted package checks skip the scan.
+
+This is a text search. Review each match in context, including local checkins and test fixtures. Review decoders and paths derived from logs or file contents separately.

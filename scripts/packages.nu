@@ -8,20 +8,48 @@ const BUILD_SKIP = ["autobuild"]
 
 # Run an action on packages. The check, format, and publish actions run one tg command with every package path, and the test action builds each package in turn. Arguments that start with `-` are passed to the tg subcommand, and the other arguments name the packages or package paths to run on, which defaults to every package.
 def --wrapped main [
-    action: string # One of check, format, publish, or test.
+    action: string # One of check, check-provenance, format, publish, or test.
     ...args: string
 ] {
     cd ($env.FILE_PWD | path dirname)
+    if $action == "check-provenance" {
+        check_provenance
+        return
+    }
+
     let flags = $args | where { $in | str starts-with "-" }
     let names = $args | where { not ($in | str starts-with "-") }
     let packages = resolve $names
     match $action {
-        "check" => { ^tg check ...$flags ...($packages | get path) }
+        "check" => {
+            if ($names | is-empty) { check_provenance --warn }
+            ^tg check ...$flags ...($packages | get path)
+        }
         "format" => { ^tg format ...$flags ...($packages | get path) }
         "publish" => { publish $packages $flags }
         "test" => { run_each $packages { |package| test $package $flags } }
         _ => { error make { msg: $"unknown action ($action)." } }
     }
+}
+
+# Flag constructors that can turn an ID into a handle without its command or outcome.
+def check_provenance [--warn] {
+    let pattern = 'with_id(_and_ancestors?)?|withId(AndAncestors?)?'
+    let result = do { ^git grep --untracked --no-color -nwoE $pattern -- '*.rs' '*.ts' } | complete
+    # Git returns 1 for an empty search.
+    if $result.exit_code == 1 { return }
+    if $result.exit_code != 0 {
+        error make { msg: $"artifact provenance search failed: ($result.stderr)" }
+    }
+
+    let count = $result.stdout | lines | length
+    if $warn {
+        print --stderr $"warning: ($count) ID constructor references need review. Run tg run .#checkProvenance for locations."
+        return
+    }
+    print --stderr --no-newline $result.stdout
+    print --stderr $"Found ($count) ID constructor references. Use handles from command inputs or process outcomes."
+    exit 1
 }
 
 # Publish the packages, with every tagged dependency, in one publish that replaces conflicting tags unless `--force` is already passed.
