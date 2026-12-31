@@ -699,7 +699,7 @@ export async function testLinkerPathInputs() {
 		std.wrap.defaultShell({ buildToolchain: sdk, includeUtils: false }),
 		{
 			buildToolchain: sdk,
-			args: ["-c", tg`exec cc -L${library}/lib "$@"`, "cc"],
+			args: ["-c", tg`exec cc "$@" -L${library}/lib`, "cc"],
 		},
 	);
 	const unused = await std
@@ -716,6 +716,11 @@ export async function testLinkerPathInputs() {
 			echo 'int value(void); int main(void) { return value(); }' > main.c
 			if ${driver} main.c -lvalue -o used 2> ${tg.output}; then exit 1; fi
 			test ! -e used
+			# A library earlier in the search path takes precedence.
+			echo 'int value(void) { return 0; }' > value.c
+			cc -shared -fPIC value.c -o libvalue.so
+			${driver} main.c -L. -lvalue -o app
+			./app
 		`)
 		.env(sdk)
 		.then(tg.File.expect);

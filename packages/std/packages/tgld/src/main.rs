@@ -322,9 +322,22 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 	let mut library_paths = command_line_library_path.into_iter().collect_vec();
 	let mut unavailable = BTreeMap::new();
 	for candidate in candidates {
+		for (name, path) in candidate.unavailable {
+			unavailable
+				.entry(name)
+				.or_insert((library_paths.len(), path));
+		}
 		library_paths.extend(candidate.directory);
-		unavailable.extend(candidate.unavailable);
 	}
+	// Preserve the original search order only when we skipped a candidate.
+	let search_order = if unavailable.is_empty() {
+		Vec::new()
+	} else {
+		library_paths
+			.iter()
+			.map(DirectoryWithSubpath::key)
+			.collect_vec()
+	};
 	deduplicate_library_paths(&mut library_paths);
 
 	// Search the glibc libraries beside the default glibc interpreter first when the library paths provide a different C library.
@@ -406,14 +419,18 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 
 	// A compiler may add search paths whose libraries the output never uses.
 	// Check after discovery so this also covers transitive dependencies.
-	for (name, path) in unavailable {
-		if matches!(
+	for (name, (position, path)) in unavailable {
+		if !matches!(
 			options.controls.library_path_strategy,
 			LibraryPathStrategy::None
-		) || needed_libraries.contains_key(&name)
-		{
-			return Err(tg::error!(path = %path.display(), "linker path is not an input"));
+		) {
+			match needed_libraries.get(&name) {
+				None => continue,
+				Some(Some(found)) if search_order[..position].contains(&found.key()) => continue,
+				_ => {},
+			}
 		}
+		return Err(tg::error!(path = %path.display(), "linker path is not an input"));
 	}
 
 	// Handle an executable or a library.
@@ -602,7 +619,7 @@ fn defines_glibc_version(bytes: &[u8]) -> bool {
 
 fn deduplicate_library_paths(library_paths: &mut Vec<DirectoryWithSubpath>) {
 	let mut seen = HashSet::<_, Hasher>::default();
-	library_paths.retain(|path| seen.insert((path.directory.id(), path.subpath.clone())));
+	library_paths.retain(|path| seen.insert(path.key()));
 }
 
 #[derive(Default)]
@@ -1561,6 +1578,10 @@ pub struct DirectoryWithSubpath {
 }
 
 impl DirectoryWithSubpath {
+	fn key(&self) -> (tg::directory::Id, Option<PathBuf>) {
+		(self.directory.id(), self.subpath.clone())
+	}
+
 	async fn resolve(&self) -> tg::Result<tg::Directory> {
 		match &self.subpath {
 			Some(subpath) => self
