@@ -1,7 +1,7 @@
 use {
 	crate::{
 		args::{self, Args},
-		checkout, driver, launcher, metadata, record, source,
+		checkout, driver, launcher, metadata, source,
 	},
 	futures::{FutureExt as _, future},
 	std::{
@@ -164,7 +164,7 @@ pub async fn run(args: Args) -> tg::Result<()> {
 
 	let output_dir = process_output_or_exit(outcome, &process_id, "the sandbox", true).await?;
 
-	// Check out and record the remaining outputs before forwarding the compiler log.
+	// Check out the remaining outputs before forwarding the compiler log.
 	let materialize_start = Instant::now();
 	let mut metadata = Vec::new();
 	if let Some(out_dir) = &args.out_dir {
@@ -488,20 +488,17 @@ async fn materialize_outputs(
 	)
 	.await?;
 
-	// Record the artifact of each output file other than the depfiles, whose contents no longer match their artifacts.
-	let mut metadata = Vec::new();
-	for (name, artifact) in entries {
-		if artifact.is_file() && !depfiles.contains(&name) {
-			let path = out_dir.join(name);
-			record::write(&path, &artifact)?;
-			if path
-				.extension()
-				.is_some_and(|extension| extension == "rmeta")
-			{
-				metadata.push(path);
-			}
-		}
-	}
+	// Only announce metadata that we installed in Cargo's output directory.
+	let metadata = entries
+		.into_iter()
+		.filter(|(name, artifact)| {
+			artifact.is_file()
+				&& Path::new(name)
+					.extension()
+					.is_some_and(|ext| ext == "rmeta")
+		})
+		.map(|(name, _)| out_dir.join(name))
+		.collect();
 
 	if let Some(reported) = reported {
 		reported.confirm()?;
@@ -1159,11 +1156,7 @@ async fn checkin_entries(
 	paths: Vec<(String, PathBuf)>,
 ) -> tg::Result<BTreeMap<String, tg::Artifact>> {
 	let entries = future::try_join_all(paths.into_iter().map(|(name, path)| async move {
-		// Use the artifact that an earlier compilation recorded for the file, and check the file in otherwise.
-		let artifact = match record::read(&path) {
-			Some(artifact) => artifact,
-			None => checkin(&path).await?,
-		};
+		let artifact = checkin(&path).await?;
 		Ok::<_, tg::Error>((name, artifact))
 	}))
 	.await?;

@@ -7,7 +7,6 @@ mod launcher;
 mod metadata;
 mod outer;
 mod passthrough;
-mod record;
 mod runner;
 mod source;
 

@@ -1,10 +1,11 @@
 use {
-	crate::{checkout, record},
+	crate::checkout,
 	futures::StreamExt as _,
 	std::{
 		collections::BTreeMap,
 		fs,
 		io::Write as _,
+		os::unix::fs::MetadataExt as _,
 		path::{Path, PathBuf},
 	},
 	tangram_client::prelude::*,
@@ -112,8 +113,7 @@ fn validate(
 // Keep track of our own installation until the compiler confirms it.
 pub struct Reported {
 	path: PathBuf,
-	state: String,
-	record: Option<fs::File>,
+	state: fs::Metadata,
 	file: tg::Artifact,
 	confirmed: bool,
 }
@@ -133,7 +133,7 @@ impl Reported {
 		checkout::entries(directory, staging.path(), false).await?;
 		let reported = Self::place(&staging.path().join(name), out_dir.join(name), file)?;
 
-		// Notify Cargo only after both the file and its record are in place.
+		// Notify Cargo only after the file is in place.
 		let path = deser_json::to_string(&reported.path.to_string_lossy())
 			.map_err(|error| tg::error!(!error, "failed to encode the metadata path"))?;
 		let mut stderr = std::io::stderr().lock();
@@ -148,18 +148,28 @@ impl Reported {
 	}
 
 	fn place(staged: &Path, path: PathBuf, file: tg::Artifact) -> tg::Result<Self> {
-		let state = record::state(staged).ok_or_else(|| tg::error!("missing staged metadata"))?;
+		let state = staged
+			.symlink_metadata()
+			.map_err(|error| tg::error!(!error, "missing staged metadata"))?;
 		fs::rename(staged, &path)
 			.map_err(|error| tg::error!(!error, "failed to install the metadata"))?;
-		let mut reported = Self {
+		Ok(Self {
 			path,
 			state,
 			file,
-			record: None,
 			confirmed: false,
-		};
-		reported.record = Some(record::write(&reported.path, &reported.file)?);
-		Ok(reported)
+		})
+	}
+
+	fn unchanged(&self) -> bool {
+		self.path.symlink_metadata().is_ok_and(|current| {
+			current.is_file()
+				&& current.dev() == self.state.dev()
+				&& current.ino() == self.state.ino()
+				&& current.len() == self.state.len()
+				&& current.mtime() == self.state.mtime()
+				&& current.mtime_nsec() == self.state.mtime_nsec()
+		})
 	}
 
 	pub fn reconcile(&self, entries: &mut BTreeMap<String, tg::Artifact>) -> tg::Result<()> {
@@ -176,7 +186,7 @@ impl Reported {
 	}
 
 	pub fn confirm(mut self) -> tg::Result<()> {
-		if record::state(&self.path).as_ref() != Some(&self.state) {
+		if !self.unchanged() {
 			return Err(
 				tg::error!(path = %self.path.display(), "the reported metadata changed during compilation"),
 			);
@@ -188,13 +198,7 @@ impl Reported {
 
 impl Drop for Reported {
 	fn drop(&mut self) {
-		if self.confirmed {
-			return;
-		}
-		if let Some(record) = &self.record {
-			record::discard(&self.path, record);
-		}
-		if record::state(&self.path).as_ref() == Some(&self.state) {
+		if !self.confirmed && self.unchanged() {
 			let _ = fs::remove_file(&self.path);
 		}
 	}

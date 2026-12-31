@@ -57,18 +57,7 @@ fn the_final_outcome_must_contain_the_published_file() {
 		assert!(reported.reconcile(&mut entries).is_err());
 		drop(reported);
 		assert!(!path.exists());
-		assert!(!dir.path().join(".tangram-outputs").join(NAME).exists());
 	}
-}
-
-#[test]
-fn a_record_failure_rolls_back_the_file() {
-	let dir = tempfile::tempdir().unwrap();
-	let record = dir.path().join(".tangram-outputs").join(NAME);
-	fs::create_dir_all(&record).unwrap();
-	assert!(install(dir.path()).is_err());
-	assert!(!dir.path().join(NAME).exists());
-	assert!(record.is_dir());
 }
 
 #[test]
@@ -82,7 +71,6 @@ fn a_replacement_cannot_be_confirmed_or_removed() {
 		} else {
 			drop(reported);
 		}
-		assert!(dir.path().join(".tangram-outputs").join(NAME).is_file());
 		replacement.confirm().unwrap();
 	}
 }

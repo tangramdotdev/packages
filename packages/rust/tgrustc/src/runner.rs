@@ -51,11 +51,8 @@ pub async fn run(kind: Kind) -> tg::Result<()> {
 
 	// Keep the linked executable and its dependencies together.
 	let path = Path::new(&binary);
-	let artifact = match crate::record::read(path) {
-		Some(artifact) => artifact,
-		None => outer::checkin(path).await?,
-	};
-	let mut artifact = artifact
+	let mut artifact = outer::checkin(path)
+		.await?
 		.try_unwrap_file()
 		.map_err(|_| tg::error!("expected the executable to be a file"))?;
 
