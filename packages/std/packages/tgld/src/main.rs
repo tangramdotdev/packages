@@ -311,21 +311,33 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 	.await?;
 
 	// Capture the libraries and retain any containing artifact context returned by the server.
-	let mut library_paths = command_line_library_path
-		.into_iter()
-		.chain(
-			futures::future::try_join_all(
-				options
-					.library_paths
-					.iter()
-					.unique()
-					.map(|path| checkin_library_path(&paths, path)),
-			)
-			.await?
-			.into_iter()
-			.flatten(),
-		)
-		.collect_vec();
+	let candidates = futures::future::try_join_all(
+		options
+			.library_paths
+			.iter()
+			.unique()
+			.map(|path| checkin_library_path(&paths, path)),
+	)
+	.await?;
+	let mut library_paths = command_line_library_path.into_iter().collect_vec();
+	let mut unavailable = BTreeMap::new();
+	for candidate in candidates {
+		for (name, path) in candidate.unavailable {
+			unavailable
+				.entry(name)
+				.or_insert((library_paths.len(), path));
+		}
+		library_paths.extend(candidate.directory);
+	}
+	// Preserve the original search order only when we skipped a candidate.
+	let search_order = if unavailable.is_empty() {
+		Vec::new()
+	} else {
+		library_paths
+			.iter()
+			.map(DirectoryWithSubpath::key)
+			.collect_vec()
+	};
 	deduplicate_library_paths(&mut library_paths);
 
 	// Search the glibc libraries beside the default glibc interpreter first when the library paths provide a different C library.
@@ -404,6 +416,22 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 
 		Some(library_paths)
 	};
+
+	// A compiler may add search paths whose libraries the output never uses.
+	// Check after discovery so this also covers transitive dependencies.
+	for (name, (position, path)) in unavailable {
+		if !matches!(
+			options.controls.library_path_strategy,
+			LibraryPathStrategy::None
+		) {
+			match needed_libraries.get(&name) {
+				None => continue,
+				Some(Some(found)) if search_order[..position].contains(&found.key()) => continue,
+				_ => {},
+			}
+		}
+		return Err(tg::error!(path = %path.display(), "linker path is not an input"));
+	}
 
 	// Handle an executable or a library.
 	let output_file = if is_executable {
@@ -517,8 +545,11 @@ async fn interpreter_glibc_directory(
 	};
 
 	// Compare it with the C library beside the interpreter.
-	let Some(interpreter_directory) = checkin_library_path(paths, interpreter_library_path).await?
-	else {
+	let interpreter = checkin_library_path(paths, interpreter_library_path).await?;
+	if !interpreter.unavailable.is_empty() {
+		return Err(tg::error!("interpreter library path is not an input"));
+	}
+	let Some(interpreter_directory) = interpreter.directory else {
 		return Ok(None);
 	};
 	let Some(interpreter_libc) = try_get_library(&interpreter_directory, LIBC).await? else {
@@ -588,16 +619,20 @@ fn defines_glibc_version(bytes: &[u8]) -> bool {
 
 fn deduplicate_library_paths(library_paths: &mut Vec<DirectoryWithSubpath>) {
 	let mut seen = HashSet::<_, Hasher>::default();
-	library_paths.retain(|path| seen.insert((path.directory.id(), path.subpath.clone())));
+	library_paths.retain(|path| seen.insert(path.key()));
+}
+
+#[derive(Default)]
+struct LibraryCandidates {
+	directory: Option<DirectoryWithSubpath>,
+	unavailable: BTreeMap<String, PathBuf>,
 }
 
 // Capture local libraries individually so unrelated build outputs are not included in the check-in.
-async fn checkin_library_path(
-	inputs: &Inputs,
-	path: &str,
-) -> tg::Result<Option<DirectoryWithSubpath>> {
+async fn checkin_library_path(inputs: &Inputs, path: &str) -> tg::Result<LibraryCandidates> {
+	let mut result = LibraryCandidates::default();
 	if !Path::new(path).is_dir() {
-		return Ok(None);
+		return Ok(result);
 	}
 	let mut entries = tokio::fs::read_dir(path)
 		.await
@@ -633,19 +668,27 @@ async fn checkin_library_path(
 		let Ok(output) = common::checkin_path(&path).await else {
 			continue;
 		};
-		let checked = inputs.resolve(output, &path).await?;
+		let filename = path
+			.file_name()
+			.and_then(|name| name.to_str())
+			.ok_or_else(|| tg::error!("the library filename is not valid UTF-8"))?;
+		let Some(checked) = inputs.try_resolve(output, &path).await? else {
+			// Keep only the names for validation. Never retain the store object.
+			if let Some(name) = name {
+				result.unavailable.insert(name, path.clone());
+			}
+			result.unavailable.insert(filename.to_owned(), path);
+			continue;
+		};
 		// The input directory already contains the library and its aliases.
 		if let Some(directory) = checked.library_directory() {
-			return Ok(Some(directory));
+			result.directory = Some(directory);
+			return Ok(result);
 		}
 		let file = checked
 			.artifact
 			.try_unwrap_file()
 			.map_err(|_| tg::error!("expected a library file"))?;
-		let filename = path
-			.file_name()
-			.and_then(|name| name.to_str())
-			.ok_or_else(|| tg::error!("the library filename is not valid UTF-8"))?;
 		libraries.insert(filename.to_owned(), tg::Artifact::from(file.clone()));
 		if let Some(name) = name {
 			aliases
@@ -654,17 +697,18 @@ async fn checkin_library_path(
 		}
 	}
 	if libraries.is_empty() {
-		return Ok(None);
+		return Ok(result);
 	}
 	// Keep the real filenames and supply missing SONAME or install-name aliases.
 	for (name, file) in aliases {
 		libraries.entry(name).or_insert(file);
 	}
 	let directory = tg::Directory::with_entries(libraries);
-	Ok(Some(DirectoryWithSubpath {
+	result.directory = Some(DirectoryWithSubpath {
 		directory,
 		subpath: None,
-	}))
+	});
+	Ok(result)
 }
 
 fn extract_filename(path: &(impl AsRef<str> + ToString + ?Sized)) -> String {
@@ -1534,6 +1578,10 @@ pub struct DirectoryWithSubpath {
 }
 
 impl DirectoryWithSubpath {
+	fn key(&self) -> (tg::directory::Id, Option<PathBuf>) {
+		(self.directory.id(), self.subpath.clone())
+	}
+
 	async fn resolve(&self) -> tg::Result<tg::Directory> {
 		match &self.subpath {
 			Some(subpath) => self

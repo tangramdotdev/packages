@@ -692,6 +692,39 @@ export async function testLinkerPathInputs() {
 		.env(sdk)
 		.then(tg.File.expect);
 	await std.build(std.shBootstrap`${program} && touch ${tg.output}`);
+
+	// Like rustc's sysroot, a compiler can add a search path from its own
+	// dependencies even when the executable needs nothing from that directory.
+	const driver = await std.wrap(
+		std.wrap.defaultShell({ buildToolchain: sdk, includeUtils: false }),
+		{
+			buildToolchain: sdk,
+			args: ["-c", tg`exec cc "$@" -L${library}/lib`, "cc"],
+		},
+	);
+	const unused = await std
+		.build(std.shBootstrap`${driver} -xc ${source} -o ${tg.output}`)
+		.env(sdk)
+		.then(tg.File.expect);
+	tg.assert(
+		!(await unused.dependencyObjects).some(
+			(object) => object.id === library.id,
+		),
+	);
+	const required = await std
+		.build(std.shBootstrap`
+			echo 'int value(void); int main(void) { return value(); }' > main.c
+			if ${driver} main.c -lvalue -o used 2> ${tg.output}; then exit 1; fi
+			test ! -e used
+			# A library earlier in the search path takes precedence.
+			echo 'int value(void) { return 0; }' > value.c
+			cc -shared -fPIC value.c -o libvalue.so
+			${driver} main.c -L. -lvalue -o app
+			./app
+		`)
+		.env(sdk)
+		.then(tg.File.expect);
+	tg.assert((await required.text).includes("linker path is not an input"));
 	return true;
 }
 

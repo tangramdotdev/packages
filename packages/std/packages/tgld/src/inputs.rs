@@ -75,14 +75,16 @@ impl Inputs {
 	}
 
 	pub async fn checkin(&self, path: &Path) -> tg::Result<ResolvedPath> {
-		self.resolve(common::checkin_path(path).await?, path).await
+		self.try_resolve(common::checkin_path(path).await?, path)
+			.await?
+			.ok_or_else(|| tg::error!(path = %path.display(), "linker path is not an input"))
 	}
 
-	pub async fn resolve(
+	pub async fn try_resolve(
 		&self,
 		mut output: tg::checkin::Output,
 		original: &Path,
-	) -> tg::Result<ResolvedPath> {
+	) -> tg::Result<Option<ResolvedPath>> {
 		// Checkin preserves a final symlink. Compare the target with the file
 		// that Directory::get follows through the supplied directory.
 		let symlink = output.artifact.is_symlink();
@@ -93,10 +95,10 @@ impl Inputs {
 			output = common::checkin_path(target).await?;
 		}
 		let tg::checkin::Source::Store { id, path } = &output.source else {
-			return Ok(ResolvedPath {
+			return Ok(Some(ResolvedPath {
 				artifact: common::local_artifact(output)?,
 				directory: None,
-			});
+			}));
 		};
 
 		let mut checked = if let Some(root) = self.get(id).await? {
@@ -107,7 +109,7 @@ impl Inputs {
 			// Canonicalization can cross into another store entry.
 			ResolvedPath::get(root, suffix).await?
 		} else {
-			return Err(tg::error!(%id, "linker path is not an input"));
+			return Ok(None);
 		};
 		if checked.artifact.id() != output.artifact {
 			return Err(tg::error!(
@@ -118,7 +120,7 @@ impl Inputs {
 		if symlink {
 			checked.directory = None;
 		}
-		Ok(checked)
+		Ok(Some(checked))
 	}
 
 	pub async fn template(&self, path: &str) -> tg::Result<tg::Template> {
@@ -190,12 +192,16 @@ mod tests {
 				path: Some(path.into()),
 			},
 		};
-		let checked = inputs.resolve(output.clone(), path).await.unwrap();
+		let checked = inputs
+			.try_resolve(output.clone(), path)
+			.await
+			.unwrap()
+			.unwrap();
 		let found = checked.library_directory().unwrap();
 		assert_eq!(found.directory.id(), directory.id());
 		assert_eq!(found.subpath.as_deref(), Some(Path::new("lib")));
 		assert!(checked.artifact.state().object().is_some());
 		output.artifact = tg::File::with_contents("other").id().into();
-		assert!(inputs.resolve(output, path).await.is_err());
+		assert!(inputs.try_resolve(output, path).await.is_err());
 	}
 }
