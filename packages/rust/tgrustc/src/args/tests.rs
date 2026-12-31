@@ -56,19 +56,6 @@ fn source_skips_probes_and_stdin() {
 }
 
 #[test]
-fn emits_metadata_requires_the_output_directory() {
-	for (passthrough, expected) in [
-		(&["--emit=dep-info,metadata,link"][..], true),
-		(&["--emit", "metadata"], true),
-		(&["--emit=metadata=/tmp/libcrate.rmeta,link"], false),
-		(&["--emit=dep-info,link"], false),
-	] {
-		let args = parse(passthrough);
-		assert_eq!(args.emits_metadata(), expected, "{passthrough:?}");
-	}
-}
-
-#[test]
 fn links_unless_every_crate_type_is_a_library() {
 	for (passthrough, expected) in [
 		(&["--crate-type", "lib"][..], false),
@@ -154,5 +141,31 @@ fn turn_off_the_self_contained_lld_only_for_x86_64_gnu_linux() {
 		let mut args = chosen.to_vec();
 		args.extend(["--target", "x86_64-unknown-linux-gnu"]);
 		assert_eq!(parse(&args).passthrough, args);
+	}
+}
+
+#[test]
+fn only_pipelined_libraries_expect_early_metadata() {
+	let args = [
+		"--crate-name=demo",
+		"--crate-type=rlib",
+		"--json=artifacts",
+		"--emit=dep-info,metadata,link",
+		"-Cextra-filename=-123",
+	];
+	assert_eq!(
+		parse(&args).early_metadata().as_deref(),
+		Some("libdemo-123.rmeta")
+	);
+	for (i, flag) in [
+		(1, "--crate-type=bin"),
+		(2, "--json=future-incompat"),
+		(3, "--emit=metadata"),
+		(3, "--emit=link"),
+		(4, "-Cextra-filename=/../wrong"),
+	] {
+		let mut invalid = args;
+		invalid[i] = flag;
+		assert_eq!(parse(&invalid).early_metadata(), None, "{flag}");
 	}
 }
