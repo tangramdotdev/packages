@@ -39,12 +39,44 @@ Entering `project` activates its `env`, and leaving restores the previous enviro
 
 ## Configure an application
 
-Prefer the application's own flag or variable, so that other programs keep their settings.
+**Keep settings specific to the program.** Prefer a command-line flag, an application-specific environment variable or a project file. Even inside a wrapper, changing `HOME` or `XDG_CONFIG_HOME` changes where unrelated child processes look for settings. Reserve those overrides for environments that intentionally manage the whole home.
 
-- [editor](editor/tangram.ts) wraps `hx` to pass `--config`.
-- [git](git/tangram.ts) sets `GIT_CONFIG_GLOBAL` to a file that includes your `~/.gitconfig` and adds an alias.
+The [editor example](editor/tangram.ts) pairs Helix with [config.toml](editor/config.toml). Use `std.env(helix)` for the default editor or `std.env(helix({ config }))` to pass a file to `hx --config`.
+
+```ts
+import helix from "helix" with { source: "../../../packages/helix.tg.ts" };
+import * as std from "std" with { source: "../../../packages/std" };
+import config from "./config.toml" with { type: "file" };
+
+export function env() {
+	return std.env(helix({ config }), { EDITOR: "hx" });
+}
+```
+
+The [Git example](git/tangram.ts) uses the same pattern. Git takes its [alias file](git/gitconfig) through `GIT_CONFIG_GLOBAL`. The wrapper sets the variable for Git and its children. The rest of your shell keeps its usual environment.
+
+Git and Helix both expose `self` as their default export. Pass `config` alongside the usual build options. Each package applies the file to the finished executable, so changing only the config reuses the build. Omit `config` to keep the program's normal lookup behavior.
+
+### Edit Tangram TypeScript
+
+Start Helix in the example directory so it finds the project's [.helix/languages.toml](editor/.helix/languages.toml). That file selects the TypeScript grammar and `tg lsp` for `tangram.ts` and `*.tg.ts`. The [tangram export](editor/tangram.ts) passes the editor preferences through `--config` and reuses the packaged TypeScript queries through `HELIX_RUNTIME`. Git and other commands launched from Helix keep their usual config paths.
+
+```sh
+cd editor
+tg env activate .#tangram
+hx --health tangram-typescript
+hx tangram.ts
+tg env deactivate
+cd ..
+```
+
+Use `:lang` to check that Helix selected `tangram-typescript`. Saving formats the buffer through `tg lsp`. Helix 25.07.1 does not request inline diagnostics. Run `:sh tg check .` to see any errors in the editor.
+
+### Check the configuration
+
+Look for the selected file in the Helix health report. The Git command prints `status --short`.
 
 ```sh
 tg run --build ./editor -- hx --health
-tg run --build ./git -- git config --global alias.st
+tg run --build ./git -- git config --global --includes alias.st
 ```
