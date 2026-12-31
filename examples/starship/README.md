@@ -1,21 +1,25 @@
 # Tangram in Starship
 
-The [Starship configuration](starship.toml) adds a custom module that shows how busy your Tangram server is. While processes are running, `tg 3/14` means that three of the runner's fourteen sandbox slots are in use. Nested processes can share a slot.
+The [Starship configuration](starship.toml) shows the active Tangram environment, even when the server is idle or stopped. It uses `ENV_NAME` when set. Otherwise it shows the top entry from `tg env list`, dropping the parent directories and the default `#env` export.
 
-The module is hidden the rest of the time, including when the server is stopped, does not answer within 50 ms or does not let you see its processes. It never starts the server. Run `tg health` to find out more.
+During builds, `tg project 3/14` means that the active environment is `project` and three of the runner's fourteen sandbox slots are in use. Nested processes can share a slot. Without an environment, the module shows just `tg 3/14` during builds and stays hidden when idle.
+
+The module never starts the server. It omits the count if the server does not report its processes within 50 ms.
 
 ## Try it
 
-From the repository root, preview the prompt without changing your shell configuration. Run it during a build to see the module.
+From the repository root, preview a named environment without changing your shell configuration.
 
 ```sh
-tg run --build ./examples/starship -- starship prompt
+ENV_NAME=project tg run --build ./examples/starship -- starship prompt
 ```
 
-If you already have Starship, `sh`, `tg`, `jq` and `timeout` on your path, you can also run it directly. The module stays hidden if `tg`, `jq` or `timeout` is missing.
+With [shell integration](../home/#activate-an-environment) and Starship, `sh`, `tg`, `jq` and `timeout` on your path, try an environment that leaves `ENV_NAME` unset.
 
 ```sh
+tg env activate ./examples/home/minimal#env
 STARSHIP_CONFIG="$PWD/examples/starship/starship.toml" starship prompt
+tg env deactivate
 ```
 
 ## Add it to your prompt
@@ -30,4 +34,4 @@ right_format = '${custom.tangram}'
 
 ## Test
 
-Run `tg build ./examples/starship#test` to check the module with simulated server responses.
+Run `tg build ./examples/starship#test` to check the module with simulated environments and server responses.
