@@ -10,7 +10,7 @@ use {
 };
 
 mod data;
-mod resolve;
+pub(crate) mod resolve;
 
 #[cfg(test)]
 mod tests;
@@ -61,13 +61,14 @@ impl Manifest {
 			.filter_map(|dependency| dependency.0.node.clone())
 			.map(|object| (object.id(), object))
 			.collect();
+		let lookup = |id: &tg::object::Id| Ok(resolve::object(id, &objects));
 		*self = self.clone().try_map(
 			|mut template| {
-				resolve::template(&mut template, &objects)?;
+				resolve::template(&mut template, &lookup)?;
 				Ok::<_, tg::Error>(template)
 			},
 			|mut mutation| {
-				resolve::mutation(&mut mutation, &objects)?;
+				resolve::mutation(&mut mutation, &lookup)?;
 				Ok(mutation)
 			},
 		)?;

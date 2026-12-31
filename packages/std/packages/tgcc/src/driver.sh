@@ -1,6 +1,5 @@
 #!/bin/sh
 export TMPDIR="$PWD"
-echo  "Invocation: $@" >&2
 if ! mkdir -p "$TANGRAM_OUTPUT" ; then
     echo "Failed to create output directory." >&2
     exit 84

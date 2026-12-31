@@ -11,7 +11,6 @@ use {
 };
 
 mod controls;
-mod payload;
 
 type Hasher = fnv::FnvBuildHasher;
 
@@ -35,12 +34,27 @@ fn main_inner() -> tg::Result<()> {
 		.unwrap();
 
 	// Read the options from the environment and arguments.
-	let options = read_options()?;
+	let mut options = read_options()?;
 	tracing::debug!(
 		passthrough = options.controls.passthrough,
 		embed = options.controls.embed,
 		"parsed the controls"
 	);
+
+	// Resolve only the winning controls, before the native linker can leave an
+	// unwrapped executable behind on a missing input.
+	let controls = &mut options.controls;
+	if !controls.passthrough
+		&& (controls.wrapper_arg_value.is_some() || controls.wrapper_env_value.is_some())
+	{
+		runtime.block_on(common::linker::bind(
+			controls
+				.wrapper_arg_value
+				.as_deref_mut()
+				.unwrap_or_default(),
+			controls.wrapper_env_value.as_mut(),
+		))?;
+	}
 
 	// Run the command.
 	let status = std::process::Command::new(&options.command_path)
@@ -387,7 +401,6 @@ async fn create_wrapper(options: &Options) -> tg::Result<()> {
 		let output_artifact = output_file.clone().into();
 		let mut manifest =
 			create_manifest(output_artifact, options, interpreter, library_paths).await?;
-		tracing::trace!(?manifest);
 
 		// If requested, embed the wrapper.
 		let new_wrapper = if options.controls.embed {

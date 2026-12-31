@@ -1,5 +1,6 @@
 use {
-	crate::{LibraryPathStrategy, payload},
+	crate::LibraryPathStrategy,
+	common::linker::payload,
 	proxy::options,
 	std::ffi::{OsStr, OsString},
 	tangram_client::prelude::*,

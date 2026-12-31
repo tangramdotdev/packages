@@ -2,45 +2,47 @@ use super::*;
 
 type Objects = BTreeMap<tg::object::Id, tg::Object>;
 
-fn object(id: &tg::object::Id, objects: &Objects) -> tg::Object {
+pub(super) fn object(id: &tg::object::Id, objects: &Objects) -> tg::Object {
 	objects
 		.get(id)
 		.cloned()
 		.unwrap_or_else(|| tg::Object::with_id(id.clone()))
 }
 
+type Lookup<'a> = dyn Fn(&tg::object::Id) -> tg::Result<tg::Object> + 'a;
+
 // Replace deserialized references with the original dependency handles, including their state.
-pub(super) fn template(template: &mut tg::Template, objects: &Objects) -> tg::Result<()> {
+pub(crate) fn template(template: &mut tg::Template, lookup: &Lookup<'_>) -> tg::Result<()> {
 	for component in &mut template.components {
 		if let tg::template::Component::Artifact(artifact) = component {
-			*artifact = object(&artifact.id().into(), objects).try_into()?;
+			*artifact = lookup(&artifact.id().into())?.try_into()?;
 		}
 	}
 	Ok(())
 }
 
-fn value(value: &mut tg::Value, objects: &Objects) -> tg::Result<()> {
+fn value(value: &mut tg::Value, lookup: &Lookup<'_>) -> tg::Result<()> {
 	match value {
-		tg::Value::Object(handle) => *handle = object(&handle.id(), objects),
-		tg::Value::Template(value) => template(value, objects)?,
-		tg::Value::Mutation(value) => mutation(value, objects)?,
+		tg::Value::Object(handle) => *handle = lookup(&handle.id())?,
+		tg::Value::Template(value) => template(value, lookup)?,
+		tg::Value::Mutation(value) => mutation(value, lookup)?,
 		tg::Value::Array(values) => {
 			for item in values {
-				self::value(item, objects)?;
+				self::value(item, lookup)?;
 			}
 		},
 		tg::Value::Map(values) => {
 			for item in values.values_mut() {
-				self::value(item, objects)?;
+				self::value(item, lookup)?;
 			}
 		},
 		tg::Value::Module(module) => {
 			if let tg::module::Source::Edge(edge) = &mut module.referent.node {
 				match edge {
 					tg::graph::Edge::Index(_) => {},
-					tg::graph::Edge::Object(handle) => *handle = object(&handle.id(), objects),
+					tg::graph::Edge::Object(handle) => *handle = lookup(&handle.id())?,
 					tg::graph::Edge::Pointer(pointer) => {
-						pointer.graph = object(&pointer.graph.id().into(), objects)
+						pointer.graph = lookup(&pointer.graph.id().into())?
 							.try_unwrap_graph()
 							.map_err(|_| tg::error!("expected a graph"))?;
 					},
@@ -52,22 +54,22 @@ fn value(value: &mut tg::Value, objects: &Objects) -> tg::Result<()> {
 	Ok(())
 }
 
-pub(super) fn mutation(mutation: &mut tg::Mutation, objects: &Objects) -> tg::Result<()> {
+pub(crate) fn mutation(mutation: &mut tg::Mutation, lookup: &Lookup<'_>) -> tg::Result<()> {
 	match mutation {
 		tg::Mutation::Unset => {},
 		tg::Mutation::Set { value: item } | tg::Mutation::SetIfUnset { value: item } => {
-			value(item, objects)?;
+			value(item, lookup)?;
 		},
 		tg::Mutation::Prepend { values } | tg::Mutation::Append { values } => {
 			for item in values {
-				value(item, objects)?;
+				value(item, lookup)?;
 			}
 		},
 		tg::Mutation::Prefix { template: item, .. }
-		| tg::Mutation::Suffix { template: item, .. } => template(item, objects)?,
+		| tg::Mutation::Suffix { template: item, .. } => template(item, lookup)?,
 		tg::Mutation::Merge { value: values } => {
 			for item in values.values_mut() {
-				value(item, objects)?;
+				value(item, lookup)?;
 			}
 		},
 	}
