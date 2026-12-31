@@ -72,10 +72,15 @@ async fn command_inputs(mut needed: BTreeSet<tg::object::Id>) -> tg::Result<Obje
 }
 
 /// Pass only the external objects referenced by the selected linker controls.
-pub async fn dependencies(
-	objects: Vec<tg::Object>,
-) -> tg::Result<BTreeMap<tg::Reference, Option<tg::file::Dependency>>> {
+pub async fn dependencies(objects: Vec<tg::Object>) -> tg::Result<crate::manifest::Dependencies> {
 	let (_, needed) = collect(objects);
+	command_dependencies(needed).await
+}
+
+/// Use IDs only to select handles supplied by the current command.
+pub async fn command_dependencies(
+	needed: BTreeSet<tg::object::Id>,
+) -> tg::Result<crate::manifest::Dependencies> {
 	Ok(command_inputs(needed)
 		.await?
 		.into_iter()

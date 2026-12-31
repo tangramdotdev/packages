@@ -1977,6 +1977,15 @@ export async function testTransitive(optLevel?: OptLevel, target?: string) {
 		}
 	}
 
+	// Linux must retain the exact path in DT_NEEDED, even with a second lookup by name.
+	if (os === "linux") {
+		const dependencies = (await output.dependencyObjects).map(
+			(object) => object.id,
+		);
+		tg.assert(dependencies.includes(greetB.id));
+		tg.assert(dependencies.includes(unused.id) === (opt === "none"));
+	}
+
 	// Make sure the executable runs without errors and produces the expected output.
 	if (std.assert.canRun(targetTriple)) {
 		await std.assert.stdoutIncludes(
@@ -1986,6 +1995,71 @@ export async function testTransitive(optLevel?: OptLevel, target?: string) {
 	}
 
 	return output;
+}
+
+/** An absolute DT_NEEDED entry bypasses the search path, even after stripping. */
+export async function testAbsoluteLibrary() {
+	if (std.triple.os(std.triple.host()) !== "linux") {
+		return;
+	}
+	const sdk = await bootstrap.sdk();
+	const options = {
+		TANGRAM_LINKER_LIBRARY_PATH_STRATEGY: "combine",
+		TANGRAM_LINKER_DISALLOW_MISSING_LIBRARIES: "true",
+	};
+	const source = await tg.file`int value(void) { return 42; }`;
+	const library = await makeShared({ sdk, libName: "libvalue", source });
+	const main = await tg.file`
+		#include <stdio.h>
+		extern int value(void);
+		int main(void) { printf("%d\\n", value()); }
+	`;
+	const output = await std
+		.build(std.shBootstrap`
+			set -eu
+			mkdir ${tg.output}
+			for embed in true false; do
+				cc -xc ${main} -x none ${library}/lib/libvalue.so -Wl,--tg-linker-embed-wrapper=$embed -o program
+				strip -S -o ${tg.output}/$embed program
+			done
+		`)
+		.env(sdk, options)
+		.then(tg.Directory.expect);
+	for (const embed of ["true", "false"]) {
+		const file = await output.get(embed).then(tg.File.expect);
+		tg.assert(
+			(await file.dependencyObjects).some((object) => object.id === library.id),
+		);
+		await std.assert.stdoutIncludes(file, "42");
+	}
+
+	// Only the intermediate library receives the original directory.
+	const intermediate = await makeShared({
+		sdk,
+		libName: "libmiddle",
+		source:
+			await tg.file`extern int value(void); int middle(void) { return value(); }`,
+		flags: ["-x none", tg`${library}/lib/libvalue.so`],
+	});
+	const program = await std
+		.build(std.shBootstrap`
+			echo 'extern int middle(void); int main(void) { return middle() != 42; }' > main.c
+			cc main.c -L${intermediate}/lib -lmiddle -o ${tg.output}
+		`)
+		.env(sdk, options)
+		.then(tg.File.expect);
+	await std.build(std.shBootstrap`${program} && touch ${tg.output}`);
+
+	// A SONAME can name an existing store path without supplying the artifact.
+	const error = await std
+		.build(std.shBootstrap`
+			set -eu
+			cc -shared -xc ${source} -Wl,-soname,/opt/tangram/store/${library.id}/lib/libvalue.so -o libvalue.so
+			if cc -xc ${main} -x none ./libvalue.so -o program 2> ${tg.output}; then exit 1; fi
+		`)
+		.env(sdk)
+		.then(tg.File.expect);
+	tg.assert((await error.text).includes("not a command input"));
 }
 
 /** This test checks that the common case of linking against a library in the working directory still works post-install. */

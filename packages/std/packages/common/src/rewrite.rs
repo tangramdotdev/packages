@@ -150,6 +150,11 @@ pub async fn wrapper(
 	#[cfg(not(feature = "tracing"))]
 	let _ = tmpdir.close();
 
+	// Keep dependencies outside the manifest, including absolute ELF library paths.
+	let mut dependencies = file.dependencies().await?;
+	let original = manifest.dependencies();
+	dependencies.retain(|reference, _| !original.contains_key(reference));
+
 	// Produce a new manifest with the new executable, and the rest of the manifest unchanged.
 	let new_manifest = Manifest {
 		executable: manifest::Executable::Path(crate::template_from_artifact(executable.into())),
@@ -157,7 +162,7 @@ pub async fn wrapper(
 	};
 	#[cfg(feature = "tracing")]
 	tracing::info!(?new_manifest, "created new manifest");
-	let new_wrapper = new_manifest.write().await?;
+	let new_wrapper = new_manifest.write(dependencies).await?;
 	new_wrapper.store().await?;
 	#[cfg(feature = "tracing")]
 	{
