@@ -1,6 +1,7 @@
 use {
 	crate::metadata,
 	std::{
+		collections::BTreeMap,
 		ffi::OsString,
 		fs::{self, File},
 		io::{BufRead as _, BufReader, Write as _},
@@ -73,7 +74,7 @@ pub fn run() -> tg::Result<()> {
 			};
 			let (sandbox, command) = inputs.insert(context);
 			if path.symlink_metadata().is_ok_and(|info| info.is_file())
-				&& attach_dependency(&path, dependency_source(&command.args).as_ref()).is_ok()
+				&& attach_dependencies(&path, dependency_source(&command.args), []).is_ok()
 			{
 				let _ = runtime.block_on(metadata::publish(sandbox.clone(), &name, &path));
 			}
@@ -108,14 +109,19 @@ pub fn run() -> tg::Result<()> {
 				Some(inputs) => inputs,
 				None => inputs.insert(runtime.block_on(compiler_inputs())?),
 			};
-			// Cargo does not pass OUT_DIR when it runs the test. Keep the
-			// directory that rustc saw with the executable that can open it.
-			let dependency = if library {
-				dependency_source(&command.args)
+			let path = entry.path();
+			if library {
+				let generated = path
+					.extension()
+					.is_some_and(|ext| ext == "rlib")
+					.then(|| command.env.get("OUT_DIR").and_then(output_directory))
+					.flatten();
+				attach_dependencies(&path, dependency_source(&command.args), generated)?;
 			} else {
-				command.env.get("OUT_DIR").and_then(output_directory)
-			};
-			attach_dependency(&entry.path(), dependency.as_ref())?;
+				let mut generated = runtime.block_on(linked_outputs(&command.args))?;
+				generated.extend(command.env.get("OUT_DIR").and_then(output_directory));
+				attach_dependencies(&path, None, generated)?;
+			}
 		}
 	}
 
@@ -212,26 +218,86 @@ pub(crate) fn is_library_output(name: &str) -> bool {
 		.is_some_and(|extension| extension == "rmeta" || extension == "rlib")
 }
 
-// Record the dependency on the local file for Tangram's output checkin. Never
-// replace the file while rustc may still be writing it.
-fn attach_dependency(path: &Path, dependency: Option<&tg::Artifact>) -> tg::Result<()> {
-	let Some(dependency) = dependency else {
-		return Ok(());
-	};
+// A library can export a constant containing its own OUT_DIR. The linked
+// executable needs those directories, even when its crate has no build script.
+async fn linked_outputs(args: &[tg::command::Value]) -> tg::Result<Vec<tg::Artifact>> {
+	use tg::template::Component::{Artifact, String};
+	let directories = args.iter().filter_map(|arg| {
+		let tg::command::Value::String(tg::Value::Template(template)) = arg else {
+			return None;
+		};
+		match template.components.as_slice() {
+			[String(prefix), Artifact(tg::Artifact::Directory(dir))] if prefix == "dependency=" => {
+				Some(dir)
+			},
+			[
+				String(_),
+				Artifact(tg::Artifact::Directory(dir)),
+				String(path),
+			] if Path::new(path).extension().is_some_and(|ext| ext == "rlib") => Some(dir),
+			_ => None,
+		}
+	});
+	let entries = futures::future::try_join_all(directories.map(tg::Directory::entries)).await?;
+	let mut libraries = BTreeMap::new();
+	for (name, artifact) in entries.into_iter().flatten() {
+		if Path::new(&name)
+			.extension()
+			.is_some_and(|ext| ext == "rlib")
+			&& let tg::Artifact::File(file) = artifact
+		{
+			libraries.insert(file.id(), file);
+		}
+	}
+	let dependencies =
+		futures::future::try_join_all(libraries.values().map(tg::File::dependencies)).await?;
+	Ok(dependencies
+		.into_iter()
+		.flatten()
+		.filter_map(|(reference, dep)| {
+			if reference.options().name.as_deref() != Some("OUT_DIR") {
+				return None;
+			}
+			dep?.0.node?.try_into().ok()
+		})
+		.collect())
+}
+
+// Append to the file's existing linker dependencies without replacing its inode.
+fn attach_dependencies(
+	path: &Path,
+	source: Option<tg::Artifact>,
+	generated: impl IntoIterator<Item = tg::Artifact>,
+) -> tg::Result<()> {
+	let references = source
+		.into_iter()
+		.map(|artifact| tg::Reference::with_object(artifact.id().into()))
+		.chain(generated.into_iter().map(|artifact| {
+			tg::Reference::with_node_and_options(
+				tg::reference::Node::Id(tg::object::Id::from(artifact.id()).into()),
+				tg::reference::Options {
+					name: Some("OUT_DIR".into()),
+					..Default::default()
+				},
+			)
+		}));
 	if !path.symlink_metadata().is_ok_and(|info| info.is_file()) {
 		return Err(tg::error!(path = %path.display(), "expected a regular compiler output"));
 	}
 	let mut dependencies = tg::file::xattrs::read_dependencies(path)?.unwrap_or_default();
-	let reference = tg::Reference::with_object(dependency.id().into());
-	if !dependencies.contains(&reference) {
-		dependencies.push(reference);
+	let initial = dependencies.len();
+	for reference in references {
+		if !dependencies.contains(&reference) {
+			dependencies.push(reference);
+		}
+	}
+	if dependencies.len() != initial {
 		tg::file::xattrs::write_dependencies(
 			path,
 			&dependencies,
 			tg::file::xattrs::Options::default(),
 		)?;
 	}
-
 	Ok(())
 }
 

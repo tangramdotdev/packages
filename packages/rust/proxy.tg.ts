@@ -1654,6 +1654,33 @@ export async function testRunnerArgumentInput() {
 	`;
 }
 
+/** A dependency can compile its own generated path into a public constant. */
+export async function testRunnerLibraryPath() {
+	const source = await tg.directory({
+		"Cargo.toml":
+			'[package]\nname = "consumer"\nversion = "0.1.0"\nedition = "2024"\n[dependencies]\nproducer = { path = "producer" }\n[lib]\ndoctest = false\n',
+		"Cargo.lock":
+			'version = 4\n[[package]]\nname = "consumer"\nversion = "0.1.0"\ndependencies = ["producer"]\n[[package]]\nname = "producer"\nversion = "0.1.0"\n',
+		"producer/Cargo.toml":
+			'[package]\nname = "producer"\nversion = "0.1.0"\nedition = "2024"\n',
+		"producer/build.rs": tg.file`
+			fn main() {
+				let dir = std::env::var("OUT_DIR").unwrap();
+				std::fs::write(format!("{dir}/library-input"), "library-data").unwrap();
+			}
+		`,
+		"producer/src/lib.rs":
+			'pub const PATH: &str = concat!(env!("OUT_DIR"), "/library-input");',
+		"src/lib.rs": tg.file`
+			#[test]
+			fn generated() {
+				assert_eq!(std::fs::read_to_string(producer::PATH).unwrap(), "library-data");
+			}
+		`,
+	});
+	await buildWithStats({ source, subcommand: "test" });
+}
+
 /** Cargo does not pass OUT_DIR to the runner. The test has only the path rustc compiled into it. */
 export async function testRunnerCompiledPath() {
 	const source = await tg.directory({
@@ -2138,6 +2165,7 @@ export async function test() {
 		testRunnerFailure(),
 		testRunnerArgumentInput(),
 		testRunnerCompiledPath(),
+		testRunnerLibraryPath(),
 		testRunnerGeneratedFile(),
 		linux ? testRunnerTestPaths() : null,
 		testRunnerTests(),
