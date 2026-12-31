@@ -78,7 +78,6 @@ export async function self(...args: tg.Args<Arg>) {
 						"-Dtests=false",
 					],
 				},
-				fixup: await fixup(),
 			},
 		},
 		...args,
@@ -102,19 +101,6 @@ export async function self(...args: tg.Args<Arg>) {
 }
 
 export default self;
-
-/** Normalize the pkg-config files, and point `libdir` at the prefix in the files that do not define `exec_prefix`, which the normalization refers to. */
-async function fixup() {
-	const pkgConfigFixup = await std.pkgconfig.shellNormalizeCommand();
-	return tg`
-		${pkgConfigFixup}
-		for pc in ${tg.output}/lib/pkgconfig/*.pc; do
-			if ! grep -q '^exec_prefix=' "$pc"; then
-				sed -i 's|^libdir=$'"{exec_prefix}"'/lib$|libdir=$'"{prefix}"'/lib|' "$pc"
-			fi
-		done
-	`;
-}
 
 export async function test() {
 	const os = std.triple.os(std.triple.host());
