@@ -236,3 +236,24 @@ tg env activate ./credentials#env
 git config --get credential.https://github.com.helper
 tg env deactivate
 ```
+
+## Open Firefox windows on Linux
+
+The [Firefox example](firefox/tangram.ts) adds `browse` alongside `firefox`. The project changes `browse` to open private windows. Both layers use the same [Firefox package](../../packages/firefox.tg.ts).
+
+Tangram builds FreeType, libpng, and Pixman from source. The launcher adds them to `LD_LIBRARY_PATH` for Firefox and its children only. Mozilla supplies the browser, and the host still provides GTK and other desktop libraries.
+
+Try it in Bash with shell integration and a fresh profile. Run each command at a separate prompt.
+
+```bash
+profile=$(mktemp -d)
+tg env activate ./firefox#env
+browse about:blank --profile "$profile" &
+tg env activate ./firefox#project
+browse about:blank --profile "$profile"
+tg env deactivate
+browse about:blank --profile "$profile"
+tg env deactivate
+```
+
+Existing windows keep their mode. Firefox owns the writable profile outside the Tangram store. Quit Firefox before discarding the temporary directory.
