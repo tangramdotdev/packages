@@ -26,8 +26,7 @@ pub fn notification(line: &[u8]) -> Option<BTreeMap<String, deser_json::RawJson<
 
 // Pass the generated file to a short-lived child in the compiler's sandbox. Its
 // outcome is available to the wrapper while rustc continues code generation.
-pub async fn publish(sandbox: tg::sandbox::Id, name: &str, path: &Path) -> tg::Result<()> {
-	let file = crate::outer::checkin(path).await?;
+pub async fn publish(sandbox: tg::sandbox::Id, name: &str, file: tg::Artifact) -> tg::Result<()> {
 	let command = command(name, file)?;
 	let arg = tg::process::Arg {
 		command: Some(tg::Either::Right(command)),

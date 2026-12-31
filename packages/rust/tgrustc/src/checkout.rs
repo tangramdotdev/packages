@@ -52,14 +52,22 @@ pub(crate) fn store(path: &Path) -> Option<&Path> {
 
 // Link the store beside the executable and where Cargo copies it, so that the wrapper can find it in either location.
 pub(crate) fn link_output_store(store: &Path, output: &Path) -> tg::Result<()> {
-	link_store(store, output)?;
+	let generated = std::env::var_os("OUT_DIR");
+	link_compiler_store(store, output, generated.as_deref().map(Path::new))
+}
 
-	// Cargo omits CACHEDIR.TAG when the target directory already exists. In that case, link the store in the profile directory.
+fn link_compiler_store(store: &Path, output: &Path, generated: Option<&Path>) -> tg::Result<()> {
+	// Cargo omits CACHEDIR.TAG when the target directory already exists.
 	if let Some(directory) = target_root(output).or_else(|| profile_directory(output)) {
 		link_store(store, directory)?;
+		// Some build scripts run rustc probes in OUT_DIR. A store link there would
+		// make the next checkin of generated files walk the entire store.
+		// The wrapper can find the ancestor's link instead.
+		if generated == Some(output) {
+			return Ok(());
+		}
 	}
-
-	Ok(())
+	link_store(store, output)
 }
 
 // Check out the compiler outputs without replacing the shared output directory.

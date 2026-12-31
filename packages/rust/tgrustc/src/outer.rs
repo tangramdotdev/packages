@@ -3,7 +3,7 @@ use {
 		args::{self, Args},
 		checkout, driver, launcher, metadata, source,
 	},
-	futures::{FutureExt as _, future},
+	futures::{FutureExt as _, TryStreamExt as _, future},
 	std::{
 		borrow::Cow,
 		collections::{BTreeMap, BTreeSet},
@@ -220,18 +220,30 @@ pub(crate) async fn spawn(
 	arg: tg::process::Arg,
 	early: Option<(&str, String)>,
 ) -> tg::Result<Spawned> {
-	let process: tg::Process = tg::Process::spawn(arg, tg::process::spawn::Options::default())
-		.boxed()
-		.await?;
+	// The server usually includes the command ID in the spawn response.
+	// Save it for diagnostics so we need no separate process lookup on a cache hit.
+	let mut command_id = None;
+	let process: tg::Process = tg::Process::spawn_with_progress(
+		arg,
+		tg::process::spawn::Options::default(),
+		async |mut events| {
+			let mut last = None;
+			while let Some(event) = events.try_next().await? {
+				last = event.try_unwrap_output().ok();
+			}
+			let output = last.ok_or_else(|| tg::error!("missing process spawn output"))?;
+			command_id.clone_from(&output.command);
+			Ok(output)
+		},
+	)
+	.boxed()
+	.await?;
 	let process_id = process.id().unwrap_right().clone();
 	let cached = process.cached().unwrap_or(false);
-	let wait = future::try_join(
-		process.command(),
-		process.wait(tg::process::wait::Options::default()),
-	);
+	let wait = process.wait(tg::process::wait::Options::default());
 	// Stop watching as soon as the compiler finishes. A cache hit already has all outputs.
 	let mut reported = None;
-	let (command, outcome) = if let Some((dir, name)) = early.filter(|_| !cached) {
+	let outcome = if let Some((dir, name)) = early.filter(|_| !cached) {
 		match future::select(Box::pin(wait), Box::pin(metadata::observe(&process, &name))).await {
 			future::Either::Left((result, _)) => result?,
 			future::Either::Right((result, wait)) => {
@@ -245,7 +257,7 @@ pub(crate) async fn spawn(
 				};
 				// Preserve compiler diagnostics and exit status even if installation failed.
 				let result = wait.await?;
-				if result.1.exit == 0 {
+				if result.exit == 0 {
 					reported = installation?;
 				}
 				result
@@ -254,9 +266,12 @@ pub(crate) async fn spawn(
 	} else {
 		wait.await?
 	};
-	let command_id = match command {
-		tg::Either::Left(command) => command.id()?,
-		tg::Either::Right(command) => command.id(),
+	let command_id = match command_id {
+		Some(id) => id,
+		None => match process.command().await? {
+			tg::Either::Left(command) => command.id()?,
+			tg::Either::Right(command) => command.id(),
+		},
 	};
 	append_spawn_log(&process_id);
 	let spawned = Spawned {
@@ -1182,11 +1197,42 @@ async fn checkin_entries(
 	paths: Vec<(String, PathBuf)>,
 ) -> tg::Result<BTreeMap<String, tg::Artifact>> {
 	let entries = future::try_join_all(paths.into_iter().map(|(name, path)| async move {
-		let artifact = checkin(&path).await?;
+		// Compiler libraries refer directly to their source and generated files.
+		// They have no specifiers to lock. Keep all ordinary checkin verification.
+		let lock = if library_references(&path).is_some() {
+			None
+		} else {
+			Some(tg::checkin::Lock::default())
+		};
+		let (artifact, _) = checkin_path(&path, lock).await?;
 		Ok::<_, tg::Error>((name, artifact))
 	}))
 	.await?;
 	Ok(entries.into_iter().collect())
+}
+
+// Limit the fast path to ordinary Rust library outputs with direct dependencies.
+fn library_references(path: &Path) -> Option<Vec<tg::Reference>> {
+	if !driver::is_library_output(path.file_name()?.to_str()?)
+		|| !path.symlink_metadata().ok()?.is_file()
+		|| tg::file::xattrs::read_lock(path).ok()?.is_some()
+		|| tg::file::xattrs::read_module(path).ok()?.is_some()
+	{
+		return None;
+	}
+	let dependencies = tg::file::xattrs::read(path).ok()?.dependencies?;
+	dependencies
+		.iter()
+		.all(|reference| {
+			matches!(reference.node(), tg::reference::Node::Id(_))
+				&& reference.export().is_none()
+				&& *reference.options()
+					== tg::reference::Options {
+						name: reference.options().name.clone(),
+						..Default::default()
+					}
+		})
+		.then_some(dependencies)
 }
 
 fn resolve_rustc(rustc: &str) -> tg::Result<PathBuf> {
@@ -1227,15 +1273,19 @@ pub(crate) fn prepend_sdk_to_path(env: &mut tg::value::Map, sdk: tg::Artifact) {
 }
 
 pub(crate) async fn checkin(path: &Path) -> tg::Result<tg::Artifact> {
-	let (artifact, _) = checkin_path(path).await?;
+	let (artifact, _) = checkin_path(path, Some(tg::checkin::Lock::default())).await?;
 	Ok(artifact)
 }
 
-async fn checkin_path(path: &Path) -> tg::Result<(tg::Artifact, tg::Template)> {
+async fn checkin_path(
+	path: &Path,
+	lock: Option<tg::checkin::Lock>,
+) -> tg::Result<(tg::Artifact, tg::Template)> {
 	let arg = tg::checkin::Arg {
 		options: tg::checkin::Options {
 			deterministic: true,
 			ignore: true,
+			lock,
 			root: true,
 			watch: Some(false),
 			..Default::default()
@@ -1360,7 +1410,7 @@ fn compiler_stderr(bytes: &[u8], mut metadata: Vec<PathBuf>) -> tg::Result<Vec<u
 
 // These paths have already been separated by the caller's argument/environment grammar.
 pub(crate) async fn template_from_path(path: &str) -> tg::Result<tg::Template> {
-	let (_, template) = checkin_path(Path::new(path)).await?;
+	let (_, template) = checkin_path(Path::new(path), Some(tg::checkin::Lock::default())).await?;
 	Ok(template)
 }
 
