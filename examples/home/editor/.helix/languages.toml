@@ -1,0 +1,11 @@
+[[language]]
+name = "tangram-typescript"
+scope = "source.tangram-typescript"
+file-types = [{ glob = "tangram.ts" }, { glob = "*.tg.ts" }]
+grammar = "typescript"
+language-servers = ["tangram"]
+auto-format = true
+
+[language-server.tangram]
+command = "tg"
+args = ["lsp"]
