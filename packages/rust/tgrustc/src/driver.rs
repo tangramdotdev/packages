@@ -167,25 +167,16 @@ fn run_pipelined(
 
 // Get the compiler inputs before their paths were rendered.
 async fn compiler_inputs() -> tg::Result<(tg::sandbox::Id, std::sync::Arc<tg::command::Object>)> {
-	let principal = tg::init()?
-		.whoami(tg::whoami::Arg {
-			location: Some(tg::Location::Local(tg::location::Local::default()).into()),
-		})
-		.await?;
-	let tg::Principal::Process(id) = principal else {
-		return Err(tg::error!("expected the compiler process"));
-	};
-	let process: tg::Process = tg::Process::new(id, tg::process::Options::default());
+	let process = crate::inputs::current_process()
+		.await?
+		.ok_or_else(|| tg::error!("expected the compiler process"))?;
 	let sandbox = process
 		.load()
 		.await?
 		.sandbox
 		.clone()
 		.ok_or_else(|| tg::error!("expected a compiler sandbox"))?;
-	let command = match process.command().await? {
-		tg::Either::Left(data) => tg::command::Object::try_from_data(data)?.into(),
-		tg::Either::Right(command) => command.object().await?,
-	};
+	let command = crate::inputs::command(&process).await?;
 	Ok((sandbox, command))
 }
 

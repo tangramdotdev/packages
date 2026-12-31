@@ -85,7 +85,7 @@ import {
 export { rustTriple, type ToolchainArg, VERSION };
 
 export async function self(...args: tg.Args<ToolchainArg>) {
-	return (await configure(...args)).rust;
+	return (await configure(true, ...args)).rust;
 }
 
 export default self;

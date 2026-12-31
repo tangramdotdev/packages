@@ -91,7 +91,13 @@ pub async fn run(kind: Kind) -> tg::Result<()> {
 	)
 	.await?;
 	let mut args = vec![tg::Value::Template(binary_template)];
-	args.extend(extra_args.map(tg::Value::from));
+	for arg in extra_args {
+		args.push(
+			proxy::template_from_string(&arg, outer::template_from_path)
+				.await?
+				.into(),
+		);
+	}
 	// A path in the script's stdout can refer to an input of this invocation.
 	let inputs = args
 		.iter()
@@ -287,7 +293,7 @@ async fn build_env(
 	manifest_subpath: &str,
 ) -> tg::Result<(tg::value::Map, Vec<outer::InputPath>)> {
 	// The driver sets these paths relative to its own sandbox.
-	let mut env = outer::environment()?;
+	let mut env = outer::environment().await?;
 	for name in ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"] {
 		env.remove(name);
 	}

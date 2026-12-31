@@ -10,7 +10,8 @@ import { projectChannel } from "./compiler.tg.ts";
 import * as proxy from "./proxy.tg.ts";
 import {
 	rustTriple,
-	tools as rustTools,
+	bindHostInputs,
+	cargoEnvironment,
 	type ToolchainArg,
 } from "./tools.tg.ts";
 import * as vendor from "./vendor.tg.ts";
@@ -176,7 +177,11 @@ async function buildEnv(options: ResolvedArg, host: string, target: string) {
 		settings.CARGO_TERM_VERBOSE = "true";
 		settings.RUSTFLAGS = await tg.Mutation.suffix("-v", " ");
 	}
-	return { tools, env: await std.env.mergeArgObjects(tools, settings) };
+	const env = await std.env.mergeArgObjects(tools, settings);
+	if (!options.sandbox && env.TGRUSTC_TOOL_INPUTS) {
+		await bindHostInputs(env, await std.env.defaultUtils());
+	}
+	return { tools, env };
 }
 
 async function managedTools(arg: ResolvedArg, host: string, target: string) {
@@ -189,7 +194,7 @@ async function managedTools(arg: ResolvedArg, host: string, target: string) {
 	}
 	const channel = arg.channel ?? (await projectChannel(arg.source));
 	const sdk = await std.sdk.mergeArg(arg.subtreeSdk, arg.sdk);
-	const rust = rustTools({
+	const rust = cargoEnvironment({
 		...arg,
 		host,
 		target,
