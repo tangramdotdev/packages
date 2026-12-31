@@ -6,7 +6,7 @@ See the [builder guide](BUILDERS.md) for interactive environments, packaged buil
 
 See the [home examples](examples/home/) to use Tangram for your own tools and dotfiles.
 
-See the [Starship example](examples/starship/) to display Tangram server activity in your prompt.
+See the [Starship example](examples/starship/) to display your active Tangram environment and server activity in your prompt.
 
 ## Scripts
 

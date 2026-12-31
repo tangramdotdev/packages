@@ -4,10 +4,15 @@ config="$1"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp" STARSHIP_CACHE="$tmp/cache" STARSHIP_SHELL=sh
+unset ENV_NAME TANGRAM_ENVIRONMENT_STATE
 
-# Run the real Starship module against a predictable server.
+# Run the real Starship module against a predictable CLI.
 printf '#!%s\n' "$(command -v sh)" > "$tmp/tg"
 cat >> "$tmp/tg" <<'EOF'
+if [ "$*" = '--no-start --quiet env list --json' ]; then
+    printf '%s\n' "$LAYERS"
+    exit
+fi
 [ "$*" = '--no-start --quiet health --fields processes --json' ] || exit 1
 case "$HEALTH" in
     stopped) exit 1 ;;
@@ -36,11 +41,26 @@ check() {
 check "$BUSY" 'tg 3/14'
 check '{"processes":{"started":20,"capacity":{"total":{"sandboxes":14},"available":{"sandboxes":0}}}}' 'tg 14/14'
 
-# The module should disappear when the server is idle or does not report its processes.
-check '{"processes":{"started":0,"capacity":{"total":{"sandboxes":14},"available":{"sandboxes":14}}}}' ''
+# With no environment, the module should disappear when the server is idle or unavailable.
+idle='{"processes":{"started":0,"capacity":{"total":{"sandboxes":14},"available":{"sandboxes":14}}}}'
+check "$idle" ''
 check '{}' ''
 check stopped ''
 check malformed ''
+
+# Show the top environment even when the server is unavailable. An explicit name wins.
+export TANGRAM_ENVIRONMENT_STATE="$tmp/state"
+export LAYERS='[{"reference":"/home/me/dotfiles#env"}]'
+check "$idle" 'tg dotfiles'
+export LAYERS='[{"reference":"/home/me/dotfiles#env"},{"reference":"/src/demo#project"}]'
+check stopped 'tg demo#project'
+check "$BUSY" 'tg demo#project 3/14'
+export ENV_NAME=work
+check "$BUSY" 'tg work 3/14'
+unset ENV_NAME
+export LAYERS='[]'
+check "$idle" ''
+unset TANGRAM_ENVIRONMENT_STATE
 
 # The module should give up on a slow server.
 check slow 'tg 3/14'
