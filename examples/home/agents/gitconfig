@@ -1,0 +1,9 @@
+[include]
+	path = ~/.config/git/config
+	path = ~/.gitconfig
+[gpg]
+	format = openpgp
+[commit]
+	gpgSign = true
+[tag]
+	gpgSign = true

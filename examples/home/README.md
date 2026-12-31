@@ -80,3 +80,25 @@ Look for the selected file in the Helix health report. The Git command prints `s
 tg run --build ./editor -- hx --health
 tg run --build ./git -- git config --global --includes alias.st
 ```
+
+## Sign commits and tags
+
+The [launcher](agents/with-agents.sh) points GnuPG at this terminal and reuses your SSH agent or GCR socket. If neither works, it starts an empty agent with `ssh-agent -T`. Only give trusted commands agent access.
+
+```sh
+tg run ./agents#testSigning  # Use disposable keys.
+tg run --build ./agents -- with-agents
+```
+
+In the new shell, use `tg env activate ./agents#project` to [enable signing](agents/gitconfig) and `tg env deactivate` to restore your usual settings.
+
+## Use GitHub CLI for Git over HTTPS
+
+The [Git config](credentials/gitconfig) uses your existing `gh` login for GitHub HTTPS. Other hosts keep their usual helpers.
+
+```sh
+tg build ./credentials#test  # Test offline with dummy credentials.
+tg env activate ./credentials#env
+git config --get credential.https://github.com.helper
+tg env deactivate
+```
