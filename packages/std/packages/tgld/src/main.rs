@@ -4,7 +4,7 @@ use {
 		collections::{BTreeMap, HashMap, HashSet},
 		ffi::OsString,
 		hash::BuildHasher,
-		path::PathBuf,
+		path::{Path, PathBuf},
 	},
 	tangram_client::prelude::*,
 	tokio::io::AsyncReadExt as _,
@@ -275,12 +275,14 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 		return Ok(());
 	}
 
-	// Set the initially known needed libraries. This map will track which library path contains each needed library.
-	let mut needed_libraries: HashMap<String, Option<DirectoryWithSubpath>, Hasher> =
-		initial_needed_libraries
-			.iter()
-			.map(|name| (name.clone(), None))
-			.collect();
+	// The loader opens absolute DT_NEEDED entries directly, bypassing the search path.
+	let mut needed_libraries = HashMap::with_hasher(Hasher::default());
+	let absolute = collect_libraries(initial_needed_libraries, &mut needed_libraries)?;
+	let ids = absolute.iter().map(|(id, _)| id.clone()).collect();
+	let inputs = common::linker::command_dependencies(ids)
+		.await
+		.map_err(|error| tg::error!(!error, "failed to bind absolute library paths"))?;
+	let files = absolute_libraries(&absolute, &inputs).await?;
 
 	// On macOS, retain only filenames and remove the "self" and "libSystem.B.dylib" entries.
 	if cfg!(target_os = "macos") {
@@ -366,7 +368,7 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 	let output_file_id = output_file.id();
 	tracing::debug!(?output_file_id, "checked in output file");
 
-	let library_paths = if library_paths.is_empty() {
+	let library_paths = if library_paths.is_empty() && files.is_empty() {
 		None
 	} else {
 		let strategy = options.controls.library_path_strategy;
@@ -378,7 +380,7 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 		);
 
 		let library_paths = optimize_library_paths(
-			&output_file,
+			&files,
 			library_paths,
 			&mut needed_libraries,
 			options.controls.library_path_strategy,
@@ -409,9 +411,9 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 			if let Some(entrypoint) = entrypoint {
 				manifest.executable = common::manifest::Executable::Address(entrypoint);
 			}
-			manifest.embed(&output_file).await?
+			manifest.embed(&output_file, inputs).await?
 		} else {
-			manifest.write().await?
+			manifest.write(inputs).await?
 		};
 
 		// Write the manifest to a wrapper.
@@ -423,6 +425,7 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 	} else if let Some(library_paths) = library_paths {
 		// Mark the linker's search directories so runtime packaging can discard them while keeping dependencies declared by the library.
 		let mut dependencies = output_file.dependencies().await?;
+		dependencies.extend(inputs);
 		for path in library_paths {
 			let directory = path.resolve().await?;
 			let reference = tg::Reference::with_object(directory.id().into());
@@ -887,6 +890,61 @@ impl std::str::FromStr for LibraryPathStrategy {
 	}
 }
 
+/// Separate names to look up from absolute paths to open within an input artifact.
+fn collect_libraries<H: BuildHasher>(
+	names: Vec<String>,
+	needed: &mut HashMap<String, Option<DirectoryWithSubpath>, H>,
+) -> tg::Result<Vec<(tg::object::Id, PathBuf)>> {
+	let mut absolute = Vec::new();
+	for name in names {
+		let path = Path::new(&name);
+		if path.is_absolute()
+			&& let Some(root) = proxy::artifact_root(path)?
+		{
+			let component = root
+				.file_name()
+				.and_then(|name| name.to_str())
+				.ok_or_else(|| tg::error!(%name, "invalid library root"))?;
+			let id = component.parse::<tg::artifact::Id>()?;
+			let subpath = path.strip_prefix(root).unwrap();
+			absolute.push((id.into(), subpath.to_owned()));
+		} else {
+			needed.entry(name).or_insert(None);
+		}
+	}
+	Ok(absolute)
+}
+
+/// Resolve the files through their owning command or library, never by ID alone.
+async fn absolute_libraries(
+	paths: &[(tg::object::Id, PathBuf)],
+	dependencies: &common::manifest::Dependencies,
+) -> tg::Result<Vec<tg::File>> {
+	let mut files = Vec::new();
+	for (id, path) in paths {
+		let input = dependencies
+			.get(&tg::Reference::with_object(id.clone()))
+			.and_then(Option::as_ref)
+			.and_then(|dependency| dependency.0.node.as_ref())
+			.filter(|object| object.id() == *id)
+			.ok_or_else(|| tg::error!(%id, "missing absolute library dependency"))?;
+		let root = match input {
+			tg::Object::Symlink(link) => link.resolve().await?,
+			_ => tg::Artifact::try_from(input.clone())?,
+		};
+		let artifact = match root {
+			tg::Artifact::Directory(directory) => directory.get(path).await?,
+			_ if path.is_empty() => root,
+			_ => return Err(tg::error!(%id, "invalid absolute library path")),
+		};
+		let file = artifact
+			.try_unwrap_file()
+			.map_err(|_| tg::error!(%id, "expected a library file"))?;
+		files.push(file);
+	}
+	Ok(files)
+}
+
 /// Check in any files needed libraries and produce a directory with correct names, returning a [`DirectoryWithSubpath`].
 async fn create_library_directory_for_command_line_libraries<H: BuildHasher>(
 	library_candidate_paths: &[PathBuf],
@@ -947,19 +1005,31 @@ fn is_library_candidate(arg: &str) -> bool {
 
 /// Produce the library paths for the output wrapper according to the given configuration.
 async fn optimize_library_paths<H: BuildHasher + Default + Send + Sync>(
-	file: &tg::File,
+	absolute: &[tg::File],
 	mut library_paths: Vec<DirectoryWithSubpath>,
 	needed_libraries: &mut HashMap<String, Option<DirectoryWithSubpath>, H>,
 	strategy: LibraryPathStrategy,
 	max_depth: usize,
 	disallow_missing: bool,
 ) -> tg::Result<Vec<DirectoryWithSubpath>> {
-	if matches!(strategy, LibraryPathStrategy::None) || library_paths.is_empty() {
+	if matches!(strategy, LibraryPathStrategy::None) {
 		return Ok(library_paths);
 	}
 
 	// Find all the transitive needed libraries of the output file we can locate in the library path.
-	find_transitive_needed_libraries(file, &mut library_paths, needed_libraries, max_depth, 0)
+	if max_depth > 0 {
+		for file in absolute {
+			find_transitive_needed_libraries(
+				Some(file),
+				&mut library_paths,
+				needed_libraries,
+				max_depth,
+				1,
+			)
+			.await?;
+		}
+	}
+	find_transitive_needed_libraries(None, &mut library_paths, needed_libraries, max_depth, 0)
 		.await?;
 	tracing::debug!(?needed_libraries, "post-find");
 
@@ -1076,6 +1146,10 @@ async fn verify_missing_libraries<H: BuildHasher + Default>(
 	library_paths: &[DirectoryWithSubpath],
 ) -> tg::Result<()> {
 	let basename = |library_name: &str| -> tg::Result<String> {
+		// A matching filename in a search directory cannot satisfy an absolute path.
+		if Path::new(library_name).is_absolute() {
+			return Ok(library_name.to_owned());
+		}
 		let res = std::path::Path::new(&library_name)
 			.file_stem()
 			.and_then(|s| s.to_str())
@@ -1143,53 +1217,64 @@ async fn resolve_directories(
 
 /// Recursively find all needed libraries for an executable.
 async fn find_transitive_needed_libraries<H: BuildHasher + Default + Send + Sync>(
-	file: &tg::File,
+	file: Option<&tg::File>,
 	library_paths: &mut Vec<DirectoryWithSubpath>,
 	all_needed_libraries: &mut HashMap<String, Option<DirectoryWithSubpath>, H>,
 	max_depth: usize,
 	depth: usize,
 ) -> tg::Result<()> {
-	// Check for transitive dependencies if we've recurred beyond the initial file.
-	if depth > 0 {
+	if let Some(file) = file {
 		let id = file.id();
 		tracing::debug!(?id, "analyzing transitive dependency");
-		match analyze_executable(&file.bytes().await?) {
-			Ok(AnalyzeOutputFileOutput {
-				needed_libraries, ..
-			}) => {
-				tracing::debug!(?id, ?needed_libraries, "found additional needed libraries");
-				for library in &needed_libraries {
-					if cfg!(target_os = "macos") && library == "libSystem.B.dylib" {
-						continue;
-					}
-					all_needed_libraries.entry(library.clone()).or_insert(None);
+		let absolute = match analyze_executable(&file.bytes().await?) {
+			Ok(mut output) => {
+				if cfg!(target_os = "macos") {
+					output
+						.needed_libraries
+						.retain(|name| name != "libSystem.B.dylib");
 				}
+				collect_libraries(output.needed_libraries, all_needed_libraries)?
 			},
 			Err(e) => {
 				tracing::debug!(?e, ?id, "failed to analyze file as an object!");
+				Vec::new()
 			},
+		};
+
+		if depth == max_depth || (absolute.is_empty() && found_all_libraries(all_needed_libraries))
+		{
+			return Ok(());
 		}
-	}
 
-	// Check if we're done after analyzing the current file.
-	if found_all_libraries(all_needed_libraries) || depth == max_depth {
-		return Ok(());
-	}
-
-	// Search a needed library's recorded directories after the explicit library paths.
-	if depth > 0 {
-		let dependencies = file.dependencies().await?;
+		// Only search recorded library directories, never the roots of absolute paths.
+		let mut dependencies = file.dependencies().await?;
+		let files = absolute_libraries(&absolute, &dependencies).await?;
+		for (id, _) in absolute {
+			dependencies.remove(&tg::Reference::with_object(id));
+		}
 		for dependency in dependencies.values().flatten() {
 			let Some(tg::Object::Directory(directory)) = &dependency.0.node else {
 				continue;
 			};
-			let path = DirectoryWithSubpath {
+			library_paths.push(DirectoryWithSubpath {
 				directory: directory.clone(),
 				subpath: None,
-			};
-			library_paths.push(path);
+			});
 		}
 		deduplicate_library_paths(library_paths);
+		for file in &files {
+			Box::pin(find_transitive_needed_libraries(
+				Some(file),
+				library_paths,
+				all_needed_libraries,
+				max_depth,
+				depth + 1,
+			))
+			.await?;
+		}
+	}
+	if found_all_libraries(all_needed_libraries) || depth == max_depth {
+		return Ok(());
 	}
 
 	// Recursive discovery can append more library paths.
@@ -1230,7 +1315,7 @@ async fn find_transitive_needed_libraries<H: BuildHasher + Default + Send + Sync
 				.entry(library_name.clone())
 				.or_insert(None) = Some(dir_with_subpath.clone());
 			Box::pin(find_transitive_needed_libraries(
-				&found_library,
+				Some(&found_library),
 				library_paths,
 				all_needed_libraries,
 				max_depth,
@@ -1517,7 +1602,7 @@ mod tests {
 				let mut needed =
 					std::collections::HashMap::from([("/external/libexample.so".to_owned(), None)]);
 				let result = optimize_library_paths(
-					&file,
+					&[],
 					vec![DirectoryWithSubpath {
 						directory: directory.clone(),
 						subpath: None,
@@ -1566,6 +1651,13 @@ mod tests {
 		verify_missing_libraries(true, &needed, &paths)
 			.await
 			.unwrap();
+		needed.insert("/external/libleaf.so".to_owned(), None);
+		assert!(
+			verify_missing_libraries(true, &needed, &paths)
+				.await
+				.is_err()
+		);
+		needed.remove("/external/libleaf.so");
 		needed.insert("libmissing.so".to_owned(), None);
 		assert!(
 			verify_missing_libraries(true, &needed, &paths)

@@ -18,13 +18,21 @@ static ARTIFACT_REFERENCE_PATTERN: LazyLock<tg::Result<regex::Regex>> = LazyLock
 
 /// Return whether the path starts at an artifact recognized by the argument rewriter.
 pub fn is_artifact_path(path: &Path) -> tg::Result<bool> {
+	Ok(artifact_root(path)?.is_some())
+}
+
+/// Return the artifact prefix, leaving any nested path for the client to resolve.
+pub fn artifact_root(path: &Path) -> tg::Result<Option<&Path>> {
 	let Some(path) = path.to_str() else {
-		return Ok(false);
+		return Ok(None);
 	};
 	let pattern = ARTIFACT_REFERENCE_PATTERN.as_ref().map_err(Clone::clone)?;
-	Ok(pattern.find(path).is_some_and(|root| {
-		root.start() == 0 && (root.end() == path.len() || path[root.end()..].starts_with('/'))
-	}))
+	Ok(pattern
+		.find(path)
+		.filter(|root| {
+			root.start() == 0 && (root.end() == path.len() || path[root.end()..].starts_with('/'))
+		})
+		.map(|root| Path::new(root.as_str())))
 }
 
 /// Recover embedded Tangram references without interpreting the surrounding text.

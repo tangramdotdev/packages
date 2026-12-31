@@ -23,6 +23,7 @@ pub type LdLinuxInterpreter = data::LdLinuxInterpreter<tg::Template>;
 pub type LdMuslInterpreter = data::LdMuslInterpreter<tg::Template>;
 pub type DyLdInterpreter = data::DyLdInterpreter<tg::Template>;
 pub type Executable = data::Executable<tg::Template>;
+pub type Dependencies = BTreeMap<tg::Reference, Option<tg::file::Dependency>>;
 
 impl Manifest {
 	/// Read a manifest from the end of the given `[tg::File]`.
@@ -76,7 +77,7 @@ impl Manifest {
 	}
 
 	#[allow(clippy::too_many_lines)]
-	pub async fn embed(&self, file: &tg::File) -> tg::Result<tg::File> {
+	pub async fn embed(&self, file: &tg::File, extra: Dependencies) -> tg::Result<tg::File> {
 		#[cfg(feature = "tracing")]
 		tracing::debug!(?self, "Embedding manifest");
 
@@ -153,21 +154,12 @@ impl Manifest {
 			.await
 			.map_err(|error| tg::error!(!error, "failed to create blob"))?;
 
-		// Obtain the dependencies from the manifest to add to the file.
-		// NOTE: We know the wrapper file has no dependencies, so there is no need to merge.
-		let dependencies = self.dependencies();
-		let dependencies = if dependencies.is_empty() {
-			None
-		} else {
-			Some(dependencies)
-		};
-
-		// Create a file with the new blob and references.
-		let mut output_file = tg::File::builder().contents(blob).executable(true);
-		if let Some(dependencies) = dependencies {
-			output_file = output_file.dependencies(dependencies);
-		}
-		let output_file = output_file
+		let mut dependencies = self.dependencies();
+		dependencies.extend(extra);
+		let output_file = tg::File::builder()
+			.contents(blob)
+			.executable(true)
+			.dependencies(dependencies)
 			.build()
 			.map_err(|error| tg::error!(!error, "failed to build wrapper file"))?;
 
@@ -224,7 +216,7 @@ impl Manifest {
 	}
 
 	/// Create a new wrapper from a manifest. Will locate the wrapper file from the `TANGRAM_WRAPPER_EXE_PATH` environment variable.
-	pub async fn write(&self) -> tg::Result<tg::File> {
+	pub async fn write(&self, extra: Dependencies) -> tg::Result<tg::File> {
 		tracing::debug!(?self, "Writing manifest");
 
 		// Get the path of the wrapper file.
@@ -288,22 +280,16 @@ impl Manifest {
 			.try_unwrap_file()
 			.map_err(|_| tg::error!("expected a file"))?;
 
-		// Obtain the dependencies from the manifest to add to the file.
-		// NOTE: We know the wrapper file has no dependencies, so there is no need to merge.
-		let dependencies = self.dependencies();
-
-		// Create a file with the new blob and references.
+		let mut dependencies = self.dependencies();
+		dependencies.extend(extra);
 		let contents = wrapped
 			.contents()
 			.await
 			.map_err(|error| tg::error!(!error, "failed to get the file contents"))?;
-		let mut builder = tg::File::builder().contents(contents).executable(true);
-		if !dependencies.is_empty() {
-			builder = builder.dependencies(dependencies);
-		}
-
-		// Create the file.
-		let output_file = builder
+		let output_file = tg::File::builder()
+			.contents(contents)
+			.executable(true)
+			.dependencies(dependencies)
 			.build()
 			.map_err(|error| tg::error!(!error, "failed to build wrapper file"))?;
 		tracing::trace!(file = %output_file.id(), "created wrapper file");
@@ -314,7 +300,7 @@ impl Manifest {
 
 	/// Collect dependency handles from every manifest field.
 	#[must_use]
-	pub fn dependencies(&self) -> BTreeMap<tg::Reference, Option<tg::file::Dependency>> {
+	pub fn dependencies(&self) -> Dependencies {
 		let mut objects = Vec::new();
 		self.for_each_template(|template| objects.extend(template.objects()));
 		if let Some(env) = &self.env {
