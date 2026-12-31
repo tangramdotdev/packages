@@ -25,20 +25,27 @@ export async function source() {
 		.then(std.directory.unwrap);
 }
 
-export type Arg = std.autotools.Arg;
+export type Arg = std.autotools.Arg & {
+	regex?: boolean;
+};
 
-export function self(...args: tg.Args<Arg>) {
+export async function self(...args: tg.Args<Arg>) {
+	const { regex = true, ...arg }: std.autotools.ResolvedArg & Arg =
+		await std.autotools.arg({ source: source() }, ...args);
+
 	return std.autotools.build(
 		{
-			source: source(),
 			env: { CFLAGS: tg.Mutation.suffix("-std=gnu17", " ") },
 			phases: {
 				configure: {
-					args: ["--without-oniguruma", "--disable-maintainer-mode"],
+					args: [
+						regex ? "--with-oniguruma=builtin" : "--without-oniguruma",
+						"--disable-maintainer-mode",
+					],
 				},
 			},
 		},
-		...args,
+		arg,
 	);
 }
 
@@ -51,7 +58,19 @@ export async function runtime(...args: tg.Args<Arg>) {
 	return directory;
 }
 
-export async function test() {
-	const spec = std.assert.defaultSpec(metadata);
-	return await std.assert.pkg(self, spec);
+export function test() {
+	const regex = {
+		name: "jq",
+		testArgs: ["-n", `'"jq" | try test("^j") catch false'`],
+	};
+	return std.assert.pkg(
+		self,
+		{
+			binaries: [
+				std.assert.displaysVersion("jq", metadata.version),
+				{ ...regex, snapshot: "true" },
+			],
+		},
+		[{ regex: false }, { binaries: [{ ...regex, snapshot: "false" }] }],
+	);
 }
