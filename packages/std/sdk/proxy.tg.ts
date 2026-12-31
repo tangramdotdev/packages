@@ -379,11 +379,8 @@ async function ldProxy(arg: LdProxyArg) {
 	// Find the gconv modules in a glibc library directory.
 	const gconv = await arg.interpreterLibraryPath?.tryGet("gconv");
 
-	// Define environment for the linker proxy.
-	const env = {
-		TANGRAM_LINKER_COMMAND_PATH: tg.Mutation.setIfUnset<
-			tg.File | tg.Symlink | tg.Template
-		>(arg.linker),
+	// These paths are used to construct the output of a link.
+	const runtime = {
 		...(gconv instanceof tg.Directory
 			? { TANGRAM_LINKER_GCONV_PATH: tg.Mutation.setIfUnset(gconv) }
 			: {}),
@@ -404,6 +401,12 @@ async function ldProxy(arg: LdProxyArg) {
 		TANGRAM_LINKER_INTERPRETER_PATH: tg.Mutation.setIfUnset<tg.File | "none">(
 			arg.interpreter ?? "none",
 		),
+	};
+	const env = {
+		...runtime,
+		TANGRAM_LINKER_COMMAND_PATH: tg.Mutation.setIfUnset<
+			tg.File | tg.Symlink | tg.Template
+		>(arg.linker),
 		// Pass artifacts, not IDs, so that they are recorded as dependencies.
 		TANGRAM_CODESIGN_PATH: codesign
 			? tg.Mutation.set(codesign)
@@ -417,14 +420,27 @@ async function ldProxy(arg: LdProxyArg) {
 		),
 	};
 
-	// Create the linker proxy.
-	const p = await std.wrap(buildLinkerProxy, {
+	// The wrapper renders paths before tgld starts. Keep the actual runtime
+	// inputs on the native executable so it can select them even on the host.
+	// Bootstrap toolchains expose the original library directory by symlink.
+	const lib = (await buildToolchain.entries).lib;
+	const libraryRoot =
+		lib instanceof tg.Symlink ? await lib.artifact : undefined;
+	const inputs = tg.Value.objects(await tg.resolve(runtime));
+	inputs.push(libraryRoot ?? buildToolchain);
+	const dependencies = Object.fromEntries(
+		inputs.map((object) => [object.id, object]),
+	);
+	const executable = tg.file(buildLinkerProxy, {
+		dependencies,
+		executable: true,
+	});
+	return await std.wrap(executable, {
 		buildToolchain,
 		env,
 		build,
 		host: build,
 	});
-	return p;
 }
 
 async function interpreterArgsTemplate(args: Array<tg.Template.Arg>) {
@@ -631,6 +647,51 @@ export async function testLdProxyDependencies() {
 		missing.length === 0,
 		`the linker proxy env references artifacts that are not recorded as dependencies: ${missing.join(", ")}`,
 	);
+	return true;
+}
+
+/** A path in an interpreter argument must select a real input of this link. */
+export async function testLinkerPathInputs() {
+	if (std.triple.os(std.triple.host()) !== "linux") return;
+	const sdk = await bootstrap.sdk();
+	const input = await tg.directory({ value: tg.file("linker path input") });
+	await input.store();
+	const source = await tg.file`int main(void) { return 0; }`;
+	const output = await std
+		.build(std.shBootstrap`cc -xc ${source} -o ${tg.output}`)
+		.env(sdk, { TANGRAM_LINKER_INTERPRETER_ARGS: tg`${input}/value` })
+		.then(tg.File.expect);
+	tg.assert(
+		(await output.dependencyObjects).some((object) => object.id === input.id),
+	);
+
+	// The same stored directory mentioned only in text must fail before checkout.
+	const error = await std
+		.build(std.shBootstrap`
+			if cc -xc ${source} -o program 2> ${tg.output}; then exit 1; fi
+			test ! -e program
+		`)
+		.env(sdk, {
+			TANGRAM_LINKER_INTERPRETER_ARGS: `/opt/tangram/store/${input.id}/value`,
+		})
+		.then(tg.File.expect);
+	tg.assert((await error.text).includes("linker path is not an input"));
+
+	// Follow a library symlink through its supplied parent directory.
+	const library = await makeShared({
+		sdk,
+		libName: "libvalue",
+		source: await tg.file`int value(void) { return 42; }`,
+	});
+	const parent = await tg.directory({ alias: tg.symlink(tg`${library}/lib`) });
+	const program = await std
+		.build(std.shBootstrap`
+			echo 'int value(void); int main(void) { return value() != 42; }' > main.c
+			cc main.c -L${parent}/alias -lvalue -o ${tg.output}
+		`)
+		.env(sdk)
+		.then(tg.File.expect);
+	await std.build(std.shBootstrap`${program} && touch ${tg.output}`);
 	return true;
 }
 

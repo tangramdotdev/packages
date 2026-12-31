@@ -29,11 +29,8 @@ fn collect(mut objects: Vec<tg::Object>) -> (Objects, BTreeSet<tg::object::Id>) 
 	(inline, needed)
 }
 
-async fn command_inputs(mut needed: BTreeSet<tg::object::Id>) -> tg::Result<Objects> {
-	let mut inputs = Objects::new();
-	if needed.is_empty() {
-		return Ok(inputs);
-	}
+/// Read the inputs of the enclosing Tangram command, if there is one.
+pub async fn current_command() -> tg::Result<Option<std::sync::Arc<tg::command::Object>>> {
 	let principal = tg::init()?
 		.whoami(tg::whoami::Arg {
 			location: Some(tg::Location::Local(tg::location::Local::default()).into()),
@@ -45,6 +42,18 @@ async fn command_inputs(mut needed: BTreeSet<tg::object::Id>) -> tg::Result<Obje
 			tg::Either::Left(data) => tg::command::Object::try_from_data(data)?.into(),
 			tg::Either::Right(command) => command.object().await?,
 		};
+		Ok(Some(command))
+	} else {
+		Ok(None)
+	}
+}
+
+async fn command_inputs(mut needed: BTreeSet<tg::object::Id>) -> tg::Result<Objects> {
+	let mut inputs = Objects::new();
+	if needed.is_empty() {
+		return Ok(inputs);
+	}
+	if let Some(command) = current_command().await? {
 		for object in command.children() {
 			if needed.remove(&object.id()) {
 				inputs.insert(object.id(), object);

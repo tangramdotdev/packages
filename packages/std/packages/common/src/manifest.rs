@@ -276,7 +276,7 @@ impl Manifest {
 		})
 		.await
 		.map_err(|error| tg::error!(!error, "failed to check in file"))?;
-		let wrapped = tg::Artifact::with_id(output.artifact)
+		let wrapped = crate::local_artifact(output)?
 			.try_unwrap_file()
 			.map_err(|_| tg::error!("expected a file"))?;
 

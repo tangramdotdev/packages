@@ -77,6 +77,14 @@ pub async fn checkout_artifact_to_path(
 	Ok(store_path)
 }
 
+/// Only a local checkin creates an artifact. A store path can just echo its ID.
+pub fn local_artifact(output: tg::checkin::Output) -> tg::Result<tg::Artifact> {
+	if !matches!(output.source, tg::checkin::Source::Path { .. }) {
+		return Err(tg::error!("expected a local checkin"));
+	}
+	Ok(tg::Artifact::with_id(output.artifact))
+}
+
 /// Check in a path and preserve the source of the artifact.
 pub async fn checkin_path(path: impl AsRef<Path>) -> tg::Result<tg::checkin::Output> {
 	tg::checkin(tg::checkin::Arg {
