@@ -24,22 +24,21 @@ pub(super) fn artifact_path(path: &Path) -> tg::Result<Option<(tg::artifact::Id,
 	Ok(Some((component.parse()?, path.strip_prefix(root).unwrap())))
 }
 
-type Artifacts = BTreeMap<tg::artifact::Id, tg::Artifact>;
-
 pub(super) struct Inputs {
-	sdk: Artifacts,
-	command: OnceCell<Artifacts>,
+	sdk: Vec<tg::Artifact>,
+	command: OnceCell<BTreeMap<tg::artifact::Id, tg::Artifact>>,
 }
 
-pub(super) struct Checked {
+/// Keep the supplied directory for search paths and manifest templates.
+pub(super) struct ResolvedPath {
 	pub artifact: tg::Artifact,
 	directory: Option<(tg::Directory, PathBuf)>,
 }
 
 impl Inputs {
 	pub async fn load() -> tg::Result<Self> {
-		// The SDK puts its inputs on the running native executable. Only the OS
-		// supplies this path, never argv[0], the environment or a linker control.
+		// The SDK attaches its inputs to the running native executable. Use the
+		// OS-provided path here, never argv[0] or a linker option.
 		let executable =
 			std::env::current_exe().map_err(|error| tg::error!(!error, "failed to locate tgld"))?;
 		let referent = tg::Reference::with_path(executable).resolve().await?;
@@ -47,27 +46,22 @@ impl Inputs {
 		else {
 			return Err(tg::error!("expected a linker executable"));
 		};
-		let sdk = tg::Artifact::File(file)
-			.dependencies()
-			.await?
-			.into_iter()
-			.map(|artifact| (artifact.id(), artifact))
-			.collect();
 		Ok(Self {
-			sdk,
+			sdk: tg::Artifact::File(file).dependencies().await?,
 			command: OnceCell::new(),
 		})
 	}
 
 	async fn get(&self, id: &tg::artifact::Id) -> tg::Result<Option<tg::Artifact>> {
-		if let Some(root) = self.sdk.get(id) {
+		if let Some(root) = self.sdk.iter().find(|root| root.id() == *id) {
 			return Ok(Some(root.clone()));
 		}
+		// Most links need only the SDK. Load the command at most once for other paths.
 		let command = self
 			.command
 			.get_or_try_init(|| async {
 				let Some(command) = common::linker::current_command().await? else {
-					return Ok::<_, tg::Error>(Artifacts::new());
+					return Ok::<_, tg::Error>(BTreeMap::new());
 				};
 				Ok(command
 					.children()
@@ -80,77 +74,50 @@ impl Inputs {
 		Ok(command.get(id).cloned())
 	}
 
-	async fn resolve(&self, output: tg::checkin::Output, original: &Path) -> tg::Result<Checked> {
-		// Only a new local checkin can supply an artifact directly.
-		let tg::checkin::Source::Store { id, path } = output.source else {
-			return Ok(Checked {
-				artifact: tg::Artifact::with_id(output.artifact),
+	pub async fn checkin(&self, path: &Path) -> tg::Result<ResolvedPath> {
+		self.resolve(common::checkin_path(path).await?, path).await
+	}
+
+	pub async fn resolve(
+		&self,
+		mut output: tg::checkin::Output,
+		original: &Path,
+	) -> tg::Result<ResolvedPath> {
+		// Checkin preserves a final symlink. Compare the target with the file
+		// that Directory::get follows through the supplied directory.
+		let symlink = output.artifact.is_symlink();
+		if symlink {
+			let target = original
+				.canonicalize()
+				.map_err(|error| tg::error!(!error, "failed to resolve linker path"))?;
+			output = common::checkin_path(target).await?;
+		}
+		let tg::checkin::Source::Store { id, path } = &output.source else {
+			return Ok(ResolvedPath {
+				artifact: common::local_artifact(output)?,
 				directory: None,
 			});
 		};
 
-		let (root, path) = if let Some(root) = self.get(&id).await? {
-			(root, path)
+		let mut checked = if let Some(root) = self.get(id).await? {
+			ResolvedPath::get(root, path.as_deref().unwrap_or(Path::new(""))).await?
 		} else if let Some((parent, suffix)) = artifact_path(original)?
 			&& let Some(root) = self.get(&parent).await?
 		{
-			// Canonicalizing a symlink can cross into another store entry. Follow
-			// the original path from the supplied parent and verify the result.
-			let root = match root {
-				tg::Artifact::Symlink(link) => link.resolve().await?,
-				_ => root,
-			};
-			(root, (!suffix.is_empty()).then(|| suffix.to_owned()))
+			// Canonicalization can cross into another store entry.
+			ResolvedPath::get(root, suffix).await?
 		} else {
 			return Err(tg::error!(%id, "linker path is not an input"));
-		};
-		let checked = if let Some(path) = path {
-			let directory = root
-				.try_unwrap_directory()
-				.map_err(|_| tg::error!("expected an input directory"))?;
-			Checked {
-				artifact: directory.get(&path).await?,
-				directory: Some((directory, path)),
-			}
-		} else {
-			Checked {
-				artifact: root,
-				directory: None,
-			}
 		};
 		if checked.artifact.id() != output.artifact {
 			return Err(tg::error!(
 				"linker input disagrees with the checked-in path"
 			));
 		}
-		Ok(checked)
-	}
-
-	pub async fn checkin(&self, path: &Path) -> tg::Result<Checked> {
-		let output = common::checkin_path(path).await?;
-		self.follow(output, path).await
-	}
-
-	// A parallel link can remove a library before checkin. Once checked in,
-	// a missing input must fail the link.
-	pub async fn try_library(&self, path: &Path) -> tg::Result<Option<Checked>> {
-		let Ok(output) = common::checkin_path(path).await else {
-			return Ok(None);
-		};
-		self.follow(output, path).await.map(Some)
-	}
-
-	async fn follow(&self, output: tg::checkin::Output, path: &Path) -> tg::Result<Checked> {
-		if !output.artifact.is_symlink() {
-			return self.resolve(output, path).await;
-		}
-		let target = path
-			.canonicalize()
-			.map_err(|error| tg::error!(!error, "failed to resolve linker path"))?;
-		let output = common::checkin_path(target).await?;
-		let mut checked = self.resolve(output, path).await?;
 		// A symlink in a live directory does not make its siblings immutable.
-		checked.directory = None;
+		if symlink {
+			checked.directory = None;
+		}
 		Ok(checked)
 	}
 
@@ -165,7 +132,27 @@ impl Inputs {
 	}
 }
 
-impl Checked {
+impl ResolvedPath {
+	pub async fn get(root: tg::Artifact, path: &Path) -> tg::Result<Self> {
+		let root = match root {
+			tg::Artifact::Symlink(link) => link.resolve().await?,
+			_ => root,
+		};
+		if path.is_empty() {
+			return Ok(Self {
+				artifact: root,
+				directory: None,
+			});
+		}
+		let directory = root
+			.try_unwrap_directory()
+			.map_err(|_| tg::error!("expected an input directory"))?;
+		Ok(Self {
+			artifact: directory.get(path).await?,
+			directory: Some((directory, path.to_owned())),
+		})
+	}
+
 	pub fn library_directory(&self) -> Option<DirectoryWithSubpath> {
 		let (directory, path) = self.directory.as_ref()?;
 		let subpath = path
@@ -192,8 +179,8 @@ mod tests {
 		let directory = tg::Directory::with_entries([("lib".into(), lib.into())].into());
 		let root = tg::Artifact::Directory(directory.clone());
 		let inputs = Inputs {
-			sdk: Artifacts::new(),
-			command: OnceCell::new_with(Some([(root.id(), root.clone())].into())),
+			sdk: vec![root.clone()],
+			command: OnceCell::new(),
 		};
 		let path = Path::new("lib/libexample.so");
 		let mut output = tg::checkin::Output {

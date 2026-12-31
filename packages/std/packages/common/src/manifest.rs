@@ -265,7 +265,7 @@ impl Manifest {
 		}
 
 		// Check the temp in.
-		let wrapped = crate::checkin_generated_file(tg::checkin::Arg {
+		let output = tg::checkin(tg::checkin::Arg {
 			options: tg::checkin::Options {
 				root: true,
 				watch: Some(false),
@@ -276,6 +276,9 @@ impl Manifest {
 		})
 		.await
 		.map_err(|error| tg::error!(!error, "failed to check in file"))?;
+		let wrapped = crate::local_artifact(output)?
+			.try_unwrap_file()
+			.map_err(|_| tg::error!("expected a file"))?;
 
 		let mut dependencies = self.dependencies();
 		dependencies.extend(extra);

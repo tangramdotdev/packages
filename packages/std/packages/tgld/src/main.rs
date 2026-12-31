@@ -176,10 +176,11 @@ fn read_options_with_args(
 		let Some(arg) = arg.to_str() else {
 			continue;
 		};
+		// Keep the original path so a library alias can be resolved through its input.
+		if is_library_candidate(arg) && Path::new(arg).is_file() {
+			additional_library_candidate_paths.push(arg.into());
+		}
 		if ended {
-			if is_library_candidate(arg) && Path::new(arg).is_file() {
-				additional_library_candidate_paths.push(arg.into());
-			}
 			continue;
 		}
 
@@ -232,11 +233,6 @@ fn read_options_with_args(
 						.extend(path.split(':').filter(|p| !p.is_empty()).map(String::from));
 				}
 			}
-		}
-
-		// Add any dynamic libraries passed directly to the linker.
-		if is_library_candidate(arg) && Path::new(arg).is_file() {
-			additional_library_candidate_paths.push(arg.into());
 		}
 	}
 
@@ -353,7 +349,7 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 			.map_err(|error| tg::error!(source = error, "failed to read file metadata"))?;
 
 		tracing::debug!(?output_path, "about to check in output file");
-		let output_file = common::checkin_generated_file(tg::checkin::Arg {
+		let output = tg::checkin(tg::checkin::Arg {
 			options: tg::checkin::Options {
 				destructive: false,
 				deterministic: true,
@@ -369,6 +365,9 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 			updates: vec![],
 		})
 		.await?;
+		let output_file = common::local_artifact(output)?
+			.try_unwrap_file()
+			.map_err(|error| tg::error!(source = error, "expected a file"))?;
 
 		(output_file, original_metadata)
 	};
@@ -630,9 +629,11 @@ async fn checkin_library_path(
 		else {
 			continue;
 		};
-		let Some(checked) = inputs.try_library(&path).await? else {
+		// A parallel link can remove a candidate before checkin.
+		let Ok(output) = common::checkin_path(&path).await else {
 			continue;
 		};
+		let checked = inputs.resolve(output, &path).await?;
 		// The input directory already contains the library and its aliases.
 		if let Some(directory) = checked.library_directory() {
 			return Ok(Some(directory));
@@ -903,16 +904,9 @@ async fn absolute_libraries(
 			.and_then(|dependency| dependency.0.node.as_ref())
 			.filter(|object| object.id() == *id)
 			.ok_or_else(|| tg::error!(%id, "missing absolute library dependency"))?;
-		let root = match input {
-			tg::Object::Symlink(link) => link.resolve().await?,
-			_ => tg::Artifact::try_from(input.clone())?,
-		};
-		let artifact = match root {
-			tg::Artifact::Directory(directory) => directory.get(path).await?,
-			_ if path.is_empty() => root,
-			_ => return Err(tg::error!(%id, "invalid absolute library path")),
-		};
-		let file = artifact
+		let file = inputs::ResolvedPath::get(input.clone().try_into()?, path)
+			.await?
+			.artifact
 			.try_unwrap_file()
 			.map_err(|_| tg::error!(%id, "expected a library file"))?;
 		files.push(file);

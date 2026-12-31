@@ -77,15 +77,12 @@ pub async fn checkout_artifact_to_path(
 	Ok(store_path)
 }
 
-/// A generated file must be a new local checkin. Store paths can just echo an ID.
-pub async fn checkin_generated_file(arg: tg::checkin::Arg) -> tg::Result<tg::File> {
-	let output = tg::checkin(arg).await?;
+/// Only a local checkin creates an artifact. A store path can just echo its ID.
+pub fn local_artifact(output: tg::checkin::Output) -> tg::Result<tg::Artifact> {
 	if !matches!(output.source, tg::checkin::Source::Path { .. }) {
-		return Err(tg::error!("expected a locally generated file"));
+		return Err(tg::error!("expected a local checkin"));
 	}
-	tg::Artifact::with_id(output.artifact)
-		.try_unwrap_file()
-		.map_err(|_| tg::error!("expected a file"))
+	Ok(tg::Artifact::with_id(output.artifact))
 }
 
 /// Check in a path and preserve the source of the artifact.
