@@ -2,7 +2,7 @@ use {
 	crate::{checkout, driver, outer, source},
 	futures::future,
 	std::{
-		collections::{BTreeMap, BTreeSet},
+		collections::BTreeSet,
 		fs::{self, File},
 		os::unix::process::CommandExt as _,
 		path::{Path, PathBuf},
@@ -307,10 +307,6 @@ async fn add_test_env(env: &mut tg::value::Map, path: &Path) -> tg::Result<()> {
 		outer::rewrite_directory(env, &directory.to_string_lossy(), &template);
 	}
 
-	// Include the artifacts whose paths rustc compiled into the test, such as an `OUT_DIR`.
-	let references = references(path).await?;
-	env.insert("TGRUSTC_RUNNER_REFERENCES".to_owned(), references.into());
-
 	// Include the shared libraries that Cargo lets the test load by name.
 	if let Ok(value) = std::env::var("LD_LIBRARY_PATH") {
 		let value = library_path(&value).await?;
@@ -344,34 +340,6 @@ fn output_directory(value: &str) -> Option<PathBuf> {
 	})?;
 
 	Some(directory.to_owned())
-}
-
-// Get the artifacts whose paths an executable contains, ignoring a path that does not exist.
-async fn references(path: &Path) -> tg::Result<tg::Template> {
-	let bytes = tokio::fs::read(path)
-		.await
-		.map_err(|error| tg::error!(!error, "failed to read the test executable"))?;
-	let text = String::from_utf8_lossy(&bytes);
-	let mut templates = BTreeMap::new();
-	proxy::template_from_string(&text, async |path| {
-		if !templates.contains_key(path) {
-			let exists = tokio::fs::try_exists(path).await.unwrap_or(false);
-			let template = if exists {
-				outer::template_from_path(path).await?
-			} else {
-				tg::Template::default()
-			};
-			templates.insert(path.to_owned(), template);
-		}
-		Ok(tg::Template::default())
-	})
-	.await?;
-	let components = templates
-		.into_values()
-		.flat_map(|template| template.components);
-	let template = tg::Template::with_components(components);
-
-	Ok(template)
 }
 
 // Replace each of Cargo's directories in a library search path with an artifact that holds the directory's shared libraries.
@@ -530,9 +498,7 @@ fn run_test(mut command: Command, output: &Path) -> tg::Result<()> {
 			.and_then(|()| std::os::unix::fs::symlink(executable, &path))
 			.map_err(|error| tg::error!(!error, "failed to link the test executable"))?;
 	}
-	command
-		.env_remove("TGRUSTC_RUNNER_REFERENCES")
-		.env_remove("TGRUSTC_RUNNER_TMPDIR");
+	command.env_remove("TGRUSTC_RUNNER_TMPDIR");
 
 	// Save both streams in the output artifact and let the test determine the process's exit status.
 	let log = output.join("log");
