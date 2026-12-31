@@ -389,9 +389,17 @@ async fn host_linker_options_in_spawn_args() {
 	] {
 		let input = compiler_args(args);
 		for (host_cargo, expected) in [(true, expected), (false, args)] {
-			let spawn = build_spawn_args(&input, &source.artifact, &source, path, &[], host_cargo)
-				.await
-				.unwrap();
+			let spawn = build_spawn_args(
+				&input,
+				&source.artifact,
+				&source,
+				path,
+				&[],
+				host_cargo,
+				None,
+			)
+			.await
+			.unwrap();
 			let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
 			assert_eq!(actual, expected, "{args:?}");
 		}
@@ -431,9 +439,17 @@ async fn spawn_args_omit_the_incremental_directory() {
 		"--edition=2021",
 	];
 	for host_cargo in [false, true] {
-		let spawn = build_spawn_args(&input, &source.artifact, &source, path, &[], host_cargo)
-			.await
-			.unwrap();
+		let spawn = build_spawn_args(
+			&input,
+			&source.artifact,
+			&source,
+			path,
+			&[],
+			host_cargo,
+			None,
+		)
+		.await
+		.unwrap();
 		let actual = spawn[1..].iter().map(render).collect::<Vec<_>>();
 		assert_eq!(actual, expected, "host_cargo={host_cargo}");
 	}
@@ -479,9 +495,17 @@ async fn remap_path_prefixes_follow_the_checked_in_inputs() {
 		"--remap-path-prefix=relative=/relative",
 	]);
 	args.out_dir = Some("/target/debug/deps".to_owned());
-	let spawn = build_spawn_args(&args, &source.artifact, &source, path, &directories, false)
-		.await
-		.unwrap();
+	let spawn = build_spawn_args(
+		&args,
+		&source.artifact,
+		&source,
+		path,
+		&directories,
+		false,
+		None,
+	)
+	.await
+	.unwrap();
 	let tg::Value::Template(mapping) = &spawn[2] else {
 		panic!("expected a path mapping");
 	};
