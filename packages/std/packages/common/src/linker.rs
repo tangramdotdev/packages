@@ -87,21 +87,23 @@ pub async fn dependencies(
 		.collect())
 }
 
-/// Replace serialized references with the actual inputs before writing the wrapper.
-pub async fn bind(args: &mut [tg::Template], env: Option<&mut tg::Mutation>) -> tg::Result<()> {
+/// Bind the controls to real input handles. Keep the inline objects for the
+/// client's store batch in case the manifest deduplicates a repeated reference.
+pub async fn bind(
+	args: &mut [tg::Template],
+	env: Option<&mut tg::Mutation>,
+) -> tg::Result<Vec<tg::Value>> {
 	let objects = args
 		.iter()
 		.flat_map(tg::Template::objects)
 		.chain(env.as_deref().into_iter().flat_map(tg::Mutation::objects))
 		.collect();
 	let (inline, needed) = collect(objects);
-	let mut inputs = command_inputs(needed).await?;
-	for id in inline.keys() {
-		bind_object(id, &inline, &mut inputs)?;
-	}
+	let inputs = command_inputs(needed).await?;
 	let lookup = |id: &tg::object::Id| {
 		inputs
 			.get(id)
+			.or_else(|| inline.get(id))
 			.cloned()
 			.ok_or_else(|| tg::error!("missing linker wrapper reference"))
 	};
@@ -111,79 +113,5 @@ pub async fn bind(args: &mut [tg::Template], env: Option<&mut tg::Mutation>) -> 
 	if let Some(env) = env {
 		resolve::mutation(env, &lookup)?;
 	}
-	Ok(())
-}
-
-// A complete inline value already has every handle. For a mixed value,
-// replace references inside its entries too, without fetching parsed IDs.
-fn complete(object: &tg::Object) -> bool {
-	object
-		.state()
-		.object()
-		.is_some_and(|data| data.children().iter().all(complete))
-}
-
-fn bind_object(
-	id: &tg::object::Id,
-	inline: &Objects,
-	inputs: &mut Objects,
-) -> tg::Result<tg::Object> {
-	if let Some(object) = inputs.get(id) {
-		return Ok(object.clone());
-	}
-	let object = inline
-		.get(id)
-		.ok_or_else(|| tg::error!("missing linker wrapper reference"))?;
-	if complete(object) {
-		inputs.insert(id.clone(), object.clone());
-		return Ok(object.clone());
-	}
-	let mut bind = |object: tg::Object| bind_object(&object.id(), inline, inputs);
-	let mut data = object.state().object().unwrap();
-	let unsupported = || tg::error!("unsupported nested linker wrapper reference");
-	match &mut data {
-		tg::object::Object::Directory(directory) => {
-			let tg::directory::Object::Node(tg::graph::Directory::Leaf(leaf)) =
-				std::sync::Arc::make_mut(directory)
-			else {
-				return Err(unsupported());
-			};
-			for entry in leaf.entries.values_mut() {
-				let tg::graph::Edge::Object(artifact) = entry else {
-					return Err(unsupported());
-				};
-				*artifact = bind(artifact.clone().into())?.try_into()?;
-			}
-		},
-		tg::object::Object::Symlink(symlink) => {
-			let tg::symlink::Object::Node(tg::graph::Symlink {
-				artifact: Some(tg::graph::Edge::Object(artifact)),
-				..
-			}) = std::sync::Arc::make_mut(symlink)
-			else {
-				return Err(unsupported());
-			};
-			*artifact = bind(artifact.clone().into())?.try_into()?;
-		},
-		tg::object::Object::File(file) => {
-			let tg::file::Object::Node(file) = std::sync::Arc::make_mut(file) else {
-				return Err(unsupported());
-			};
-			file.contents = bind(file.contents.clone().into())?
-				.try_unwrap_blob()
-				.map_err(|_| unsupported())?;
-			for dependency in file.dependencies.values_mut().flatten() {
-				if let Some(edge) = &mut dependency.0.node {
-					let tg::graph::Edge::Object(object) = edge else {
-						return Err(unsupported());
-					};
-					*object = bind(object.clone())?;
-				}
-			}
-		},
-		_ => return Err(unsupported()),
-	}
-	let object = tg::Object::with_object(data);
-	inputs.insert(id.clone(), object.clone());
-	Ok(object)
+	Ok(inline.into_values().map(tg::Value::Object).collect())
 }

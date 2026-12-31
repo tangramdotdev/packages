@@ -986,6 +986,14 @@ export async function testLinkerControls() {
 				words[4] === "artifact contents",
 		);
 	}
+	// An inline directory branch can refer to a directory supplied by the command.
+	const nested = `tg.directory({"children":[{"directory":${directory.id},"count":1,"last":"value"}]})`;
+	const mixed = await build([], {
+		TANGRAM_LINKER_WRAPPER_ARGS: argsPayload.replace(directory.id, nested),
+		TANGRAM_LINKER_WRAPPER_ENV: envPayload.replace(directory.id, nested),
+	});
+	await std.assert.stdoutIncludes(mixed, "\0artifact contents");
+
 	// A stored directory mentioned only in the serialized text is unavailable.
 	for (const proxied of [false, true]) {
 		const error = await std

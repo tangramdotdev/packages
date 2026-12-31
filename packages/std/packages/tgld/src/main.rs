@@ -44,7 +44,7 @@ fn main_inner() -> tg::Result<()> {
 	// Resolve only the winning controls, before the native linker can leave an
 	// unwrapped executable behind on a missing input.
 	let controls = &mut options.controls;
-	if !controls.passthrough
+	let inline = if !controls.passthrough
 		&& (controls.wrapper_arg_value.is_some() || controls.wrapper_env_value.is_some())
 	{
 		runtime.block_on(common::linker::bind(
@@ -53,8 +53,10 @@ fn main_inner() -> tg::Result<()> {
 				.as_deref_mut()
 				.unwrap_or_default(),
 			controls.wrapper_env_value.as_mut(),
-		))?;
-	}
+		))?
+	} else {
+		Vec::new()
+	};
 
 	// Run the command.
 	let status = std::process::Command::new(&options.command_path)
@@ -81,7 +83,7 @@ fn main_inner() -> tg::Result<()> {
 	}
 
 	// Create the wrapper.
-	runtime.block_on(create_wrapper(&options))?;
+	runtime.block_on(create_wrapper(&options, inline))?;
 
 	Ok(())
 }
@@ -252,7 +254,7 @@ fn read_options_with_args(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn create_wrapper(options: &Options) -> tg::Result<()> {
+async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Result<()> {
 	// Analyze the output file.
 	let AnalyzeOutputFileOutput {
 		entrypoint,
@@ -451,7 +453,12 @@ async fn create_wrapper(options: &Options) -> tg::Result<()> {
 
 	if let Some(output_file) = output_file {
 		tracing::trace!(output_file = ?output_file.id(), "storing...");
-		output_file.store().await?;
+		if is_executable && !inline.is_empty() {
+			inline.push(output_file.clone().into());
+			tg::Value::Array(inline).store().await?;
+		} else {
+			output_file.store().await?;
+		}
 		tracing::trace!(output_file = ?output_file.id(), "stored");
 		tokio::fs::remove_file(&options.output_path)
 			.await

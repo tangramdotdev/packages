@@ -42,12 +42,10 @@ fn inline_artifact_contents_remain_available() {
 #[tokio::test]
 async fn repeated_artifacts_share_one_manifest_dependency() {
 	let id = tg::File::with_contents("payload").id();
-	let raw = format!(r#"[tg.template({id}),tg.template(tg.file("payload"),"/subpath")]"#);
+	let raw = format!(r#"[tg.template({id}),tg.template({id},"/subpath")]"#);
 	let mut args = args(&raw).unwrap();
-	let mut env = env(&format!(
-		r#"tg.mutation({{"kind":"set","value":{{"ARTIFACT":{id}}}}})"#
-	))
-	.unwrap();
+	let mut env =
+		env(r#"tg.mutation({"kind":"set","value":{"ARTIFACT":tg.file("payload")}})"#).unwrap();
 	crate::linker::bind(&mut args, Some(&mut env))
 		.await
 		.unwrap();
