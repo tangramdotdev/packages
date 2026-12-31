@@ -8,6 +8,22 @@ Each example stands alone, so you can copy one into your own `tangram.ts`. Run t
 tg run --build ./minimal -- hx --version
 ```
 
+## Try a writable home in a sandbox
+
+[The sandbox example](sandbox/tangram.ts) runs a command with a fresh, writable copy of [its files](sandbox/home/). Only the sandbox and its children get this temporary `HOME`. This lets `jq` read `~/.jq` at its usual path and lets `gh` edit its settings for the duration of the session.
+
+```sh
+tg run ./sandbox -- jq -n '21 | twice'   # Print 42.
+tg run ./sandbox -- bash -ec '
+  gh config get editor
+  gh config set editor vim
+  gh config get editor
+'
+tg run ./sandbox -- gh config get editor
+```
+
+The Bash session prints `hx` and then `vim`. The next sandbox starts at `hx` again. For a lasting change, edit `sandbox/home/.config/gh/config.yml` in the repository.
+
 ## Activate an environment
 
 Load the integration in your shell's startup file.
