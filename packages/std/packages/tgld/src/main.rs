@@ -11,6 +11,9 @@ use {
 };
 
 mod controls;
+mod inputs;
+
+use inputs::Inputs;
 
 type Hasher = fnv::FnvBuildHasher;
 
@@ -58,6 +61,13 @@ fn main_inner() -> tg::Result<()> {
 		Vec::new()
 	};
 
+	// On a wrapping failure, discard a newly created native output. An unwrapped
+	// executable left behind can look up to date to the next build.
+	let new_output = options
+		.output_path
+		.symlink_metadata()
+		.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+
 	// Run the command.
 	let status = std::process::Command::new(&options.command_path)
 		.args(&options.command_args)
@@ -83,9 +93,11 @@ fn main_inner() -> tg::Result<()> {
 	}
 
 	// Create the wrapper.
-	runtime.block_on(create_wrapper(&options, inline))?;
-
-	Ok(())
+	let result = runtime.block_on(create_wrapper(&options, inline));
+	if result.is_err() && new_output && options.output_path.is_file() {
+		let _ = std::fs::remove_file(&options.output_path);
+	}
+	result
 }
 
 // The options read from the environment and arguments.
@@ -165,10 +177,8 @@ fn read_options_with_args(
 			continue;
 		};
 		if ended {
-			if is_library_candidate(arg)
-				&& let Ok(path) = std::fs::canonicalize(arg)
-			{
-				additional_library_candidate_paths.push(path);
+			if is_library_candidate(arg) && Path::new(arg).is_file() {
+				additional_library_candidate_paths.push(arg.into());
 			}
 			continue;
 		}
@@ -225,11 +235,8 @@ fn read_options_with_args(
 		}
 
 		// Add any dynamic libraries passed directly to the linker.
-		if is_library_candidate(arg) {
-			// If the path can't be canonicalized, do nothing - it's not a valid library candidate.
-			if let Ok(canonical_path) = std::fs::canonicalize(arg) {
-				additional_library_candidate_paths.push(canonical_path);
-			}
+		if is_library_candidate(arg) && Path::new(arg).is_file() {
+			additional_library_candidate_paths.push(arg.into());
 		}
 	}
 
@@ -275,6 +282,8 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 		return Ok(());
 	}
 
+	let paths = Inputs::load().await?;
+
 	// The loader opens absolute DT_NEEDED entries directly, bypassing the search path.
 	let mut needed_libraries = HashMap::with_hasher(Hasher::default());
 	let absolute = collect_libraries(initial_needed_libraries, &mut needed_libraries)?;
@@ -299,6 +308,7 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 
 	// Create a library path for any additional candidate libraries that are found in NEEDED and are actual library files.
 	let command_line_library_path = create_library_directory_for_command_line_libraries(
+		&paths,
 		&options.additional_library_candidate_paths,
 		&needed_libraries,
 	)
@@ -313,7 +323,7 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 					.library_paths
 					.iter()
 					.unique()
-					.map(|path| checkin_library_path(path)),
+					.map(|path| checkin_library_path(&paths, path)),
 			)
 			.await?
 			.into_iter()
@@ -327,7 +337,7 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 		interpreter,
 		InterpreterRequirement::Default(InterpreterFlavor::Gnu)
 	) && let Some(path) = &options.interpreter_library_path
-		&& let Some(directory) = interpreter_glibc_directory(path, &library_paths).await?
+		&& let Some(directory) = interpreter_glibc_directory(&paths, path, &library_paths).await?
 	{
 		library_paths.insert(0, directory);
 	}
@@ -343,7 +353,7 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 			.map_err(|error| tg::error!(source = error, "failed to read file metadata"))?;
 
 		tracing::debug!(?output_path, "about to check in output file");
-		let output = tg::checkin(tg::checkin::Arg {
+		let output_file = common::checkin_generated_file(tg::checkin::Arg {
 			options: tg::checkin::Options {
 				destructive: false,
 				deterministic: true,
@@ -359,9 +369,6 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 			updates: vec![],
 		})
 		.await?;
-		let output_file = tg::Artifact::with_id(output.artifact)
-			.try_unwrap_file()
-			.map_err(|error| tg::error!(source = error, "expected a file"))?;
 
 		(output_file, original_metadata)
 	};
@@ -404,7 +411,7 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 		// Create the manifest.
 		let output_artifact = output_file.clone().into();
 		let mut manifest =
-			create_manifest(output_artifact, options, interpreter, library_paths).await?;
+			create_manifest(&paths, output_artifact, options, interpreter, library_paths).await?;
 
 		// If requested, embed the wrapper.
 		let new_wrapper = if options.controls.embed {
@@ -494,6 +501,7 @@ async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Re
 
 /// Collect the glibc libraries beside the interpreter when the library paths provide a different C library, because glibc's loader and libraries must come from the same build.
 async fn interpreter_glibc_directory(
+	paths: &Inputs,
 	interpreter_library_path: &str,
 	library_paths: &[DirectoryWithSubpath],
 ) -> tg::Result<Option<DirectoryWithSubpath>> {
@@ -510,7 +518,8 @@ async fn interpreter_glibc_directory(
 	};
 
 	// Compare it with the C library beside the interpreter.
-	let Some(interpreter_directory) = checkin_library_path(interpreter_library_path).await? else {
+	let Some(interpreter_directory) = checkin_library_path(paths, interpreter_library_path).await?
+	else {
 		return Ok(None);
 	};
 	let Some(interpreter_libc) = try_get_library(&interpreter_directory, LIBC).await? else {
@@ -584,11 +593,13 @@ fn deduplicate_library_paths(library_paths: &mut Vec<DirectoryWithSubpath>) {
 }
 
 // Capture local libraries individually so unrelated build outputs are not included in the check-in.
-async fn checkin_library_path(path: &str) -> tg::Result<Option<DirectoryWithSubpath>> {
-	let path = match tokio::fs::canonicalize(path).await {
-		Ok(path) if path.is_dir() => path,
-		_ => return Ok(None),
-	};
+async fn checkin_library_path(
+	inputs: &Inputs,
+	path: &str,
+) -> tg::Result<Option<DirectoryWithSubpath>> {
+	if !Path::new(path).is_dir() {
+		return Ok(None);
+	}
 	let mut entries = tokio::fs::read_dir(path)
 		.await
 		.map_err(|error| tg::error!(!error, "failed to read the library directory"))?;
@@ -619,23 +630,15 @@ async fn checkin_library_path(path: &str) -> tg::Result<Option<DirectoryWithSubp
 		else {
 			continue;
 		};
-		let Ok(mut output) = common::checkin_path(&path).await else {
+		let Some(checked) = inputs.try_library(&path).await? else {
 			continue;
 		};
-		// A store file identifies its immutable containing directory without scanning the live directory. A directory is either entirely inside an artifact or entirely live, so returning here cannot discard a library captured by an earlier iteration.
-		if let Some(directory) = library_directory_from_source(&output.source)? {
+		// The input directory already contains the library and its aliases.
+		if let Some(directory) = checked.library_directory() {
 			return Ok(Some(directory));
 		}
-		if matches!(output.artifact, tg::artifact::Id::Symlink(_)) {
-			let Ok(target) = tokio::fs::canonicalize(&path).await else {
-				continue;
-			};
-			let Ok(target) = common::checkin_path(target).await else {
-				continue;
-			};
-			output = target;
-		}
-		let file = tg::Artifact::with_id(output.artifact)
+		let file = checked
+			.artifact
 			.try_unwrap_file()
 			.map_err(|_| tg::error!("expected a library file"))?;
 		let filename = path
@@ -663,25 +666,6 @@ async fn checkin_library_path(path: &str) -> tg::Result<Option<DirectoryWithSubp
 	}))
 }
 
-fn library_directory_from_source(
-	source: &tg::checkin::Source,
-) -> tg::Result<Option<DirectoryWithSubpath>> {
-	let tg::checkin::Source::Store {
-		id,
-		path: Some(path),
-	} = source
-	else {
-		return Ok(None);
-	};
-	let tg::artifact::Id::Directory(id) = id else {
-		return Err(tg::error!("expected a containing library directory"));
-	};
-	let directory = tg::Directory::with_id(id.clone());
-	let parent = path.parent().filter(|path| !path.is_empty());
-	let subpath = parent.map(std::path::Path::to_owned);
-	Ok(Some(DirectoryWithSubpath { directory, subpath }))
-}
-
 fn extract_filename(path: &(impl AsRef<str> + ToString + ?Sized)) -> String {
 	std::path::Path::new(path.as_ref()).file_name().map_or_else(
 		|| path.to_string(),
@@ -692,6 +676,7 @@ fn extract_filename(path: &(impl AsRef<str> + ToString + ?Sized)) -> String {
 /// Create a manifest.
 #[allow(clippy::too_many_lines)]
 async fn create_manifest(
+	paths: &Inputs,
 	ld_output: tg::Artifact,
 	options: &Options,
 	interpreter: InterpreterRequirement,
@@ -734,16 +719,14 @@ async fn create_manifest(
 
 		if let Some((path, interpreter_flavor)) = config {
 			let preloads = if let Some(path) = &options.injection_path {
-				Some(vec![common::template_from_path(path).await?])
+				Some(vec![paths.template(path).await?])
 			} else {
 				None
 			};
 			let args = if let Some(value) = &options.interpreter_args {
 				Some(
-					common::interpreter_args(value, async |path| {
-						common::template_from_path(path).await
-					})
-					.await?,
+					common::interpreter_args(value, async |path| paths.template(path).await)
+						.await?,
 				)
 			} else {
 				None
@@ -757,7 +740,7 @@ async fn create_manifest(
 					},
 				)),
 				InterpreterFlavor::Gnu => {
-					let path = common::template_from_path(&path).await?;
+					let path = paths.template(&path).await?;
 					Some(common::manifest::Interpreter::LdLinux(
 						common::manifest::LdLinuxInterpreter {
 							args,
@@ -768,7 +751,7 @@ async fn create_manifest(
 					))
 				},
 				InterpreterFlavor::Musl => {
-					let path = common::template_from_path(&path).await?;
+					let path = paths.template(&path).await?;
 					Some(common::manifest::Interpreter::LdMusl(
 						common::manifest::LdMuslInterpreter {
 							args,
@@ -792,7 +775,7 @@ async fn create_manifest(
 	let env = options.controls.wrapper_env_value.clone();
 	let env = match (&interpreter, &options.gconv_path) {
 		(Some(common::manifest::Interpreter::LdLinux(_)), Some(path)) => {
-			let gconv = common::template_from_path(path).await?;
+			let gconv = paths.template(path).await?;
 			Some(env_with_gconv_path(env, gconv))
 		},
 		_ => env,
@@ -898,15 +881,7 @@ fn collect_libraries<H: BuildHasher>(
 	let mut absolute = Vec::new();
 	for name in names {
 		let path = Path::new(&name);
-		if path.is_absolute()
-			&& let Some(root) = proxy::artifact_root(path)?
-		{
-			let component = root
-				.file_name()
-				.and_then(|name| name.to_str())
-				.ok_or_else(|| tg::error!(%name, "invalid library root"))?;
-			let id = component.parse::<tg::artifact::Id>()?;
-			let subpath = path.strip_prefix(root).unwrap();
+		if let Some((id, subpath)) = inputs::artifact_path(path)? {
 			absolute.push((id.into(), subpath.to_owned()));
 		} else {
 			needed.entry(name).or_insert(None);
@@ -947,6 +922,7 @@ async fn absolute_libraries(
 
 /// Check in any files needed libraries and produce a directory with correct names, returning a [`DirectoryWithSubpath`].
 async fn create_library_directory_for_command_line_libraries<H: BuildHasher>(
+	inputs: &Inputs,
 	library_candidate_paths: &[PathBuf],
 	all_needed_libraries: &HashMap<String, Option<DirectoryWithSubpath>, H>,
 ) -> tg::Result<Option<DirectoryWithSubpath>> {
@@ -963,8 +939,10 @@ async fn create_library_directory_for_command_line_libraries<H: BuildHasher>(
 					"verifying command line library candidate"
 				);
 
-				let output = common::checkin_path(library_candidate_path).await?;
-				let library_candidate_file = tg::Artifact::with_id(output.artifact)
+				let library_candidate_file = inputs
+					.checkin(library_candidate_path)
+					.await?
+					.artifact
 					.try_unwrap_file()
 					.map_err(|_| tg::error!("expected a library file"))?;
 
@@ -1581,7 +1559,7 @@ mod tests {
 		super::{
 			AnalyzeOutputFileOutput, DirectoryWithSubpath, InterpreterRequirement,
 			LibraryPathStrategy, analyze_output_file, deduplicate_library_paths,
-			library_directory_from_source, optimize_library_paths, verify_missing_libraries,
+			optimize_library_paths, verify_missing_libraries,
 		},
 		tangram_client::prelude::*,
 	};
@@ -1666,38 +1644,12 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn library_checkins_preserve_the_containing_directory() {
-		let root = tg::directory::Id::new(b"containing directory");
-		let source = tg::checkin::Source::Path {
-			path: "/work/libexample.so".into(),
-		};
-		assert!(library_directory_from_source(&source).unwrap().is_none());
-		let source = tg::checkin::Source::Store {
-			id: tg::file::Id::new(b"library file").into(),
-			path: None,
-		};
-		assert!(library_directory_from_source(&source).unwrap().is_none());
-		for (path, expected) in [
-			("lib/libexample.so", Some("lib".into())),
-			("usr/lib/libexample.so", Some("usr/lib".into())),
-			("libexample.so", None),
-		] {
-			let source = tg::checkin::Source::Store {
-				id: root.clone().into(),
-				path: Some(path.into()),
-			};
-			let directory = library_directory_from_source(&source).unwrap().unwrap();
-			assert_eq!(directory.directory.id(), root);
-			assert_eq!(directory.subpath, expected);
-		}
-	}
-
-	#[test]
-	fn library_paths_keep_the_first_handle_and_search_order() {
+	#[tokio::test]
+	async fn library_paths_keep_the_first_handle_and_search_order() {
+		tg::init().unwrap();
 		let first = tg::Directory::with_entries(std::collections::BTreeMap::new());
-		let duplicate = tg::Directory::with_id(first.id());
-		let second = tg::Directory::with_id(tg::directory::Id::new(b"second"));
+		let duplicate = tg::Directory::with_entries(std::collections::BTreeMap::new());
+		let second = tg::Directory::with_entries([("lib".into(), first.clone().into())].into());
 
 		let mut paths = vec![
 			DirectoryWithSubpath {
@@ -1738,7 +1690,10 @@ mod tests {
 				(first.id(), None),
 			],
 		);
-		assert!(paths[0].directory.state().object().is_some());
+		assert!(std::sync::Arc::ptr_eq(
+			&paths[0].directory.object().await.unwrap(),
+			&first.object().await.unwrap()
+		));
 	}
 
 	#[test]
