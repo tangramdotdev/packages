@@ -418,9 +418,8 @@ export async function headerCanBeIncluded(arg: HeaderArg) {
 		}`;
 
 	// Compile the program, ensuring the env properly made the header discoverable.
-	const program = await $(
-		std.shBootstrap`${compiler(cxx)} "${source}" -o ${tg.output}`,
-	)
+	const program = await std
+		.build(std.shBootstrap`${compiler(cxx)} "${source}" -o ${tg.output}`)
 		.env(
 			std.sdk({ ...arg.sdk, host, target: host }),
 			arg.directory,
@@ -648,9 +647,10 @@ export async function assertDylib(arg: TestDylibArg) {
 	}
 
 	// Compile and link using the flags from pkg-config or fallback
-	const program = await $(
-		std.shBootstrap`${compiler(arg.cxx)} "${source}" ${compileFlags} ${rpathLink} -o ${tg.output}`,
-	)
+	const program = await std
+		.build(
+			std.shBootstrap`${compiler(arg.cxx)} "${source}" ${compileFlags} ${rpathLink} -o ${tg.output}`,
+		)
 		.env(compileEnv)
 		.host(std.triple.archAndOs(arg.host))
 		.then(tg.File.expect);
@@ -734,9 +734,10 @@ export async function assertStaticlib(arg: TestStaticlibArg) {
 		linkArgs = tg`-x none "${arg.directory}/lib/lib${arg.library}.a" ${flags.join(" ")}`;
 	}
 
-	const program = await $(
-		std.shBootstrap`${compiler(arg.cxx)} "${source}" ${linkArgs} ${rpathLink} -o ${tg.output}`,
-	)
+	const program = await std
+		.build(
+			std.shBootstrap`${compiler(arg.cxx)} "${source}" ${linkArgs} ${rpathLink} -o ${tg.output}`,
+		)
 		.env(compileEnv)
 		.host(std.triple.archAndOs(arg.host))
 		.then(tg.File.expect);
