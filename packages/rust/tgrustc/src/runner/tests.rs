@@ -114,3 +114,21 @@ fn the_temporary_directory_is_beside_the_profile_directory() {
 		);
 	}
 }
+
+#[test]
+fn only_declared_artifacts_can_be_used_in_cargo_directives() {
+	let id = tg::Directory::builder().build().id();
+	let store = Path::new("/custom/mount");
+	for key in [
+		"cargo:rustc-link-search=native",
+		"cargo::rustc-env=LIB",
+		"cargo:include",
+		"cargo::metadata=include",
+	] {
+		let text = format!("{key}=/custom/mount/{id}/lib");
+		assert!(super::validate_directives(&text, store, &super::BTreeSet::new()).is_err());
+		assert!(super::validate_directives(&text, store, &[id.clone().into()].into()).is_ok());
+	}
+	let text = format!("cargo::warning=/custom/mount/{id}\nlog /custom/mount/{id}");
+	super::validate_directives(&text, store, &super::BTreeSet::new()).unwrap();
+}

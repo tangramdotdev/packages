@@ -92,6 +92,14 @@ pub async fn run(kind: Kind) -> tg::Result<()> {
 	.await?;
 	let mut args = vec![tg::Value::Template(binary_template)];
 	args.extend(extra_args.map(tg::Value::from));
+	// A path in the script's stdout can refer to an input of this invocation.
+	let inputs = args
+		.iter()
+		.chain(env.values())
+		.flat_map(tg::Value::objects)
+		.filter_map(|object| tg::Artifact::try_from(object).ok())
+		.map(|artifact| artifact.id())
+		.collect::<BTreeSet<_>>();
 	let (name, event) = match kind {
 		Kind::BuildScript => (format!("build-script {crate_name}"), "runner_complete"),
 		Kind::Test => {
@@ -115,9 +123,28 @@ pub async fn run(kind: Kind) -> tg::Result<()> {
 	let output_dir =
 		outer::process_output_or_exit(outcome, &process_id, "the runner", false).await?;
 	if kind == Kind::Test {
-		return outer::forward_logs(&output_dir, &[], None).await;
+		return outer::forward_logs(&output_dir, Ok, None).await;
 	}
 
+	replay(
+		&output_dir,
+		&process_id,
+		&manifest_dir,
+		&source_dir,
+		&files,
+		&inputs,
+	)
+	.await
+}
+
+async fn replay(
+	output_dir: &tg::Directory,
+	process_id: &tg::process::Id,
+	manifest_dir: &str,
+	source_dir: &Path,
+	files: &[outer::InputPath],
+	inputs: &BTreeSet<tg::artifact::Id>,
+) -> tg::Result<()> {
 	let cargo_out_dir = std::env::var("OUT_DIR").map_err(|_| {
 		tg::error!("OUT_DIR is not set; cargo did not provide a build-script out dir")
 	})?;
@@ -131,21 +158,68 @@ pub async fn run(kind: Kind) -> tg::Result<()> {
 			)
 		})?;
 	let (producer_store, consumer_store) = future::try_join(
-		driver::store(&output_dir),
+		driver::store(output_dir),
 		checkout::entries(&build_dir, Path::new(&cargo_out_dir), true),
 	)
 	.await?;
 
 	// Forward the build script's logs with Cargo's paths in place of the placeholders, and the host's store in place of the sandbox's.
 	let substitutions = substitutions(
-		&manifest_dir,
+		manifest_dir,
 		&cargo_out_dir,
-		&source_dir,
+		source_dir,
 		&producer_store,
 		&consumer_store,
-		&files,
+		files,
 	);
-	outer::forward_logs(&output_dir, &substitutions, None).await
+	outer::forward_logs(
+		output_dir,
+		|bytes| {
+			let mut text = String::from_utf8_lossy(&bytes).into_owned();
+			for (from, to) in substitutions {
+				text = text.replace(&from, &to);
+			}
+			validate_directives(&text, &consumer_store, inputs)?;
+			Ok(text.into_bytes())
+		},
+		None,
+	)
+	.await
+}
+
+// Check before writing any directives to Cargo, including on a cache hit.
+// The driver's generated files are already mapped to Cargo's local OUT_DIR.
+fn validate_directives(
+	text: &str,
+	store: &Path,
+	inputs: &BTreeSet<tg::artifact::Id>,
+) -> tg::Result<()> {
+	let prefix = format!("{}/", store.display());
+	for line in text.lines() {
+		let Some(directive) = line.trim_start().strip_prefix("cargo:") else {
+			continue;
+		};
+		let directive = directive.strip_prefix(':').unwrap_or(directive);
+		if directive.starts_with("warning=") || directive.starts_with("error=") {
+			continue;
+		}
+		for prefix in [prefix.as_str(), "/store/", "/checkouts/"] {
+			for path in directive.split(prefix).skip(1) {
+				let root = path
+					.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+					.next()
+					.unwrap();
+				if let Ok(id) = root.parse::<tg::artifact::Id>()
+					&& !inputs.contains(&id)
+				{
+					return Err(
+						tg::error!(%id, "build script directive refers to an undeclared artifact"),
+					);
+				}
+			}
+		}
+	}
+	Ok(())
 }
 
 // Get the replacements for the paths in the build script's logs. Name each file of the Cargo source by its host path before the store, so that Cargo watches the caller's file.
