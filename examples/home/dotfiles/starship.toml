@@ -1,0 +1,5 @@
+add_newline = false
+format = '$env_var$character'
+
+[env_var.ENV_NAME]
+format = '$env_value '

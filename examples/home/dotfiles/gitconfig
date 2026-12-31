@@ -1,0 +1,6 @@
+[include]
+	path = ~/.config/git/config
+	path = ~/.gitconfig
+[alias]
+	st = status --short
+	lg = log --oneline
