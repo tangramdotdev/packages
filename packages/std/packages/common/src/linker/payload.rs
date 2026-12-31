@@ -81,7 +81,7 @@ fn validate_renderable(value: &mut tg::Value) -> Result<()> {
 		tg::Value::Object(object) => {
 			let artifact = tg::Artifact::try_from(object.clone())
 				.map_err(|_| "an artifact environment value")?;
-			*value = tg::Value::Template(common::template_from_artifact(artifact));
+			*value = tg::Value::Template(crate::template_from_artifact(artifact));
 		},
 		tg::Value::Template(template) => validate_template(template)?,
 		_ => return Err("a renderable scalar, artifact, or template environment value"),

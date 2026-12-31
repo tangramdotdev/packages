@@ -6,6 +6,8 @@ use std::{
 };
 use tangram_client::prelude::*;
 
+mod linker;
+
 // Data read from environment variables.
 #[derive(Debug)]
 struct Environment {
@@ -82,6 +84,10 @@ impl Environment {
 	}
 	async fn checkin(&mut self) -> tg::Result<()> {
 		for (name, value) in &mut self.env {
+			// These are serialized values, not paths. Their objects travel with the driver.
+			if matches!(name.as_str(), linker::ARGS | linker::ENV) {
+				continue;
+			}
 			let tg::Value::String(raw) = value else {
 				continue;
 			};
@@ -367,6 +373,8 @@ async fn linker_argument(
 
 #[allow(clippy::too_many_lines)]
 async fn run_proxy(mut environment: Environment, args: Args) -> tg::Result<()> {
+	let dependencies =
+		common::linker::dependencies(linker::objects(&args.cli, &environment.env)?).await?;
 	environment.checkin().await?;
 	let Args {
 		output,
@@ -386,12 +394,11 @@ async fn run_proxy(mut environment: Environment, args: Args) -> tg::Result<()> {
 
 	// Create the driver executable.
 	let contents = tg::Blob::with_reader(DRIVER_SH.as_bytes()).await?;
-	let executable = tg::File::with_object(tg::file::Object::Node(tg::file::object::Node {
-		contents,
-		executable: true,
-		dependencies: BTreeMap::new(),
-		module: None,
-	}));
+	let executable = tg::File::builder()
+		.contents(contents)
+		.executable(true)
+		.dependencies(dependencies)
+		.build()?;
 
 	// Create the remapping table.
 	let remappings = create_remapping_table(remap_targets).await?;

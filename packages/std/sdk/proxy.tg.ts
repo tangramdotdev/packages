@@ -932,30 +932,46 @@ export async function testLinkerControls() {
 			ARTIFACT: artifactArgument,
 		}),
 	);
+	const proxy = await workspace.ccProxy({});
+	const proxyEnv = {
+		TGCC_ENABLE: "1",
+		TGCC_COMPILER: await tg`${toolchain}/bin/cc`,
+	};
 	const build = async (
 		cli: string[],
 		environment: Record<string, string> = {},
+		proxied = false,
 	) => {
 		const flags = await interpreterArgsTemplate(
 			cli.flatMap((flag) => ["-Xlinker", flag]),
 		);
+		// Only the outer command receives the directory through its shell template.
 		return std
 			.build(std.shBootstrap`
 			test -f ${directory}/value
-			cc -xc ${source} -o ${tg.output} ${flags}
+			${proxied ? proxy : "cc"} -xc ${source} -o ${tg.output} ${flags}
 		`)
-			.env(toolchain, environment)
+			.env(toolchain, environment, proxied ? proxyEnv : {})
 			.then(tg.File.expect);
 	};
-	const cli = await build([
+	const cli = [
 		`--tg-linker-wrapper-args=${argsPayload}`,
 		`--tg-linker-wrapper-env=${envPayload}`,
-	]);
-	const environment = await build([], {
+	];
+	const environment = {
 		TANGRAM_LINKER_WRAPPER_ARGS: argsPayload,
 		TANGRAM_LINKER_WRAPPER_ENV: envPayload,
-	});
-	for (const executable of [cli, environment]) {
+	};
+	for (const executable of [
+		await build(cli),
+		await build([], environment),
+		await build(cli, {}, true),
+		await build([], environment, true),
+	]) {
+		tg.assert(
+			(await executable.dependencyObjects).filter((o) => o.id === directory.id)
+				.length === 1,
+		);
 		const output = await std
 			.build(std.shBootstrap`INHERITED=kept ${executable} > ${tg.output}`)
 			.then(tg.File.expect);
@@ -968,6 +984,29 @@ export async function testLinkerControls() {
 		tg.assert(
 			words[3]?.endsWith(`/${directory.id}/value`) &&
 				words[4] === "artifact contents",
+		);
+	}
+	// An inline directory branch can refer to a directory supplied by the command.
+	const nested = `tg.directory({"children":[{"directory":${directory.id},"count":1,"last":"value"}]})`;
+	const mixed = await build([], {
+		TANGRAM_LINKER_WRAPPER_ARGS: argsPayload.replace(directory.id, nested),
+		TANGRAM_LINKER_WRAPPER_ENV: envPayload.replace(directory.id, nested),
+	});
+	await std.assert.stdoutIncludes(mixed, "\0artifact contents");
+
+	// A stored directory mentioned only in the serialized text is unavailable.
+	for (const proxied of [false, true]) {
+		const error = await std
+			.build(std.shBootstrap`
+			if ${proxied ? proxy : "cc"} -xc ${source} -o out 2> ${tg.output}; then exit 1; fi
+			test ! -e out
+		`)
+			.env(toolchain, environment, proxied ? proxyEnv : {})
+			.then(tg.File.expect);
+		tg.assert(
+			(await error.text).includes(
+				"linker wrapper reference is not a command input",
+			),
 		);
 	}
 	for (const mutation of [

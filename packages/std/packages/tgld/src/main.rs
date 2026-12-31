@@ -11,7 +11,6 @@ use {
 };
 
 mod controls;
-mod payload;
 
 type Hasher = fnv::FnvBuildHasher;
 
@@ -35,12 +34,29 @@ fn main_inner() -> tg::Result<()> {
 		.unwrap();
 
 	// Read the options from the environment and arguments.
-	let options = read_options()?;
+	let mut options = read_options()?;
 	tracing::debug!(
 		passthrough = options.controls.passthrough,
 		embed = options.controls.embed,
 		"parsed the controls"
 	);
+
+	// Resolve only the winning controls, before the native linker can leave an
+	// unwrapped executable behind on a missing input.
+	let controls = &mut options.controls;
+	let inline = if !controls.passthrough
+		&& (controls.wrapper_arg_value.is_some() || controls.wrapper_env_value.is_some())
+	{
+		runtime.block_on(common::linker::bind(
+			controls
+				.wrapper_arg_value
+				.as_deref_mut()
+				.unwrap_or_default(),
+			controls.wrapper_env_value.as_mut(),
+		))?
+	} else {
+		Vec::new()
+	};
 
 	// Run the command.
 	let status = std::process::Command::new(&options.command_path)
@@ -67,7 +83,7 @@ fn main_inner() -> tg::Result<()> {
 	}
 
 	// Create the wrapper.
-	runtime.block_on(create_wrapper(&options))?;
+	runtime.block_on(create_wrapper(&options, inline))?;
 
 	Ok(())
 }
@@ -238,7 +254,7 @@ fn read_options_with_args(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn create_wrapper(options: &Options) -> tg::Result<()> {
+async fn create_wrapper(options: &Options, mut inline: Vec<tg::Value>) -> tg::Result<()> {
 	// Analyze the output file.
 	let AnalyzeOutputFileOutput {
 		entrypoint,
@@ -387,7 +403,6 @@ async fn create_wrapper(options: &Options) -> tg::Result<()> {
 		let output_artifact = output_file.clone().into();
 		let mut manifest =
 			create_manifest(output_artifact, options, interpreter, library_paths).await?;
-		tracing::trace!(?manifest);
 
 		// If requested, embed the wrapper.
 		let new_wrapper = if options.controls.embed {
@@ -438,7 +453,12 @@ async fn create_wrapper(options: &Options) -> tg::Result<()> {
 
 	if let Some(output_file) = output_file {
 		tracing::trace!(output_file = ?output_file.id(), "storing...");
-		output_file.store().await?;
+		if is_executable && !inline.is_empty() {
+			inline.push(output_file.clone().into());
+			tg::Value::Array(inline).store().await?;
+		} else {
+			output_file.store().await?;
+		}
 		tracing::trace!(output_file = ?output_file.id(), "stored");
 		tokio::fs::remove_file(&options.output_path)
 			.await

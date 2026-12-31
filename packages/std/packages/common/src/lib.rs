@@ -10,6 +10,7 @@ pub use manifest::Manifest;
 pub mod tracing;
 
 pub mod error;
+pub mod linker;
 
 pub mod rewrite;
 

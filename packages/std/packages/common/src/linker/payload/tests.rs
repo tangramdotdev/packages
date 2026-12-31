@@ -39,23 +39,30 @@ fn inline_artifact_contents_remain_available() {
 	}
 }
 
-#[test]
-fn repeated_artifacts_share_one_manifest_dependency() {
+#[tokio::test]
+async fn repeated_artifacts_share_one_manifest_dependency() {
 	let id = tg::File::with_contents("payload").id();
-	let raw = format!(r#"[tg.template(tg.file("payload"),"/subpath"),tg.template({id})]"#);
-	let args = args(&raw).unwrap();
-	let env = env(&format!(
-		r#"tg.mutation({{"kind":"set","value":{{"ARTIFACT":{id}}}}})"#
-	))
-	.unwrap();
-	let manifest = common::Manifest {
+	let raw = format!(r#"[tg.template({id}),tg.template({id},"/subpath")]"#);
+	let mut args = args(&raw).unwrap();
+	let mut env =
+		env(r#"tg.mutation({"kind":"set","value":{"ARTIFACT":tg.file("payload")}})"#).unwrap();
+	crate::linker::bind(&mut args, Some(&mut env))
+		.await
+		.unwrap();
+	assert!(
+		args.iter()
+			.flat_map(tg::Template::objects)
+			.chain(env.objects())
+			.all(|o| o.state().object().is_some())
+	);
+	let manifest = crate::Manifest {
 		args: Some(args),
 		env: Some(env),
-		executable: common::manifest::Executable::Content(tg::Template::from("echo")),
+		executable: crate::manifest::Executable::Content(tg::Template::from("echo")),
 		interpreter: None,
 	};
 
-	// Keep the inline file when a later reference names it by ID.
+	// Keep the inline file even when the first reference names it by ID.
 	let reference = tg::Reference::with_object(id.into());
 	let dependencies = manifest.dependencies();
 	assert_eq!(dependencies.len(), 1);
@@ -67,7 +74,7 @@ fn repeated_artifacts_share_one_manifest_dependency() {
 	let output = tempfile::NamedTempFile::new().unwrap();
 	std::fs::copy(std::env::current_exe().unwrap(), output.path()).unwrap();
 	manifest.write_to_path(output.path());
-	let restored = common::Manifest::read_from_path(output.path())
+	let restored = crate::Manifest::read_from_path(output.path())
 		.unwrap()
 		.unwrap();
 	let dependencies = restored.dependencies();
